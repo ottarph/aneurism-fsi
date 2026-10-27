@@ -35,12 +35,22 @@ class FacetTag(IntEnum):
 
 
 class LegacyFacetTag(IntEnum):
-    """Facet tags in the original turtleFSI meshes (meshes/*.h5)."""
+    """Facet tags in the original turtleFSI meshes (meshes/*.h5).
+
+    The inlet and outlets are checked for final_mesh_100k.h5 (and
+    final_mesh_100k_refined.h5, which has the same openings) only, against
+    the anatomy in Souche & Valen-Sendstad (J. Biomech. 145, 2022): a
+    sidewall aneurysm on the internal carotid artery (ICA), which splits into
+    the middle (MCA) and anterior (ACA) cerebral arteries after the sac. The
+    inlet is the largest opening, on the far side of the sac from the other
+    two. Aneu10a.py defaults to inlet 4 and slurm_script uses inlet 3, so
+    check the tags again for other meshes.
+    """
 
     BOUNDARY_LAYER = 1  # interior fluid facets, not a boundary
-    OUTLET_1 = 2
-    OUTLET_2 = 3
-    INLET = 4
+    INLET = 2  # proximal ICA, 3.58 mm equivalent diameter
+    OUTLET_1 = 4  # MCA, 2.54 mm
+    OUTLET_2 = 3  # ACA, 1.50 mm
     SOLID_ENDS = 11
     INTERFACE = 22
     OUTER = 33

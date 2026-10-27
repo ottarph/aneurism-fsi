@@ -59,6 +59,60 @@ def write_xdmf(path, domain, *tags):
             xdmf.write_meshtags(tag, domain.geometry)
 
 
+def write_facet_xdmf(path, domain, ft):
+    """Write only the tagged facets, as one triangle grid, for viewing in ParaView.
+
+    Unlike write_xdmf, the file has no separate (untagged) mesh block, so
+    nothing is drawn in ParaView's NaN colour.
+    """
+    fdim = ft.dim
+    n_owned = domain.topology.index_map(fdim).size_local
+    owned = ft.indices < n_owned
+    geom = dolfinx.mesh.entities_to_geometry(domain, fdim, ft.indices[owned])
+    triangles = domain.geometry.x[geom]
+    values = ft.values[owned]
+
+    triangles = domain.comm.gather(triangles, root=0)
+    values = domain.comm.gather(values, root=0)
+    if domain.comm.rank != 0:
+        return
+
+    # Merge the per-facet vertex copies into one shared point set
+    triangles = np.concatenate(triangles)
+    values = np.concatenate(values)
+    points, topology = np.unique(
+        triangles.reshape(-1, 3), axis=0, return_inverse=True
+    )
+    topology = topology.reshape(-1, 3)
+
+    h5_path = path.removesuffix(".xdmf") + ".h5"
+    h5_name = h5_path.rsplit("/", 1)[-1]
+    with File(h5_path, "w") as h5:
+        h5["geometry"] = points
+        h5["topology"] = topology.astype(np.int64)
+        h5[ft.name] = values.astype(np.int32)
+
+    n_points, n_cells = len(points), len(topology)
+    with open(path, "w") as xdmf:
+        xdmf.write(f"""<?xml version="1.0"?>
+<Xdmf Version="3.0">
+  <Domain>
+    <Grid Name="{ft.name}" GridType="Uniform">
+      <Topology TopologyType="Triangle" NumberOfElements="{n_cells}" NodesPerElement="3">
+        <DataItem Dimensions="{n_cells} 3" NumberType="Int" Precision="8" Format="HDF">{h5_name}:/topology</DataItem>
+      </Topology>
+      <Geometry GeometryType="XYZ">
+        <DataItem Dimensions="{n_points} 3" Precision="8" Format="HDF">{h5_name}:/geometry</DataItem>
+      </Geometry>
+      <Attribute Name="{ft.name}" AttributeType="Scalar" Center="Cell">
+        <DataItem Dimensions="{n_cells} 1" NumberType="Int" Format="HDF">{h5_name}:/{ft.name}</DataItem>
+      </Attribute>
+    </Grid>
+  </Domain>
+</Xdmf>
+""")
+
+
 if __name__ == "__main__":
     domain, ct, ft = read_legacy_mesh("meshes/final_mesh_100k_refined.h5")
     write_xdmf("new_meshes/final_mesh_100k_refined_new.xdmf", domain, ft, ct)

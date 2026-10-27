@@ -254,14 +254,11 @@ def solve(
     fsi_facets = facet_tags.find(FacetTag.FSI)
     idata = scifem.compute_interface_data(cell_tags, fsi_facets)
 
-    if not idata.shape[0] > 0:
-        raise RuntimeError()
-    if cell_tags.values[idata[0, 0]] == CellTag.FLUID:
-        fluid_entities = idata[:, :2]
-        solid_entities = idata[:, 2:]
-    else:
-        fluid_entities = idata[:, 2:]
-        solid_entities = idata[:, :2]
+    # Most ranks own no FSI facets, so check the global count
+    if comm.allreduce(idata.shape[0], op=MPI.SUM) == 0:
+        raise RuntimeError("No FSI interface facets found")
+    # compute_interface_data puts the lower cell tag first: fluid (1), then solid (2)
+    fluid_entities, solid_entities = idata[:, :2], idata[:, 2:]
 
     new_measure_fluid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_fluid, fluid_entities.flatten())])
     new_measure_solid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_solid, solid_entities.flatten())])

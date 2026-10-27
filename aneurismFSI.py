@@ -130,16 +130,16 @@ def solve(
     },
     solver_options=None,
     mesh_motion_type=None,
-    rho_f=1.0e3,
-    nu_f=1.0e-3,
+    rho_f=1025.0,
+    nu_f=3.5e-3 / 1025.0,  # kinematic viscosity, mu_f / rho_f with mu_f = 3.5e-3 Pa s
     rho_s=1.0e3,
-    mu_s=2.0e6,
-    nu_s=None,
+    mu_s=1.0e6 / (2.0 * (1.0 + 0.45)),  # E = 1 MPa, nu_s = 0.45
+    nu_s=0.45,
     lambda_s=None,
     U_in=0.623,
     t_ramp_u=0.05,
     # U_in ≈ 0.623 m/s (0.611 m/s without correcting for dofs removed on edge of inlet)
-    p_in_max=5.3330,  # (40 mmHg)
+    p_in_max=5333.0,  # (40 mmHg)
     t_ramp_p=0.05,
     absolute_theta_shift=None,
     relative_theta_shift=None,
@@ -166,8 +166,6 @@ def solve(
             "be None: its residual is assembled in every Newton iteration"
         )
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
-    if nu_s is None and lambda_s is None:
-        lambda_s = 8.0e6
     lambda_s_val = lame_lambda(mu_s, nu_s, lambda_s)
 
     if solver_options is None:
@@ -755,9 +753,7 @@ def solve(
 
         inflow_bc_func.interpolate(InflowFunc(t))
         inflow_bc_func.x.scatter_forward()
-        p_in.value = p_in_max
-        if t_ramp_p is not None:
-            p_in.value *= min(t / t_ramp_p, 1.0)  # e.g. p_in_max = 5333.0 (40 mmHg), t_ramp_p = 0.05
+        p_in.value = p_in_max if t_ramp_p is None else p_in_max * min(t / t_ramp_p, 1.0)
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]

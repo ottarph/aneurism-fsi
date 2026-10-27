@@ -136,10 +136,11 @@ def solve(
     mu_s=2.0e6,
     nu_s=None,
     lambda_s=None,
-    U_bar=1.75,
-    H=0.41,
+    U_in=0.623,
+    t_ramp_u=0.05,
+    # U_in ≈ 0.623 m/s (0.611 m/s without correcting for dofs removed on edge of inlet)
     p_in_max=5.3330,  # (40 mmHg)
-    t_ramp=0.05,
+    t_ramp_p=0.05,
     absolute_theta_shift=None,
     relative_theta_shift=None,
     checkpoint_dir=None,
@@ -382,43 +383,53 @@ def solve(
 
     from functools import reduce
 
+    noslip_bc_func = dolfinx.fem.Function(V)
+    noslip_bc_func.x.array[:] = 0.0
+    noslip_bc_facets = reduce(
+        np.union1d,
+        [
+            facet_tags.find(FacetTag.NO_SLIP),
+            facet_tags.find(FacetTag.RIGID),
+        ],
+    )
+    noslip_bc_dofs = dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, noslip_bc_facets)
+
+    noslip_bc = dolfinx.fem.dirichletbc(noslip_bc_func, noslip_bc_dofs)
+
     inflow_bc_func = dolfinx.fem.Function(V)
     inflow_bc_func.x.array[:] = 0.0
     inflow_bc_facets = reduce(
         np.union1d,
         [
-            facet_tags.find(PHYSICAL_MARKERS["inflow"]),
+            facet_tags.find(FacetTag.INLET),
         ],
     )
-    inflow_bc_dofs = dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, inflow_bc_facets)
+    inflow_bc_dofs = np.setdiff1d(
+        dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, inflow_bc_facets), noslip_bc_dofs
+    )
 
     inflow_bc = dolfinx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
+
+    # Plug inflow along the averaged inlet normal, as in turtleFSI (Aneu10a.py)
+    n_int = np.array(
+        [
+            comm.allreduce(
+                dolfinx.fem.assemble_scalar(dolfinx.fem.form(ufl.FacetNormal(mesh)[i] * ds(FacetTag.INLET))), op=MPI.SUM
+            )
+            for i in range(gdim)
+        ]
+    )
+    n_bar = n_int / np.linalg.norm(n_int)
 
     class InflowFunc:
         def __init__(self, t: float = 0.0):
             self.t = t
 
         def __call__(self, x: np.ndarray) -> np.ndarray:
-            # Bi-parabolic profile with mean U_bar, ramped up over 0 <= t < 1.
-            values = np.zeros((gdim, x.shape[1]), dtype=x.dtype)
-            values[0] = U_bar * 36 * x[1] * (H - x[1]) * x[2] * (H - x[2]) / H**4
-            if self.t < 1.0:
-                values[0] *= 0.5 * (1.0 - np.cos(np.pi * self.t))
-            return values
-
-    noslip_bc_func = dolfinx.fem.Function(V)
-    noslip_bc_func.x.array[:] = 0.0
-    noslip_bc_facets = reduce(
-        np.union1d,
-        [
-            facet_tags.find(PHYSICAL_MARKERS["obstacle"]),
-            facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"]),
-            facet_tags.find(PHYSICAL_MARKERS["channel_side"]),
-        ],
-    )
-    noslip_bc_dofs = dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, noslip_bc_facets)
-
-    noslip_bc = dolfinx.fem.dirichletbc(noslip_bc_func, noslip_bc_dofs)
+            out = np.tile(-U_in * n_bar[:, None], (1, x.shape[1]))
+            if t_ramp_u is not None:
+                out *= t_ramp_u
+            return out
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -435,7 +446,7 @@ def solve(
     u_s_bc_facets = reduce(
         np.union1d,
         [
-            solid_facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"]),
+            solid_facet_tags.find(FacetTag.RIGID),
         ],
     )
     u_s_bc_dofs = dolfinx.fem.locate_dofs_topological(U_s, solid_mesh.geometry.dim - 1, u_s_bc_facets)
@@ -674,7 +685,7 @@ def solve(
 
     num_v = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
 
-    # The Dirichlet values of u_f are u_s on the interface and 0 on the rest of the fluid boundary.
+    # The Dirichlet values of u_f are u_s on the movable boundary and 0 on the rest of the fluid boundary.
     # interpolate_nonmatching locates the points across the ranks, so it does not depend on which
     # solid cells a rank holds, and gives 0 at the points outside the solid. The meshes do not move,
     # so the search is done once. It writes only the dofs of the cells it is given, so these are all
@@ -684,11 +695,17 @@ def solve(
     fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
-    fluid_interface_dofs = dolfinx.fem.locate_dofs_topological(
-        U_f, fluid_mesh.topology.dim - 1, fluid_facet_tags.find(PHYSICAL_MARKERS["solid_fluid_interface"]), remote=True
+
+    fluid_movable_dofs = dolfinx.fem.locate_dofs_topological(
+        U_f,
+        fluid_mesh.topology.dim - 1,
+        fluid_facet_tags.find(FacetTag.FSI),
+        remote=True,
     )
-    interface_cells = fluid_cells[np.isin(U_f.dofmap.list[fluid_cells], fluid_interface_dofs).any(axis=1)]
-    interface_data = dolfinx.fem.create_interpolation_data(U_f, U_s, interface_cells, padding=1e-8)
+    movable_cells = fluid_cells[np.isin(U_f.dofmap.list[fluid_cells], fluid_movable_dofs).any(axis=1)]
+    movable_data = dolfinx.fem.create_interpolation_data(U_f, U_s, movable_cells, padding=1e-8)
+    # Owned nodes off the FSI interface; ghosts get their owners' values from scatter_forward
+    fluid_reset_nodes = np.setdiff1d(np.arange(U_f.dofmap.index_map.size_local, dtype=np.int32), fluid_movable_dofs)
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -706,7 +723,9 @@ def solve(
         )
         u_s_bc.set(u_s.x.array)
 
-        u_f_bc_func.interpolate_nonmatching(u_s, interface_cells, interface_data)
+        u_f_bc_func.interpolate_nonmatching(u_s, movable_cells, movable_data)
+        # This reshape gives a view
+        u_f_bc_func.x.array.reshape(-1, U_f.dofmap.index_map_bs)[fluid_reset_nodes, :] = 0.0
         u_f_bc_func.x.scatter_forward()
 
         mesh_motion.solve()
@@ -736,7 +755,9 @@ def solve(
 
         inflow_bc_func.interpolate(InflowFunc(t))
         inflow_bc_func.x.scatter_forward()
-        p_in.value = p_in_max * min(t / t_ramp, 1.0)  # e.g. p_in_max = 5333.0 (40 mmHg), t_ramp = 0.05
+        p_in.value = p_in_max
+        if t_ramp_p is not None:
+            p_in.value *= min(t / t_ramp_p, 1.0)  # e.g. p_in_max = 5333.0 (40 mmHg), t_ramp_p = 0.05
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]

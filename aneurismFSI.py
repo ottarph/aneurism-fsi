@@ -16,7 +16,7 @@ import ufl
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
-from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
+from xfsi_solver.mesh_motion import default_mesh_motion_solver_options, harmonic_mesh_motion
 from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
 from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
@@ -33,6 +33,8 @@ from xfsi_solver.tools.qoi import (
 from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
+
+from boundary_tags import CellTag, FacetTag
 
 PHYSICAL_MARKERS = {
     "solid": 1,
@@ -144,48 +146,7 @@ def solve(
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
 ):
-    """Solve the 3d FSI benchmark of Failer & Richter (J. Sci. Comput. 82:28, 2020, Sect. 5.1.2), an
-    elastic beam attached to a cylinder in a channel of square cross section, with Newton's method on
-    the velocity and pressure only.
 
-    This is the 3d version of fsi2_simplified.py, with the benchmark set-up of threeDfsi_c0ip.py: the
-    physical constants, by default those of the 3d configuration in Table 1 of Failer & Richter (with
-    neither ``nu_s`` nor ``lambda_s`` given, ``lambda_s = 8.0e6``), the bi-parabolic inflow with mean
-    ``U_bar``, ramped up over 0 <= t < 1, and the QoIs: the drag and the lift on the cylinder and the
-    beam, and the displacement of the point B = (0.9, 0.2, 0.3) on the back face of the beam.
-
-    The solid stress is written in terms of v through the kinematic relation, and the Jacobian is that
-    of the momentum and continuity equations with respect to (v, p), solved as ``solver_options`` sets:
-    by default ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, the K_c options of threeDfsi_c0ip, FGMRES
-    preconditioned by the block upper triangular Schur complement factor on a nest Jacobian, with one
-    GAMG V-cycle (rigid body modes as near-nullspace, three under-relaxed SOR steps per level) for the
-    velocity block and one BoomerAMG V-cycle on the selfp approximation of the Schur complement; or,
-    with ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU. The displacements are not unknowns of the Newton
-    system: after each linear solve, a post-solve hook of the KSP updates v to the next iterate, sets
-    the solid displacement u_s on the solid mesh from the kinematic relation, node by node, and extends
-    it into the fluid as u_f on the fluid mesh with the mesh motion ``mesh_motion_type``, one of the
-    functions of ``xfsi_solver.mesh_motion``, by default ``biharmonic_c0ip_mesh_motion``, the mesh
-    motion of threeDfsi_c0ip, before SNES evaluates the residual there. The mesh motion does not couple
-    the x, y and z components, which have the same matrix, so only the x component is factorized, by
-    MUMPS once for the whole run, and the three components are solved with that factorization at once,
-    by one MatMatSolve: by Cholesky for the symmetric positive definite C0IP matrix, as in
-    threeDfsi_c0ip, and by LU for the other mesh motions. ``mesh_motion_options``, the PETSc options of
-    its KSP, replace that default. The quadrature degree of the mesh motion forms is capped at
-    ``mesh_motion_max_quadrature_degree``, by default 8, as threeDfsi_c0ip caps its C0IP forms: UFL
-    estimates degree 12 on the facets for P2 on the P2 tetrahedral mesh, and the mesh motion residual is
-    assembled in every Newton iteration. This cap is required too, and None raises ``ValueError``.
-
-    Checkpoints store the displacement as one function u on the parent mesh, with v and p, as the 3d
-    solvers do, so runs can restart from or start from each other's states. They hold no field of the
-    mesh motion, which each solve computes again, so a run can also start from the state of a run with
-    another mesh motion.
-
-    The quadrature degree of the residual, and so of its Jacobian, and of the drag and lift is capped
-    at ``max_quadrature_degree``, by default 8, as in threeDfsi_c0ip: integrals for which UFL estimates
-    a higher degree are integrated inexactly at that degree, and the others keep their estimate. The
-    cap is required, and ``max_quadrature_degree=None`` raises ``ValueError``. The other arguments are
-    those of ``threeDfsi_c0ip.solve``.
-    """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
     if max_quadrature_degree is None:
         raise ValueError(
@@ -205,24 +166,49 @@ def solve(
     if solver_options is None:
         solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     if mesh_motion_type is None:
-        mesh_motion_type = biharmonic_c0ip_mesh_motion
+        mesh_motion_type = harmonic_mesh_motion
 
     # load mesh and meshtags
 
     with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
-        mesh = infile.read_mesh()
-        cell_tags = infile.read_meshtags(mesh, name="Cell tags")
+        mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        cell_tags = infile.read_meshtags(mesh, name="cell_tags")
         mesh.topology.create_connectivity(mesh.topology.dim - 1, mesh.topology.dim)
-        facet_tags = infile.read_meshtags(mesh, name="Facet tags")
+        facet_tags = infile.read_meshtags(mesh, name="facet_tags")
 
-    assert (
-        len(
-            np.setdiff1d(
-                np.union1d(cell_tags.values, facet_tags.values), [PHYSICAL_MARKERS[i] for i in PHYSICAL_MARKERS]
-            )
-        )
-        == 0
-    ), "Physical markers and cell tags do not match"
+    # Owned cells and facets only, so ghosts are not counted twice
+    n_owned_cells = mesh.topology.index_map(cell_tags.dim).size_local
+    owned_cell_tag_values = cell_tags.values[cell_tags.indices < n_owned_cells]
+
+    unique_cell_tags_local = np.unique(owned_cell_tag_values)
+    unique_cell_tags_gathered = comm.allgather(unique_cell_tags_local)
+    unique_cell_tags_global = np.unique(np.concatenate(unique_cell_tags_gathered))
+    if not np.array_equal(unique_cell_tags_global, np.array([CellTag.FLUID, CellTag.SOLID])):
+        raise RuntimeError(f"Unexpected cell tags: {unique_cell_tags_global}")
+
+    n_owned_facets = mesh.topology.index_map(facet_tags.dim).size_local
+    owned_facet_tag_values = facet_tags.values[facet_tags.indices < n_owned_facets]
+
+    unique_facet_tags_local = np.unique(owned_facet_tag_values)
+    unique_facet_tags_gathered = comm.allgather(unique_facet_tags_local)
+    unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
+    if not np.array_equal(
+        unique_facet_tags_global,
+        np.array(
+            [
+                FacetTag.INLET,
+                FacetTag.OUTLET_1,
+                FacetTag.OUTLET_2,
+                FacetTag.FSI,
+                FacetTag.NO_SLIP,
+                FacetTag.RIGID,
+                FacetTag.OUTER_FREE,
+            ]
+        ),
+    ):
+        raise RuntimeError(f"Unexpected facet tags: {unique_facet_tags_global}")
+
+    quit()
 
     # create submesh for fluid
 
@@ -812,10 +798,10 @@ def main():
     parser.add_argument("--initial-state-dir", help="start from the latest checkpoint of another run in this directory")
     args = parser.parse_args()
 
-    mesh_path = "data/meshes/fsi3d/mesh_sec_medium.xdmf"
-    run_name = "threeDfsi_simplified_medium"
-    T = 10.0
-    dt_val = 0.004
+    mesh_path = "new_meshes/final_mesh_100k_new_tagged.xdmf"
+    run_name = "aneurismFSI"
+    dt_val = 0.0001
+    T = 0.0 + 40 * dt_val
     output_path = f"output/pv/{run_name}.bp"
     output_path_p = f"output/pv/{run_name}_p.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
@@ -823,8 +809,8 @@ def main():
     checkpoint_every = 250
     vtx_save_every = None
     gamma_reassemble = 0.2  # Default 0.2.
-    max_quadrature_degree = 8  # Default 8.
-    mesh_motion_max_quadrature_degree = 8  # Default 8.
+    max_quadrature_degree = 5  # Default 8.
+    mesh_motion_max_quadrature_degree = 5  # Default 8.
     solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     solve(
         mesh_path=mesh_path,

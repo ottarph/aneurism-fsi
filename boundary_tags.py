@@ -12,6 +12,7 @@ Suggested boundary conditions per facet tag:
     RIGID       solid end rings and outer surface outside the sphere: u = 0
     OUTER_FREE  outer surface inside the sphere: traction free
 """
+
 from enum import IntEnum
 
 import dolfinx
@@ -35,6 +36,7 @@ class FacetTag(IntEnum):
 
 class LegacyFacetTag(IntEnum):
     """Facet tags in the original turtleFSI meshes (meshes/*.h5)."""
+
     BOUNDARY_LAYER = 1  # interior fluid facets, not a boundary
     OUTLET_1 = 2
     OUTLET_2 = 3
@@ -77,8 +79,6 @@ def bc_facet_tags(domain, legacy_ft, center=SPHERE_CENTER, radius=SPHERE_RADIUS)
     new[outer & ~inside] = FacetTag.RIGID
 
     keep = new > 0
-    ft = dolfinx.mesh.meshtags(
-        domain, legacy_ft.dim, legacy_ft.indices[keep], new[keep].astype(np.int32)
-    )
+    ft = dolfinx.mesh.meshtags(domain, legacy_ft.dim, legacy_ft.indices[keep], new[keep].astype(np.int32))
     ft.name = "facet_tags"
     return ft

@@ -64,8 +64,10 @@ DEFAULT_DIRECT_SOLVER_OPTIONS = DEFAULT_SOLVER_OPTIONS | {
 # The K_c options of threeDfsi_c0ip.
 DEFAULT_ITERATIVE_SOLVER_OPTIONS = DEFAULT_SOLVER_OPTIONS | {
     "ksp_converged_reason": None,
+    # "ksp_monitor": None,
     "ksp_type": "fgmres",
     "ksp_rtol": 1e-5,
+    "ksp_atol": 1e-8,
     "ksp_max_it": 200,
     #
     "pc_type": "fieldsplit",
@@ -824,9 +826,10 @@ def main():
     args = parser.parse_args()
 
     mesh_path = "new_meshes/final_mesh_100k_tagged.xdmf"
-    run_name = "aneurismFSI"
+    run_name = "aneurismFSI_final_mesh_100k"
     dt_val = 0.0001
-    T = 0.0 + 40 * dt_val
+    T = 1.0 + 4 * dt_val
+    T = 0.0 + 4 * dt_val
     output_path = f"output/pv/{run_name}.bp"
     output_path_p = f"output/pv/{run_name}_p.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
@@ -834,9 +837,10 @@ def main():
     checkpoint_every = 250
     vtx_save_every = None
     gamma_reassemble = 0.2  # Default 0.2.
-    max_quadrature_degree = 5  # Default 8.
-    mesh_motion_max_quadrature_degree = 5  # Default 8.
-    solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+    max_quadrature_degree = 6  # Default 8.
+    mesh_motion_max_quadrature_degree = 6  # Default 8.
+    # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+    solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
     solve(
         mesh_path=mesh_path,
         T=T,

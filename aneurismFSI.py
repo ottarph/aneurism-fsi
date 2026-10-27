@@ -426,7 +426,7 @@ def solve(
         def __call__(self, x: np.ndarray) -> np.ndarray:
             out = np.tile(-U_in * n_bar[:, None], (1, x.shape[1]))
             if t_ramp_u is not None:
-                out *= t_ramp_u
+                out *= min(self.t / t_ramp_u, 1.0)
             return out
 
     # Create fluid ALE Dirichlet boundary condition

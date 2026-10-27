@@ -21,23 +21,16 @@ from xfsi_solver.mesh_motion import (
     default_mesh_motion_solver_options,
     harmonic_mesh_motion,
 )
-from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
+from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.parameters import lame_lambda, theta_value
-from xfsi_solver.tools.qoi import (
-    QOI_HEADER_3D,
-    append_qoi_row,
-    assemble_force,
-    drag_lift_forms,
-    find_point_dof,
-    init_qoi_file,
-    point_value,
-)
+from xfsi_solver.tools.qoi import init_qoi_file
 from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
+from aneurysm_qoi import ANEURYSM_QOI_HEADER, ANEURYSM_QOI_LABELS, aneurysm_qois, append_row
 from boundary_tags import CellTag, FacetTag
 
 DEFAULT_SOLVER_OPTIONS = {
@@ -343,20 +336,19 @@ def solve(
     if vtx_save_every is not None:
         writers = [dolfinx.io.VTXWriter(comm, output_path, [u, v]), dolfinx.io.VTXWriter(comm, output_path_p, [p])]
 
-    # Placeholder quantities of interest for now.
-
-    # Aneurysm dome: the FSI-interface vertex farthest from the rigid wall (placeholder QoI point).
-    # atol must be below the ~54 um gap to the nearest other P2 node; the default 1e-4 matches 3 nodes.
-    spot_dof = find_point_dof(U_s, np.array([0.0287731, 0.0206753, 0.0286068]), atol=1e-6)
-
-    drag_forms, lift_forms = drag_lift_forms(
+    # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
+    measure_qois = aneurysm_qois(
         mesh,
         u_f,
+        u_s,
         v,
         p,
         nu_f,
         rho_f,
-        [ds_fsi_fluid],
+        ds_fsi_fluid,
+        ds_fsi_solid,
+        fsi_facets,
+        fluid_entities,
         entity_maps,
         max_quadrature_degree=max_quadrature_degree,
     )
@@ -368,10 +360,7 @@ def solve(
             for writer in writers:
                 writer.write(t)
 
-        u_spot = point_value(u_s, spot_dof)
-        drag = assemble_force(drag_forms, comm)
-        lift = assemble_force(lift_forms, comm)
-        append_qoi_row(qoi_path, comm, t, drag, lift, u_spot)
+        append_row(qoi_path, comm, t, measure_qois())
 
     # create Dirichlet boundary condition
 
@@ -729,7 +718,7 @@ def solve(
     solver.getKSP().setPostSolve(post_velocity_solve_update)
 
     # Open qoi file on fresh runs, discard entries after the restart time if a restarted run.
-    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=QOI_HEADER_3D)
+    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=ANEURYSM_QOI_HEADER)
 
     if not restart:
         write_output(t, step)
@@ -860,7 +849,7 @@ def main():
     )
 
     if MPI.COMM_WORLD.rank == 0:
-        plot_run_qois(qoi_path, T, qoi_labels=QOI_LABELS_3D, reference_file=None, closeup_interval=(0.9 * T, T))
+        plot_run_qois(qoi_path, T, qoi_labels=ANEURYSM_QOI_LABELS, reference_file=None, closeup_interval=(0.9 * T, T))
 
 
 if __name__ == "__main__":

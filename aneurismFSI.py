@@ -332,9 +332,14 @@ def solve(
     )
     displacement.scatter()  # u_s, u_f <- u, which is 0 on a new run from rest
 
+    # The mesh does not move (the displacement is the field u), so it is written once and not in every
+    # snapshot, where it took about two thirds of the space. BP4, which the ParaView in use reads.
     writers = []
     if vtx_save_every is not None:
-        writers = [dolfinx.io.VTXWriter(comm, output_path, [u, v]), dolfinx.io.VTXWriter(comm, output_path_p, [p])]
+        writers = [
+            dolfinx.io.VTXWriter(comm, path, functions, engine="BP4", mesh_policy=dolfinx.io.VTXMeshPolicy.reuse)
+            for path, functions in [(output_path, [u, v]), (output_path_p, [p])]
+        ]
 
     # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
     measure_qois = aneurysm_qois(
@@ -726,6 +731,9 @@ def solve(
     PETSc.Sys.Print()
     mesh.comm.barrier()
 
+    # Decimals of t in the step print: those of dt, so that every step shows a different time
+    t_decimals = len(np.format_float_positional(dt_val, trim="-").partition(".")[2])
+
     first_step = step
     num_newton_iterations = 0
     num_linear_iterations = 0
@@ -743,7 +751,7 @@ def solve(
         u_s_old.x.array[:] = u_s.x.array[:]
         u_f_old.x.array[:] = u_f.x.array[:]
 
-        PETSc.Sys.Print(f"\n{t = :.3f}")
+        PETSc.Sys.Print(f"\nt = {t:.{t_decimals}f}")
 
         problem.solve()
         step_newton_iterations = solver.getIterationNumber()

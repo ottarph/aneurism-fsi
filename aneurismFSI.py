@@ -40,19 +40,6 @@ from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
 from boundary_tags import CellTag, FacetTag
 
-PHYSICAL_MARKERS = {
-    "solid": 1,
-    "ALE_fluid": 2,
-    #
-    "solid_fluid_interface": 11,
-    #
-    "obstacle": 21,  # no-slip for fluid
-    "inflow": 22,  # parabolic inflow for fluid
-    "outflow": 23,  # do-nothing for fluid
-    "channel_side": 24,  # no-slip for fluid
-    "solid_obstacle_interface": 25,  # homogeneous Dirichlet BC for solid
-}
-
 DEFAULT_SOLVER_OPTIONS = {
     # SNES options
     "snes_linesearch_type": "none",
@@ -153,7 +140,19 @@ def solve(
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
 ):
+    """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
+    turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
+    wall that deforms only around the aneurysm sac (``FacetTag.FSI``, ``FacetTag.OUTER_FREE``) and is clamped
+    elsewhere, driven by a plug inflow of ``U_in`` along the averaged inlet normal and a pressure load
+    ``p_in_max`` on the solid side of the FSI interface, both ramped up linearly from rest over
+    ``t_ramp_u`` and ``t_ramp_p``. The outlets are traction free.
 
+    The solver is that of threeDfsi_simplified.py, Newton's method on the velocity and pressure only, with
+    the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
+    ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The mesh at ``mesh_path`` is the XDMF file
+    from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those of
+    ``threeDfsi_simplified.solve``.
+    """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
     if max_quadrature_degree is None:
         raise ValueError(
@@ -275,8 +274,6 @@ def solve(
     lambda_s = dolfinx.fem.Constant(mesh, lambda_s_val)
     p_in = dolfinx.fem.Constant(mesh, 0.0)
 
-    # U_bar is the mean inflow velocity, H the channel height (y) and width (z)
-
     t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
     dt = dolfinx.fem.Constant(mesh, dt_val)
 
@@ -357,7 +354,7 @@ def solve(
         p,
         nu_f,
         rho_f,
-        [ds(PHYSICAL_MARKERS["obstacle"]), ds_fsi_fluid],
+        [ds_fsi_fluid],
         entity_maps,
         max_quadrature_degree=max_quadrature_degree,
     )
@@ -452,8 +449,9 @@ def solve(
     bcs = [inflow_bc, noslip_bc]
 
     # DESCRIBE FSI PROBLEM
-    # FLUID: Bi-parabolic inflow at x = 0, no-slip on the channel walls and the cylinder, do-nothing at x = 2.8
-    # SOLID: Homogeneous Dirichlet where the beam is attached to the cylinder
+    # FLUID: Plug inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
+    # SOLID: Homogeneous Dirichlet on the end rings and the outer surface outside the aneurysm sphere,
+    #        pressure load on the FSI interface, traction free on the rest of the outer surface
 
     from xfsi_solver.fsi.materials import Fluid, Solid
 
@@ -545,11 +543,6 @@ def solve(
     residual_blocks = [cap_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
 
     jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
-
-    # --------------------------------------------
-
-    # Do-nothing condition
-    # residual -= rho_f * nu_f * ufl.inner(ufl.grad(v).T * n, dv) * ds(PHYSICAL_MARKERS["outflow"])
 
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
     # matrix holds as separate matrices; LU needs the Jacobian as one matrix.
@@ -680,13 +673,16 @@ def solve(
 
     num_v = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
 
-    # The Dirichlet values of u_f are u_s on the movable boundary and 0 on the rest of the fluid boundary.
-    # interpolate_nonmatching locates the points across the ranks, so it does not depend on which
-    # solid cells a rank holds, and gives 0 at the points outside the solid. The meshes do not move,
-    # so the search is done once. It writes only the dofs of the cells it is given, so these are all
-    # local fluid cells with an interface dof, including cells that touch the interface only at a
-    # vertex or an edge: locate_dofs_topological finds the interface dofs also on ranks that hold them
-    # only through such cells (remote=True), which no interface facet of the rank would reach.
+    # The Dirichlet values of u_f are u_s on the movable (FSI) boundary and 0 on the rest of the fluid
+    # boundary. interpolate_nonmatching locates the points across the ranks, so it does not depend on
+    # which solid cells a rank holds. The meshes do not move, so the search is done once. It writes only
+    # the dofs of the cells it is given, so these are all local fluid cells with an FSI dof, including
+    # cells that touch the interface only at a vertex or an edge: locate_dofs_topological finds the FSI
+    # dofs also on ranks that hold them only through such cells (remote=True), which no FSI facet of the
+    # rank would reach. It does not give 0 at the other dofs of these cells: points in the bounding box
+    # of a solid cell get u_s extrapolated from the nearest one, also on the inlet and outlets next to
+    # the solid end rings, so every node off the FSI interface is reset to 0 after it. On NO_SLIP, u_s
+    # is 0 already, since v vanishes there.
     fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
@@ -719,7 +715,7 @@ def solve(
         u_s_bc.set(u_s.x.array)
 
         u_f_bc_func.interpolate_nonmatching(u_s, movable_cells, movable_data)
-        # This reshape gives a view
+        # Clear the values extrapolated off the FSI interface. The reshape is a view of x.array.
         u_f_bc_func.x.array.reshape(-1, U_f.dofmap.index_map_bs)[fluid_reset_nodes, :] = 0.0
         u_f_bc_func.x.scatter_forward()
 
@@ -827,7 +823,7 @@ def main():
     parser.add_argument("--initial-state-dir", help="start from the latest checkpoint of another run in this directory")
     args = parser.parse_args()
 
-    mesh_path = "new_meshes/final_mesh_100k_new_tagged.xdmf"
+    mesh_path = "new_meshes/final_mesh_100k_tagged.xdmf"
     run_name = "aneurismFSI"
     dt_val = 0.0001
     T = 0.0 + 40 * dt_val
@@ -860,7 +856,7 @@ def main():
     )
 
     if MPI.COMM_WORLD.rank == 0:
-        plot_run_qois(qoi_path, T, qoi_labels=QOI_LABELS_3D, reference_file=None, closeup_interval=(9.0, 10.0))
+        plot_run_qois(qoi_path, T, qoi_labels=QOI_LABELS_3D, reference_file=None, closeup_interval=(0.9 * T, T))
 
 
 if __name__ == "__main__":

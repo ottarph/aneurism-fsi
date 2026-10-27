@@ -1,6 +1,12 @@
 # Copyright (C) 2026 Ottar Hellan
 #
 # SPDX-License-Identifier: MIT
+#
+# From
+#     fenicsx_fsi_solver
+#     https://github.com/ottarph/fenicsx_fsi_solver.git
+#     restricted
+#     62e795e3763e8c7e635fa31c9a684e1777375614
 
 import sys
 import warnings
@@ -14,7 +20,6 @@ import ufl
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
-
 from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
 from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
 from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time

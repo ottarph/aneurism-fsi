@@ -2,3 +2,6 @@
 meshes
 new_meshes
 __pycache__
+external/*
+!external/external_commits.txt
+.venv/

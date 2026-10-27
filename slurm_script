@@ -1,0 +1,62 @@
+#!/bin/bash
+#SBATCH --job-name=turtleFSI_aneu_ultimate_200k
+#SBATCH --ntasks=40
+#SBATCH --nodes=2
+#SBATCH --mem-per-cpu=6G
+#######SBATCH --qos=devel
+#SBATCH --cpus-per-task=1  # make sure that it is the same as "OMP_NUM_THREADS"
+#SBATCH --time 7-00:00:00 # time (D-HH:MM)
+#SBATCH --account=nn9249k
+#SBATCH --output=/cluster/home/johannr/turtleFSI_aneu_ultimate/%x-%j.txt
+
+## Set up job environment:
+set -x
+set -o errexit  # Exit the script on any error
+set -o nounset  # Treat any unset variables as an error
+
+module --quiet purge
+
+source /cluster/projects/nn9249k/johannr/turtleFSI.conf
+export OMP_NUM_THREAD=1
+
+# Create and move to work dir
+WORKDIR=$USERWORK/${SLURM_JOB_NAME}_${SLURM_JOB_ID}
+mkdir -p $WORKDIR
+cp -r Aneu10a.py mesh $WORKDIR/
+cd $WORKDIR
+
+# Common parameters ############################################################
+# numerics
+atol=1e-7 # absolute residual tolerance
+rtol=1e-7 # relative residual tolerance
+save_val=2 # save xdmf files (visualization)
+save_deg=2
+recompute=30 # Recompute the Jacobian matix within time steps
+recompute_tstep=20 # Recompute the Jacobian matix over time steps (dangerous!)
+# Pressurisation  (30mmHg==4000.0Pa 40mmHg==5333.0Pa 50mmHg==6666.0Pa 60mmHg==8000.0Pa)
+p_val_sim=5333.0 # to pressurise (taking into account about 10mmHg in aneurysm due to flow)
+# Time discretisation
+T_val=1.0 # Total time of the simulation
+dt_val=0.0001 # time step
+theta_val=0.5001 # Shifted CrankNicolson factor
+
+################################################################################
+# SIM h250 micron and E=1MPa ###################################################
+mesh_file="final_mesh_200k"
+inlet_id=3 # inlet index (always check, can change from mesh to mesh)
+outlet_id1=2 # outlet index
+outlet_id2=4 # outlet index
+nu_s=0.45 # Poisson's ratio
+mu_s=344827.586 # [Pa] second Lame coef (E=1E6Pa and nu_s=0.45)
+lda_s=3103448.276  # [Pa] first Lame coef (E=1E6Pa and nu_s=0.45)
+inlet_V_val=0.52 # Inlet velocity
+folder_name="results_200k"
+#mkdir $folder_name
+
+# Executing turtleFSI ##########################################################
+mpirun -np $SLURM_NTASKS turtleFSI -p=Aneu10a -T=$T_val -dt=$dt_val -t=$theta_val \
+--Um=$inlet_V_val --mu-s=$mu_s --nu-s=$nu_s --lambda-s=$lda_s \
+--recompute=$recompute --recompute-tstep=$recompute_tstep \
+--save-step=$save_val --save-deg=2 --atol=$atol --rtol=$rtol --new-arguments \
+innerP=$p_val_sim mesh_file=$mesh_file folder=$folder_name inlet_id=$inlet_id \
+outlet_id3=$outlet_id1 outlet_id4=$outlet_id2

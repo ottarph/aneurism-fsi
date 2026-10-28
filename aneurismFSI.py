@@ -118,9 +118,8 @@ def solve(
     mu_s=1.0e6 / (2.0 * (1.0 + 0.45)),  # E = 1 MPa, nu_s = 0.45
     nu_s=0.45,
     lambda_s=None,
-    U_in=0.623,
+    U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
-    # U_in ≈ 0.623 m/s (0.611 m/s without correcting for dofs removed on edge of inlet)
     p_in_max=5333.0,  # (40 mmHg)
     t_ramp_p=0.05,
     absolute_theta_shift=None,
@@ -138,9 +137,10 @@ def solve(
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
     wall that deforms only around the aneurysm sac (``FacetTag.FSI``, ``FacetTag.OUTER_FREE``) and is clamped
-    elsewhere, driven by a plug inflow of ``U_in`` along the averaged inlet normal and a pressure load
-    ``p_in_max`` on the solid side of the FSI interface, both ramped up linearly from rest over
-    ``t_ramp_u`` and ``t_ramp_p``. The outlets are traction free.
+    elsewhere, driven by a parabolic inflow of mean velocity ``U_in`` along the averaged inlet normal and a
+    pressure load ``p_in_max`` on the solid side of the FSI interface, both ramped up linearly from rest over
+    ``t_ramp_u`` and ``t_ramp_p``. The outlets are traction free. The turtleFSI runs had a plug inflow
+    instead, of the same flux.
 
     The solver is that of threeDfsi_simplified.py, Newton's method on the velocity and pressure only, with
     the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
@@ -398,26 +398,36 @@ def solve(
 
     inflow_bc = dolfinx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
 
-    # Plug inflow along the averaged inlet normal, as in turtleFSI (Aneu10a.py)
-    n_int = np.array(
-        [
-            comm.allreduce(
-                dolfinx.fem.assemble_scalar(dolfinx.fem.form(ufl.FacetNormal(mesh)[i] * ds(FacetTag.INLET))), op=MPI.SUM
-            )
-            for i in range(gdim)
-        ]
-    )
+    # Parabolic inflow along the averaged inlet normal, with mean velocity U_in over the inlet. The
+    # inlet is planar and close to a circle, so the profile is that of Poiseuille flow in the circle
+    # of the same area about the inlet centroid, and 0 outside it.
+    def integrate_inlet(expr):
+        return comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(expr * ds(FacetTag.INLET))), op=MPI.SUM)
+
+    x_inlet = ufl.SpatialCoordinate(mesh)
+    inlet_area = integrate_inlet(1.0)
+    inlet_centroid = np.array([integrate_inlet(x_inlet[i]) for i in range(gdim)]) / inlet_area
+    inlet_radius = np.sqrt(inlet_area / np.pi)
+    n_int = np.array([integrate_inlet(ufl.FacetNormal(mesh)[i]) for i in range(gdim)])
     n_bar = n_int / np.linalg.norm(n_int)
 
-    class InflowFunc:
-        def __init__(self, t: float = 0.0):
-            self.t = t
+    def inflow_shape(x: np.ndarray) -> np.ndarray:
+        r = x - inlet_centroid[:, None]
+        r_squared = np.sum(r**2, axis=0) - (n_bar @ r) ** 2
+        return -n_bar[:, None] * np.maximum(1.0 - r_squared / inlet_radius**2, 0.0)
 
-        def __call__(self, x: np.ndarray) -> np.ndarray:
-            out = np.tile(-U_in * n_bar[:, None], (1, x.shape[1]))
-            if t_ramp_u is not None:
-                out *= min(self.t / t_ramp_u, 1.0)
-            return out
+    # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
+    # to 0 by the no-slip condition, is U_in times the inlet area.
+    inflow_profile = dolfinx.fem.Function(V)
+    inflow_profile.interpolate(inflow_shape)
+    inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
+    inflow_profile.x.scatter_forward()
+    inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
+    inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
+    PETSc.Sys.Print(
+        f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
+        f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
+    )
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -445,7 +455,7 @@ def solve(
     bcs = [inflow_bc, noslip_bc]
 
     # DESCRIBE FSI PROBLEM
-    # FLUID: Plug inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
+    # FLUID: Parabolic inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
     # SOLID: Homogeneous Dirichlet on the end rings and the outer surface outside the aneurysm sphere,
     #        pressure load on the FSI interface, traction free on the rest of the outer surface
 
@@ -743,8 +753,7 @@ def solve(
         step_start = timer()
         t = t0 + (step + 1) * dt_val
 
-        inflow_bc_func.interpolate(InflowFunc(t))
-        inflow_bc_func.x.scatter_forward()
+        inflow_bc_func.x.array[:] = inflow_profile.x.array * (1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0))
         p_in.value = p_in_max if t_ramp_p is None else p_in_max * min(t / t_ramp_p, 1.0)
 
         v_old.x.array[:] = v.x.array[:]

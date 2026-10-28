@@ -14,9 +14,9 @@ import pytest
 import scifem
 import ufl
 from mpi4py import MPI
-from xfsi_solver.tools.qoi import drag_lift_forms
+from xfsi_solver.tools.qoi import drag_lift_forms, find_point_dof
 
-from aneurysm_qoi import DOME_NORMAL, DOME_POINT, WSS_EPSILON, aneurysm_qois
+from aneurysm_qoi import DOME_NORMAL, DOME_POINT, WSS_EPSILON, aneurysm_qois, nearest_facet_node
 from boundary_tags import CellTag, FacetTag
 
 MESH_PATH = Path(__file__).parent / "new_meshes" / "final_mesh_100k_tagged.xdmf"
@@ -167,3 +167,26 @@ def test_affine_state(problem):
     if comm.rank == 0:
         expected = [*force, p0, wss_mean, wss_max, *u_spot, u_spot @ DOME_NORMAL, dV]
         np.testing.assert_allclose(row, expected, rtol=1e-10)
+
+
+@pytest.mark.parametrize(("mesh_name", "max_distance"), [("final_mesh_100k", 1e-12), ("final_mesh_200k", 4e-5)])
+def test_dome_node(mesh_name, max_distance):
+    """The dome node is DOME_POINT on final_mesh_100k, and the P2 node on the FSI wall nearest it on the others,
+    which the solid displacement has on exactly one rank."""
+    mesh_path = MESH_PATH.with_name(f"{mesh_name}_tagged.xdmf")
+    if not mesh_path.exists():
+        pytest.skip(f"{mesh_path} not found")
+    comm = MPI.COMM_WORLD
+    with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
+        mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        cell_tags = infile.read_meshtags(mesh, name="cell_tags")
+        mesh.topology.create_connectivity(mesh.topology.dim - 1, mesh.topology.dim)
+        facet_tags = infile.read_meshtags(mesh, name="facet_tags")
+    solid_mesh, _, _, _ = dolfinx.mesh.create_submesh(mesh, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
+    element = ("P", 2, (3,))
+
+    dome_node = nearest_facet_node(dolfinx.fem.functionspace(mesh, element), facet_tags.find(FacetTag.FSI), DOME_POINT)
+
+    assert np.linalg.norm(dome_node - DOME_POINT) <= max_distance
+    assert np.all(comm.allgather(dome_node) == dome_node)
+    find_point_dof(dolfinx.fem.functionspace(solid_mesh, element), dome_node, atol=1e-9)

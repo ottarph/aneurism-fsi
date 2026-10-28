@@ -37,20 +37,19 @@ class FacetTag(IntEnum):
 class LegacyFacetTag(IntEnum):
     """Facet tags in the original turtleFSI meshes (meshes/*.h5).
 
-    The inlet and outlets are checked for final_mesh_100k.h5 (and
-    final_mesh_100k_refined.h5, which has the same openings) only, against
-    the anatomy in Souche & Valen-Sendstad (J. Biomech. 145, 2022): a
+    The three openings are tagged 2, 3 and 4, but in a different order in
+    each mesh, so bc_facet_tags tells them apart by area instead. The
+    anatomy, from Souche & Valen-Sendstad (J. Biomech. 145, 2022), is a
     sidewall aneurysm on the internal carotid artery (ICA), which splits into
     the middle (MCA) and anterior (ACA) cerebral arteries after the sac. The
-    inlet is the largest opening, on the far side of the sac from the other
-    two. Aneu10a.py defaults to inlet 4 and slurm_script uses inlet 3, so
-    check the tags again for other meshes.
+    inlet is the proximal ICA, the largest opening (3.6 mm equivalent
+    diameter), then the MCA (2.6 mm) and the ACA (1.5 mm).
     """
 
     BOUNDARY_LAYER = 1  # interior fluid facets, not a boundary
-    INLET = 2  # proximal ICA, 3.58 mm equivalent diameter
-    OUTLET_1 = 4  # MCA, 2.54 mm
-    OUTLET_2 = 3  # ACA, 1.50 mm
+    OPENING_A = 2
+    OPENING_B = 3
+    OPENING_C = 4
     SOLID_ENDS = 11
     INTERFACE = 22
     OUTER = 33
@@ -69,15 +68,31 @@ def facets_in_sphere(domain, facets, center=SPHERE_CENTER, radius=SPHERE_RADIUS)
     return np.linalg.norm(mids - np.asarray(center), axis=1) <= radius
 
 
+def tagged_area(domain, ft, value):
+    """Return the total area of the facets in ft with the given value."""
+    n_owned = domain.topology.index_map(ft.dim).size_local
+    facets = ft.indices[(ft.values == value) & (ft.indices < n_owned)]
+    geom = dolfinx.mesh.entities_to_geometry(domain, ft.dim, facets)
+    tri = domain.geometry.x[geom]
+    area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+    return domain.comm.allreduce(area)
+
+
 def bc_facet_tags(domain, legacy_ft, center=SPHERE_CENTER, radius=SPHERE_RADIUS):
-    """Map legacy facet tags onto FacetTag, splitting the wall at the sphere."""
+    """Map legacy facet tags onto FacetTag, splitting the wall at the sphere.
+
+    The openings are matched by area: the largest is the inlet, then
+    OUTLET_1 (MCA) and OUTLET_2 (ACA).
+    """
     old = legacy_ft.values
     inside = facets_in_sphere(domain, legacy_ft.indices, center, radius)
 
+    openings = (LegacyFacetTag.OPENING_A, LegacyFacetTag.OPENING_B, LegacyFacetTag.OPENING_C)
+    by_area = sorted(openings, key=lambda tag: tagged_area(domain, legacy_ft, tag), reverse=True)
+
     new = np.zeros_like(old)
-    new[old == LegacyFacetTag.INLET] = FacetTag.INLET
-    new[old == LegacyFacetTag.OUTLET_1] = FacetTag.OUTLET_1
-    new[old == LegacyFacetTag.OUTLET_2] = FacetTag.OUTLET_2
+    for legacy, tag in zip(by_area, (FacetTag.INLET, FacetTag.OUTLET_1, FacetTag.OUTLET_2), strict=True):
+        new[old == legacy] = tag
     new[old == LegacyFacetTag.SOLID_ENDS] = FacetTag.RIGID
 
     interface = old == LegacyFacetTag.INTERFACE

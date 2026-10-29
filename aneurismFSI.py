@@ -54,48 +54,109 @@ DEFAULT_DIRECT_SOLVER_OPTIONS = DEFAULT_SOLVER_OPTIONS | {
     "pc_factor_mat_solver_type": "mumps",
     "mat_mumps_cntl_1": 1e-4,
 }
-# The K_c options of threeDfsi_c0ip.
-DEFAULT_ITERATIVE_SOLVER_OPTIONS = DEFAULT_SOLVER_OPTIONS | {
-    "ksp_converged_reason": None,
-    # "ksp_monitor": None,
-    "ksp_type": "fgmres",
-    "ksp_rtol": 1e-5,
-    "ksp_atol": 1e-8,
-    "ksp_max_it": 200,
-    #
-    "pc_type": "fieldsplit",
-    "pc_fieldsplit_type": "schur",
-    "pc_fieldsplit_schur_fact_type": "upper",
-    # The pressure Schur complement S = -B A^{-1} G is dense and only applied as an operator, so it
-    # is preconditioned by the sparse approximation \hat S = -B diag(A)^{-1} G. The pressure term
-    # gives G = -B^T (up to quadrature, by the Piola identity), so \hat S = B diag(A)^{-1} B^T is a
-    # divergence of a gradient: close to a pressure Laplacian, scaled by about dt / rho_f, since the
-    # inertia term rho_f / dt dominates diag(A) at small time steps.
-    "pc_fieldsplit_schur_precondition": "selfp",
-    #
+DEFAULT_V_OPTIONS = {
     # One GAMG V-cycle on v, with the near-nullspace and block size attached to is_v.
-    "fieldsplit_v_ksp_type": "preonly",
-    "fieldsplit_v_pc_type": "gamg",
-    "fieldsplit_v_pc_gamg_threshold": 0.01,
-    "fieldsplit_v_pc_gamg_reuse_interpolation": True,
+    "ksp_type": "preonly",
+    "pc_type": "gamg",
+    "pc_gamg_threshold": 0.01,
+    "pc_gamg_reuse_interpolation": True,
     # GAMG smoothing with three steps of under-relaxed SOR per level. In parallel, PETSc's SOR is
     # Gauss-Seidel within each rank and Jacobi between ranks, which can diverge where the coupling
     # across a rank boundary is strong, such as in the thin, stiff beam: with omega = 1, GAMG
     # diverged for some partitions of the 3d mesh in threeDfsi_c0ip. There, on the fine mesh with
     # 64 ranks, three steps took a third fewer FGMRES iterations than PETSc's two, and omega = 0.4
     # fewer than 0.3, 0.5 and 0.6 (notes/fsi3d/implementation-log.md).
-    "fieldsplit_v_mg_levels_ksp_type": "richardson",
-    "fieldsplit_v_mg_levels_ksp_max_it": 3,
-    "fieldsplit_v_mg_levels_pc_type": "sor",
-    "fieldsplit_v_mg_levels_pc_sor_omega": 0.4,
-    # "fieldsplit_v_ksp_converged_reason": None,
-    #
-    # One BoomerAMG V-cycle on \hat S.
-    "fieldsplit_p_ksp_type": "preonly",
-    "fieldsplit_p_pc_type": "hypre",
-    "fieldsplit_p_pc_hypre_type": "boomeramg",
-    # "fieldsplit_p_ksp_converged_reason": None,
+    "mg_levels_ksp_type": "richardson",
+    "mg_levels_ksp_max_it": 3,
+    "mg_levels_pc_type": "sor",
+    "mg_levels_pc_sor_omega": 0.4,
+    # "ksp_converged_reason": None,
 }
+DEFAULT_P_OPTIONS = {
+    # One BoomerAMG V-cycle on \hat S.
+    "ksp_type": "preonly",
+    "pc_type": "hypre",
+    "pc_hypre_type": "boomeramg",
+    # hypre's recommendation for 3d problems; its default, 0.25, suits 2d.
+    "pc_hypre_boomeramg_strong_threshold": 0.5,
+    # "ksp_converged_reason": None,
+}
+# The K_c options of threeDfsi_c0ip, with a BoomerAMG strong threshold of 0.5.
+DEFAULT_ITERATIVE_SOLVER_OPTIONS = (
+    DEFAULT_SOLVER_OPTIONS
+    | {
+        "ksp_converged_reason": None,
+        # "ksp_monitor": None,
+        "ksp_type": "fgmres",
+        # On the medium mesh, rtol 1e-4 kept the Newton iterations of 1e-5 with a fifth fewer FGMRES
+        # iterations (notes/fsi3d/implementation-log.md).
+        "ksp_rtol": 1e-4,
+        "ksp_atol": 1e-8,
+        "ksp_max_it": 200,
+        #
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "schur",
+        "pc_fieldsplit_schur_fact_type": "upper",
+        # The pressure Schur complement S = -B A^{-1} G is dense and only applied as an operator, so it
+        # is preconditioned by the sparse approximation \hat S = -B diag(A)^{-1} G. The pressure term
+        # gives G = -B^T (up to quadrature, by the Piola identity), so \hat S = B diag(A)^{-1} B^T is a
+        # divergence of a gradient: close to a pressure Laplacian, scaled by about dt / rho_f, since the
+        # inertia term rho_f / dt dominates diag(A) at small time steps.
+        "pc_fieldsplit_schur_precondition": "selfp",
+    }
+    | {f"fieldsplit_v_0_{k}": v for k, v in DEFAULT_V_OPTIONS.items()}
+    | {f"fieldsplit_p_1_{k}": v for k, v in DEFAULT_P_OPTIONS.items()}
+)
+# The velocity block of MUMPS_ON_SOLID, split into the dofs on solid cells (with the interface), s, and
+# the fluid dofs, f.
+DEFAULT_V_S_OPTIONS = {
+    # MUMPS LU on v_s.
+    "ksp_type": "preonly",
+    "pc_type": "lu",
+    "pc_factor_mat_solver_type": "mumps",
+}
+# Block Jacobi on v_f, one block per rank, with ILU(0) on each block. The fluid rows are dominated by
+# the mass, rho_f / dt M, and couple only neighbouring dofs, so they need no coarse grid: on the medium
+# and the fine mesh with dt = 0.004, block Jacobi took twice the FGMRES iterations of one GAMG V-cycle
+# (DEFAULT_V_OPTIONS, with the block size attached to is_v_f), but 17% and 22% less time per step
+# (notes/fsi3d/implementation-log.md). Where the viscous term, nu dt / h^2, or the convection, U dt / h,
+# outgrows the mass, at larger dt or on finer meshes, use DEFAULT_V_OPTIONS here instead.
+DEFAULT_V_F_OPTIONS = {
+    "ksp_type": "preonly",
+    "pc_type": "bjacobi",
+    "sub_pc_type": "ilu",
+}
+# The Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS, with the velocity block split again,
+# multiplicatively, into the solid dofs, solved exactly, and the fluid dofs, by block Jacobi with
+# ILU(0). The solid rows are dominated by the solid stiffness, where the SOR smoothing of GAMG, which is
+# Jacobi between ranks, depends on the partition; an exact solve does not. The fluid rows are dominated
+# by the mass. Needs requires_v_sub_IS=True in solve, which sets the inner ISes.
+MUMPS_ON_SOLID = (
+    DEFAULT_SOLVER_OPTIONS
+    | {
+        "ksp_converged_reason": None,
+        "ksp_type": "fgmres",
+        # As in DEFAULT_ITERATIVE_SOLVER_OPTIONS, here with a quarter fewer FGMRES iterations than 1e-5;
+        # 1e-3 and looser took more Newton iterations.
+        "ksp_rtol": 1e-4,
+        "ksp_atol": 1e-8,
+        "ksp_max_it": 200,
+        #
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "schur",
+        "pc_fieldsplit_schur_fact_type": "upper",
+        # The selfp approximation of the Schur complement, as in DEFAULT_ITERATIVE_SOLVER_OPTIONS.
+        "pc_fieldsplit_schur_precondition": "selfp",
+        #
+        # v split again, multiplicatively, into its solid (with the interface) and fluid dofs.
+        "fieldsplit_v_0_ksp_type": "preonly",
+        "fieldsplit_v_0_pc_type": "fieldsplit",
+        "fieldsplit_v_0_pc_fieldsplit_type": "multiplicative",
+    }
+    | {f"fieldsplit_v_0_fieldsplit_s_{k}": v for k, v in DEFAULT_V_S_OPTIONS.items()}
+    | {f"fieldsplit_v_0_fieldsplit_f_{k}": v for k, v in DEFAULT_V_F_OPTIONS.items()}
+    | {f"fieldsplit_p_1_{k}": v for k, v in DEFAULT_P_OPTIONS.items()}
+)
 
 
 def solve(
@@ -133,6 +194,7 @@ def solve(
     max_quadrature_degree=8,
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
+    requires_v_sub_IS=False,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -144,7 +206,11 @@ def solve(
 
     The solver is that of threeDfsi_simplified.py, Newton's method on the velocity and pressure only, with
     the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
-    ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The mesh at ``mesh_path`` is the XDMF file
+    ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The (v, p) solve is set by ``solver_options``:
+    ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
+    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
+    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells,
+    by MUMPS LU, and the fluid dofs, by block Jacobi with ILU(0). The mesh at ``mesh_path`` is the XDMF file
     from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those of
     ``threeDfsi_simplified.solve``.
     """
@@ -551,7 +617,7 @@ def solve(
     jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
 
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
-    # matrix holds as separate matrices; LU needs the Jacobian as one matrix.
+    # matrix holds as separate matrices. MUMPS also works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
@@ -564,59 +630,104 @@ def solve(
         petsc_options=solver_options,
     )
 
+    opts = PETSc.Options()
+    opts["options_left"] = None
+
     if use_fieldsplit:
-        # NonlinearProblem gives the PC the nest index sets only if it has a preconditioner form, and
-        # then names the splits v_0 and p_1, so set them here with the names of the fieldsplit_v_ and
-        # fieldsplit_p_ options.
         is_v, is_p = problem.A.getNestISs()[0]
-        # The owned v dofs are stored interleaved per node, (x, y, z), so A has block size 3, which GAMG
-        # uses for its aggregates. PCFIELDSPLIT attaches the near-nullspace to A when it extracts it.
-        is_v.setBlockSize(V.dofmap.index_map_bs)
-        is_v.compose("nearnullspace", rigid_body_modes(V))
-        problem.solver.getKSP().getPC().setFieldSplitIS(("v", is_v), ("p", is_p))
+
+        if not requires_v_sub_IS:
+            is_v.setBlockSize(V.dofmap.index_map_bs)
+            is_v.compose("nearnullspace", rigid_body_modes(V))
+
+        problem.solver.getKSP().getPC().setFieldSplitIS(("v_0", is_v), ("p_1", is_p))
 
         # The fieldsplit calls setFromOptions on its sub-KSPs in PCSetUp, in the first solve, after
         # dolfinx means to have deleted the options in petsc_options. Its deletion, under a pushed
         # prefix, has no effect with petsc4py 3.25, so they stay; set those of the sub-KSPs again, so
         # that this does not depend on it.
-        opts = PETSc.Options()
         opts.prefixPush(problem.solver.getOptionsPrefix())
         for key, value in solver_options.items():
             if key.startswith("fieldsplit_"):
                 opts[key] = value
         opts.prefixPop()
 
+        # The solid (with the interface) and fluid dofs of v, in the numbering of the v block, which the
+        # outer fieldsplit takes from the nest as is: V's own global numbering, not the nest's.
+        bs = V.dofmap.index_map_bs
+        num_owned_nodes = V.dofmap.index_map.size_local
+        solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
+        solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
+        in_solid = np.zeros(bs * num_owned_nodes, dtype=bool)
+        in_solid[(bs * solid_nodes[:, None] + np.arange(bs)).ravel()] = True
+        offset = bs * V.dofmap.index_map.local_range[0]
+        is_v_s = PETSc.IS().createGeneral((offset + np.flatnonzero(in_solid)).astype(PETSc.IntType), comm=comm)
+        is_v_f = PETSc.IS().createGeneral((offset + np.flatnonzero(~in_solid)).astype(PETSc.IntType), comm=comm)
+        # With GAMG on v_f (DEFAULT_V_OPTIONS), GAMG aggregates per node, with the translations as
+        # near-nullspace.
+        is_v_f.setBlockSize(bs)
+
     # The linear solve for the end-of-run summary, built here so that options without the keys it
-    # reads fail before the time loop, not after it.
+    # reads fail before the time loop, not after it
     options = solver_options
-    if use_fieldsplit:
-        gamg_description = (
-            "GAMG built from A (rigid body modes as near-nullspace),\n"
-            f"      {options['fieldsplit_v_mg_levels_ksp_type']} with "
-            f"{options['fieldsplit_v_mg_levels_pc_type']} smoothing"
-        )
-        if "fieldsplit_v_mg_levels_ksp_max_it" in options:
-            gamg_description += f", {options['fieldsplit_v_mg_levels_ksp_max_it']} steps per level"
-        if "fieldsplit_v_mg_levels_pc_sor_omega" in options:
-            gamg_description += f", omega = {options['fieldsplit_v_mg_levels_pc_sor_omega']}"
-        p_pc_description = options["fieldsplit_p_pc_type"]
+    if options in (DEFAULT_ITERATIVE_SOLVER_OPTIONS, MUMPS_ON_SOLID):
+
+        def smoothing_description(prefix):
+            """The GAMG smoothing of the sub-KSP with the options prefix ``prefix``."""
+            description = (
+                f"{options[prefix + 'mg_levels_ksp_type']} with {options[prefix + 'mg_levels_pc_type']} smoothing"
+            )
+            details = []
+            if prefix + "mg_levels_ksp_max_it" in options:
+                details.append(f"{options[prefix + 'mg_levels_ksp_max_it']} steps")
+            if prefix + "mg_levels_pc_sor_omega" in options:
+                details.append(f"omega = {options[prefix + 'mg_levels_pc_sor_omega']}")
+            return description + (f" ({', '.join(details)})" if details else "")
+
+        if options == DEFAULT_ITERATIVE_SOLVER_OPTIONS:
+            v_pc_description = (
+                "one V-cycle of GAMG built from A (rigid body modes as near-nullspace),\n"
+                f"      {smoothing_description('fieldsplit_v_0_')}"
+            )
+        else:
+            s_prefix, f_prefix = "fieldsplit_v_0_fieldsplit_s_", "fieldsplit_v_0_fieldsplit_f_"
+            if options[f_prefix + "pc_type"] == "gamg":
+                f_description = (
+                    f"one V-cycle of GAMG\n      (translations as near-nullspace), {smoothing_description(f_prefix)}"
+                )
+            else:
+                f_pc_name = {"bjacobi": "block Jacobi"}.get(
+                    options[f_prefix + "pc_type"], options[f_prefix + "pc_type"]
+                )
+                f_description = f"{f_pc_name} with {options[f_prefix + 'sub_pc_type'].upper()} on each rank"
+            v_pc_description = (
+                f"a {options['fieldsplit_v_0_pc_fieldsplit_type']} fieldsplit of A into the velocity dofs on\n"
+                f"      solid cells (with the interface), by {options[s_prefix + 'pc_factor_mat_solver_type'].upper()} "
+                f"{options[s_prefix + 'pc_type'].upper()}, and the fluid dofs, by {f_description}"
+            )
+        p_pc_description = options["fieldsplit_p_1_pc_type"]
         if p_pc_description == "hypre":
-            p_pc_description += f" {options.get('fieldsplit_p_pc_hypre_type', 'boomeramg')}"  # the default type
+            p_pc_description += f" {options.get('fieldsplit_p_1_pc_hypre_type', 'boomeramg')}"  # the default type
+            if "fieldsplit_p_1_pc_hypre_boomeramg_strong_threshold" in options:
+                p_pc_description += (
+                    f" (strong threshold {options['fieldsplit_p_1_pc_hypre_boomeramg_strong_threshold']})"
+                )
         linear_solve_description = (
-            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}) on the nest Jacobian, "
-            f"preconditioned by the {options['pc_fieldsplit_schur_fact_type']} Schur\n"
-            f"    factor, one V-cycle of {gamg_description}, for A^{{-1}},\n"
+            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}, atol {options['ksp_atol']:g}) on the nest "
+            f"Jacobian, preconditioned by the\n    {options['pc_fieldsplit_schur_fact_type']} Schur factor, "
+            f"{v_pc_description}, for A^{{-1}},\n"
             f"    one V-cycle of {p_pc_description} on -B diag(A)^{{-1}} G "
             f"({options['pc_fieldsplit_schur_precondition']}), for S^{{-1}}\n"
         )
-    else:
+    elif options == DEFAULT_DIRECT_SOLVER_OPTIONS:
         linear_solve_description = f"{options['pc_factor_mat_solver_type'].upper()} {options['pc_type'].upper()}\n"
+    else:
+        linear_solve_description = "custom PETSc options\n" + "".join(f"    {k}: {v}\n" for k, v in options.items())
 
     # Add extra callbacks to change how residual and jacobian is assembled,
     # to account for test function restriction on the interface.
 
     solver = problem.solver
-    b_vec, (fem_residual, res_args, res_kargs) = solver.getFunction()
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
     # State of the Jacobian reuse in wrapped_jacobian_approximate. previous_norm is the
@@ -625,6 +736,7 @@ def solve(
         "assembled": False,
         "previous_norm": None,
         "num_assemblies": 0,
+        "inner_split_set": False,
     }
 
     def wrapped_jacobian(snes: PETSc.SNES, x: PETSc.Vec, J: PETSc.Mat, P: PETSc.Mat) -> None:
@@ -639,6 +751,16 @@ def solve(
         fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
+
+        if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
+            # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
+            # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
+            ksp = snes.getKSP()
+            ksp.setOperators(J, P)
+            ksp.getPC().setUp()
+            ksp_v, _ = ksp.getPC().getFieldSplitSubKSP()
+            ksp_v.getPC().setFieldSplitIS(("s", is_v_s), ("f", is_v_f))
+            jacobian_state["inner_split_set"] = True
 
     solver.setJacobian(wrapped_jacobian, J_mat, P_mat)
 
@@ -680,15 +802,26 @@ def solve(
     num_v = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
 
     # The Dirichlet values of u_f are u_s on the movable (FSI) boundary and 0 on the rest of the fluid
-    # boundary. interpolate_nonmatching locates the points across the ranks, so it does not depend on
-    # which solid cells a rank holds. The meshes do not move, so the search is done once. It writes only
-    # the dofs of the cells it is given, so these are all local fluid cells with an FSI dof, including
-    # cells that touch the interface only at a vertex or an edge: locate_dofs_topological finds the FSI
-    # dofs also on ranks that hold them only through such cells (remote=True), which no FSI facet of the
-    # rank would reach. It does not give 0 at the other dofs of these cells: points in the bounding box
-    # of a solid cell get u_s extrapolated from the nearest one, also on the inlet and outlets next to
-    # the solid end rings, so every node off the FSI interface is reset to 0 after it. On NO_SLIP, u_s
-    # is 0 already, since v vanishes there.
+    # boundary. They pass through u_s_parent on the parent mesh, which is u_s on the solid cells and 0 on
+    # the rest. The cells and dofs of the meshes match, so interpolating u_s_parent into U_f on fluid
+    # cells is exact, and gives u_s at the dofs shared with the solid and 0 at the others. Of the shared
+    # dofs off the FSI interface, those on NO_SLIP have u_s = 0, since v vanishes there, and those next to
+    # the solid end rings u_s = 0 by the RIGID condition. The owner of an interface dof need not
+    # hold a solid cell with it, as its cells with that dof may be fluid cells that touch the interface
+    # only at a vertex or an edge, so the ranks that do hold one add their values into the owner by a
+    # reverse scatter, and the owner divides the sum by the number of such ranks, solid_rank_count.
+    U_parent = u.function_space
+    num_u_parent = U_parent.dofmap.index_map.size_local * block_size_u
+    u_s_parent = dolfinx.fem.Function(U_parent)
+    u_s_parent.x.array.reshape(-1, block_size_u)[U_parent.dofmap.list[solid_parent_cells], :] = 1.0
+    u_s_parent.x.scatter_reverse(dolfinx.la.InsertMode.add)
+    solid_rank_count = np.maximum(u_s_parent.x.array[:num_u_parent], 1.0)  # 1 where no rank adds a value
+
+    # Interpolation writes only the dofs of the cells it is given, and the other dofs of u_f_bc_func stay
+    # 0, so it is done on the local fluid cells with an interface dof, including cells that touch the
+    # interface only at a vertex or an edge: locate_dofs_topological finds the interface dofs also on
+    # ranks that hold them only through such cells (remote=True), which no interface facet of the rank
+    # would reach.
     fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
@@ -700,9 +833,7 @@ def solve(
         remote=True,
     )
     movable_cells = fluid_cells[np.isin(U_f.dofmap.list[fluid_cells], fluid_movable_dofs).any(axis=1)]
-    movable_data = dolfinx.fem.create_interpolation_data(U_f, U_s, movable_cells, padding=1e-8)
-    # Owned nodes off the FSI interface; ghosts get their owners' values from scatter_forward
-    fluid_reset_nodes = np.setdiff1d(np.arange(U_f.dofmap.index_map.size_local, dtype=np.int32), fluid_movable_dofs)
+    movable_parent_cells = fluid_cell_map.sub_topology_to_topology(movable_cells, inverse=False)
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -720,9 +851,12 @@ def solve(
         )
         u_s_bc.set(u_s.x.array)
 
-        u_f_bc_func.interpolate_nonmatching(u_s, movable_cells, movable_data)
-        # Clear the values extrapolated off the FSI interface. The reshape is a view of x.array.
-        u_f_bc_func.x.array.reshape(-1, U_f.dofmap.index_map_bs)[fluid_reset_nodes, :] = 0.0
+        u_s_parent.x.array[:] = 0.0
+        u_s_parent.interpolate(u_s, cells0=solid_cells, cells1=solid_parent_cells)
+        u_s_parent.x.scatter_reverse(dolfinx.la.InsertMode.add)
+        u_s_parent.x.array[:num_u_parent] /= solid_rank_count
+        u_s_parent.x.scatter_forward()
+        u_f_bc_func.interpolate(u_s_parent, cells0=movable_parent_cells, cells1=movable_cells)
         u_f_bc_func.x.scatter_forward()
 
         mesh_motion.solve()
@@ -846,7 +980,10 @@ def main():
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+    # solver_options = MUMPS_ON_SOLID
+    # requires_v_sub_IS = True
     solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
+    requires_v_sub_IS = False
     solve(
         mesh_path=mesh_path,
         T=T,
@@ -861,6 +998,7 @@ def main():
         max_quadrature_degree=max_quadrature_degree,
         mesh_motion_max_quadrature_degree=mesh_motion_max_quadrature_degree,
         solver_options=solver_options,
+        requires_v_sub_IS=requires_v_sub_IS,
         restart=args.restart,
         initial_state_dir=args.initial_state_dir,
     )

@@ -1,5 +1,5 @@
 #!/bin/bash -l
-# Run the aneurysm FSI problem with aneurismFSI_new.solve() on final_mesh_100k on one eX3 node, by default
+# Run the aneurysm FSI problem with aneurismFSI.solve() on final_mesh_100k on one eX3 node, by default
 # up to t = 1 with dt = 1e-4 and the direct (MUMPS LU) solver. Based on jobs/threeDfsi_c0ip.sh of
 # fenicsx_fsi_solver.
 #
@@ -20,10 +20,6 @@
 # mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs, by
 # MUMPS LU, and the fluid dofs, by block Jacobi with ILU; run with requires_v_sub_IS=True).
 #
-# SOLVER_MODULE is the module solve() comes from: aneurismFSI_new, rebuilt on fenicsx_fsi_solver at
-# the pinned commit, or aneurismFSI, the solver it replaces once the two agree, which has no
-# mumps_on_solid.
-#
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, checkpoints,
 # VTX output, QoI figures and a record of the code version and arguments. The job log goes to
 # ~/aneurismFSI/logs, which Slurm does not create: make it before the first submission,
@@ -40,7 +36,7 @@
 # or on a compute node (srun), after activating the environment as below, that everything it
 # needs imports:
 #   PYTHONPATH=/home/hellanottar/code/aneurism-fsi:/home/hellanottar/code/aneurism-fsi/external/fenicsx_fsi_solver/src \
-#       python -c "import aneurismFSI_new, xfsi_solver.scripts.plot_qois, io4dolfinx, scifem"
+#       python -c "import aneurismFSI, xfsi_solver.scripts.plot_qois, io4dolfinx, scifem"
 #
 # The mesh is small (87k cells), and MUMPS gains little from many ranks on it, so the job takes 32
 # ranks, split evenly over the two sockets, and not the whole node. On a workstation, 24 ranks took
@@ -80,14 +76,13 @@ GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
 SOLVER=${SOLVER:-direct}
-SOLVER_MODULE=${SOLVER_MODULE:-aneurismFSI_new}
 U_IN=${U_IN:-0.611}
 P_IN_MAX=${P_IN_MAX:-5333.0}
 T_RAMP_U=${T_RAMP_U:-0.05}
 T_RAMP_P=${T_RAMP_P:-0.05}
 RESTART=${RESTART:-False}
 
-# Only MUMPS_ON_SOLID splits the velocity block, and only aneurismFSI_new takes requires_v_sub_IS
+# Only MUMPS_ON_SOLID splits the velocity block
 REQUIRES_V_SUB_IS_ARG=
 case $SOLVER in
     direct) SOLVER_OPTIONS=DEFAULT_DIRECT_SOLVER_OPTIONS ;;
@@ -139,7 +134,7 @@ cd "$RUN_DIR"
 
 # Every rank runs the call from -c; a script on stdin would only reach rank 0
 PY=$(cat <<EOF
-from $SOLVER_MODULE import $SOLVER_OPTIONS, solve
+from aneurismFSI import $SOLVER_OPTIONS, solve
 
 solve(
     mesh_path="$MESH",
@@ -178,7 +173,7 @@ EOF
 echo "$PY"
 
 # Plot the QoIs of the whole run (with any earlier restarts) into RUN_DIR/figures, as main() of
-# aneurismFSI_new.py does. Run serially after the solve, since every rank of the solve would plot.
+# aneurismFSI.py does. Run serially after the solve, since every rank of the solve would plot.
 PLOT=$(cat <<EOF
 from xfsi_solver.scripts.plot_qois import plot_run_qois
 

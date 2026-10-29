@@ -6,7 +6,7 @@
 #     fenicsx_fsi_solver
 #     https://github.com/ottarph/fenicsx_fsi_solver.git
 #     restricted
-#     559017c7059cf15ed5bd12f8cb30fa4545d3d05d
+#     07d477a8ff7145cdef05e17aabccc066cef232fe
 
 import sys
 import warnings

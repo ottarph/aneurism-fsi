@@ -17,8 +17,9 @@
 #
 # SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
-# mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs, by
-# MUMPS LU, and the fluid dofs, by block Jacobi with ILU; run with requires_v_sub_IS=True).
+# mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs
+# within MUMPS_SPHERE_MARGIN metres of the aneurysm sphere, by MUMPS LU, the other solid dofs, by
+# Jacobi, and the fluid dofs, by block Jacobi with ILU; run with requires_v_sub_IS=True).
 #
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, checkpoints,
 # VTX output, QoI figures and a record of the code version and arguments. The job log goes to
@@ -76,6 +77,7 @@ GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
 SOLVER=${SOLVER:-direct}
+MUMPS_SPHERE_MARGIN=${MUMPS_SPHERE_MARGIN:-1.0e-3}
 U_IN=${U_IN:-0.611}
 P_IN_MAX=${P_IN_MAX:-5333.0}
 T_RAMP_U=${T_RAMP_U:-0.05}
@@ -89,7 +91,8 @@ case $SOLVER in
     iterative) SOLVER_OPTIONS=DEFAULT_ITERATIVE_SOLVER_OPTIONS ;;
     mumps_on_solid)
         SOLVER_OPTIONS=MUMPS_ON_SOLID
-        REQUIRES_V_SUB_IS_ARG="    requires_v_sub_IS=True,"
+        REQUIRES_V_SUB_IS_ARG="    requires_v_sub_IS=True,
+    mumps_sphere_margin=$MUMPS_SPHERE_MARGIN,"
         ;;
     *)
         echo "SOLVER must be direct, iterative or mumps_on_solid, not $SOLVER" >&2

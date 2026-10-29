@@ -1,1 +1,1 @@
-fenicsx_fsi_solver https://github.com/ottarph/fenicsx_fsi_solver.git restricted 62e795e3763e8c7e635fa31c9a684e1777375614
+fenicsx_fsi_solver https://github.com/ottarph/fenicsx_fsi_solver.git restricted 559017c7059cf15ed5bd12f8cb30fa4545d3d05d

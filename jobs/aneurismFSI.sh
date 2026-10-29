@@ -83,6 +83,12 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 T_RAMP_U=${T_RAMP_U:-0.05}
 T_RAMP_P=${T_RAMP_P:-0.05}
 RESTART=${RESTART:-False}
+# A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
+SOLVER_OPTIONS_UPDATE=${SOLVER_OPTIONS_UPDATE:-}
+# srun --cpu-bind. Where Slurm counts each hardware thread as a core (rome16q except n049), "cores"
+# may put two ranks on one core; there, with --exclusive, bind to the first thread of each core
+# instead, e.g. CPU_BIND=map_cpu:0,1,...,15.
+CPU_BIND=${CPU_BIND:-cores}
 
 # Only MUMPS_ON_SOLID splits the velocity block
 REQUIRES_V_SUB_IS_ARG=
@@ -99,6 +105,7 @@ case $SOLVER in
         exit 1
         ;;
 esac
+SOLVER_OPTIONS_ARG=$SOLVER_OPTIONS${SOLVER_OPTIONS_UPDATE:+ | $SOLVER_OPTIONS_UPDATE}
 
 if [[ ! -f $MESH ]]; then
     echo "Mesh $MESH not found; copy it to the checkout first" >&2
@@ -146,7 +153,7 @@ solve(
     output_path="$RUN_DIR/pv/$RUN_NAME.bp",
     output_path_p="$RUN_DIR/pv/${RUN_NAME}_p.bp",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
-    solver_options=$SOLVER_OPTIONS,
+    solver_options=$SOLVER_OPTIONS_ARG,
 $REQUIRES_V_SUB_IS_ARG
     U_in=$U_IN,
     t_ramp_u=$T_RAMP_U,
@@ -206,7 +213,7 @@ export OMPI_MCA_pml=ucx
 #
 # Plot also after a failed solve, to see how far it got, but still let the job fail with it
 status=0
-srun --mpi=pmix --cpu-bind=cores python -u -c "$PY" || status=$?
+srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
 
 python -u -c "$PLOT"
 exit $status

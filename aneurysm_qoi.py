@@ -34,10 +34,10 @@ ANEURYSM_QOI_LABELS = {
     "dV": "Volume change of the sac [m$^3$]",
 }
 
-# The dome: the FSI vertex farthest from the clamped wall, on final_mesh_100k only. atol must be below the
-# ~54 um gap to the nearest other P2 node; the default 1e-4 matches 3 nodes.
+# The dome: the FSI vertex farthest from the clamped wall on final_mesh_100k. The other meshes have no node
+# there, and their farthest vertices wander by up to 0.5 mm, so the QoIs take the P2 node on the FSI wall
+# nearest this point instead, 34 to 84 um from it on the 200k to 800k meshes.
 DOME_POINT = np.array([0.0287731, 0.0206753, 0.0286068])
-DOME_ATOL = 1e-6
 # The outward wall normal at the dome, out of the lumen, computed from the legacy mesh.
 DOME_NORMAL = np.array([0.403, 0.880, -0.251])
 DOME_NORMAL /= np.linalg.norm(DOME_NORMAL)
@@ -77,6 +77,17 @@ def facet_area(mesh: dolfinx.mesh.Mesh, facets: np.ndarray) -> float:
     return mesh.comm.allreduce(local, op=MPI.SUM)
 
 
+def nearest_facet_node(space: dolfinx.fem.FunctionSpace, facets: np.ndarray, point: np.ndarray) -> np.ndarray:
+    """Coordinates of the node of ``space`` on ``facets`` nearest to ``point``, on every rank. Collective."""
+    comm = space.mesh.comm
+    dofs = dolfinx.fem.locate_dofs_topological(space, space.mesh.topology.dim - 1, facets)
+    coordinates = space.tabulate_dof_coordinates()[dofs]
+    distances = np.linalg.norm(coordinates - point, axis=1)
+    nearest = np.argmin(distances) if len(dofs) > 0 else None
+    _, root = comm.allreduce((distances[nearest] if nearest is not None else np.inf, comm.rank), op=MPI.MINLOC)
+    return comm.bcast(coordinates[nearest] if comm.rank == root else None, root=root)
+
+
 def aneurysm_qois(
     mesh: dolfinx.mesh.Mesh,
     u_f: dolfinx.fem.Function,
@@ -106,7 +117,8 @@ def aneurysm_qois(
     - ``wss_mean``: the mean wall shear stress, ∫ |tau| dA / A, with tau = t - (t . n) n the tangential part of
       the traction t = sigma n, and n the unit normal of the current configuration, out of the fluid;
     - ``wss_max``: the maximum of |tau| at the P2 nodes of the FSI facets, from each fluid cell on the wall;
-    - ``u_x``, ``u_y``, ``u_z``: the displacement of the dome node ``DOME_POINT``;
+    - ``u_x``, ``u_y``, ``u_z``: the displacement of the dome, at the P2 node on the FSI wall nearest
+      ``DOME_POINT``;
     - ``u_n``: its component along the outward wall normal ``DOME_NORMAL``;
     - ``dV``: the volume change of the sac, ∫ u_f . N dA, to first order in u_f, with N out of the fluid, so
       that dV > 0 when the sac inflates. u_f is u_s on the interface and 0 on the rest of the lumen wall.
@@ -154,7 +166,11 @@ def aneurysm_qois(
     wss_expression = dolfinx.fem.Expression(wss, facet_points, entity_maps=entity_maps)
     wss_entities = fluid_entities.reshape(-1, 2)
 
-    spot_dof = find_point_dof(u_s.function_space, DOME_POINT, atol=DOME_ATOL)
+    # The P2 nodes of v on the FSI facets are those of u_s there, with the same coordinates
+    dome_node = nearest_facet_node(v.function_space, fsi_facets, DOME_POINT)
+    spot_dof = find_point_dof(u_s.function_space, dome_node, atol=1e-9)
+    if comm.rank == 0:
+        print(f"Dome node: {dome_node}, {np.linalg.norm(dome_node - DOME_POINT) * 1e6:.1f} um from DOME_POINT")
     bs = u_s.function_space.dofmap.index_map_bs
 
     def measure():

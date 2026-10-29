@@ -6,6 +6,7 @@
 
 import sys
 import warnings
+from pathlib import Path
 from timeit import default_timer as timer
 
 import dolfinx
@@ -166,6 +167,7 @@ def solve(
     output_path,
     output_path_p,
     qoi_path,
+    output_path_cell_tags=None,
     elements={  # noqa: B006
         "U": ("P", 2, (3,)),
         "V": ("P", 2, (3,)),
@@ -211,7 +213,9 @@ def solve(
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
     ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells,
     by MUMPS LU, and the fluid dofs, by block Jacobi with ILU(0). The mesh at ``mesh_path`` is the XDMF file
-    from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those of
+    from make_tagged_mesh.py, with the tags of boundary_tags.py. With ``vtx_save_every``, the cell tags are
+    written once to ``output_path_cell_tags``, by default ``output_path`` with ``_cell_tags`` added to its
+    name, for splitting the VTX output into fluid and solid in ParaView. The other arguments are those of
     ``threeDfsi_simplified.solve``.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
@@ -381,7 +385,9 @@ def solve(
     # Set up output, checkpointing, and qoi tracking.
 
     # (t, step) are the time and number of completed steps of the current state
-    t, step, checkpointer, (output_path, output_path_p) = load_start_state(
+    if output_path_cell_tags is None:
+        output_path_cell_tags = str(Path(output_path).with_name(f"{Path(output_path).stem}_cell_tags.bp"))
+    t, step, checkpointer, (output_path, output_path_p, output_path_cell_tags) = load_start_state(
         mesh,
         checkpoint_fields,
         t0=t0,
@@ -393,7 +399,7 @@ def solve(
         checkpoint_every=checkpoint_every,
         initial_state_dir=initial_state_dir,
         submeshes=[(fluid_mesh, fluid_cell_map)],
-        output_paths=[output_path, output_path_p],
+        output_paths=[output_path, output_path_p, output_path_cell_tags],
         write_vtx=vtx_save_every is not None,
     )
     displacement.scatter()  # u_s, u_f <- u, which is 0 on a new run from rest
@@ -406,6 +412,15 @@ def solve(
             dolfinx.io.VTXWriter(comm, path, functions, engine="BP4", mesh_policy=dolfinx.io.VTXMeshPolicy.reuse)
             for path, functions in [(output_path, [u, v]), (output_path_p, [p])]
         ]
+
+        # The cell tags as a DG0 function, written once at the start time in a file of their own, which
+        # ParaView shows at every time. Its cells are those of the (u, v) file, ghosts included and in the
+        # same order, since both come from the same mesh, so Append Attributes joins them for a Threshold.
+        tag = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("DG", 0)), name="cell_tags")
+        tag.x.array[tag.function_space.dofmap.list[cell_tags.indices, 0]] = cell_tags.values
+        tag.x.scatter_forward()
+        with dolfinx.io.VTXWriter(comm, output_path_cell_tags, [tag], engine="BP4") as tag_writer:
+            tag_writer.write(t)
 
     # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
     measure_qois = aneurysm_qois(

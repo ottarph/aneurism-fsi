@@ -28,12 +28,19 @@
 #            SCALING_PARTITIONS, at half and all of its cores, and direct LU on 64 defq ranks as the
 #            reference of the QoI differences. Submitted while its warm-up is queued or running,
 #            a run waits for it to finish (--dependency=afterok).
+#   telescope  as m1mm_defq of the scaling stage on 64 ranks, with the MUMPS solve of the solid dofs
+#            near the sphere, v_s, through PCTELESCOPE on 64 / f of them, for f in TELESCOPE_FACTORS.
+#            MUMPS spreads its work over all ranks of its communicator, however few of them own the
+#            rows of v_s, and with 64 ranks its forward and backward solves, one per FGMRES iteration,
+#            may be mostly communication.
+# The runs of the scaling and telescope stages print PETSc's -log_view at the end.
 # Shortly after the ramps, the 400k run took about 10% less time per step than from t = 0.1 on,
 # so compare the times of these stages with each other rather than with the full runs.
 #   ONLY=warmup SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SCALING_PARTITIONS="defq xeonmaxq" SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SCALING_MESHES=600k SUBMIT=1 bash jobs/margin_test.sh
+#   ONLY=telescope SUBMIT=1 bash jobs/margin_test.sh
 # With EXCLUSIVE=0 they share their nodes with other jobs, which start sooner on busy partitions
 # but time less reliably.
 set -euo pipefail
@@ -49,6 +56,8 @@ TIME_LIMIT=${TIME_LIMIT:-0-00:45:00}
 # milanq is left out by default, as its nodes were drained on 2026-10-30
 SCALING_PARTITIONS=${SCALING_PARTITIONS:-defq xeonmaxq genoaxq}
 SCALING_MESHES=${SCALING_MESHES:-600k 800k}
+TELESCOPE_MESHES=${TELESCOPE_MESHES:-600k}
+TELESCOPE_FACTORS=${TELESCOPE_FACTORS:-4 8 16}
 # The partitions whose sockets hold 32 ranks each
 WARMUP_PARTITIONS=${WARMUP_PARTITIONS:-defq,milanq,xeonmaxq,genoaxq}
 WARMUP_EXCLUSIVE=${WARMUP_EXCLUSIVE:-0}
@@ -67,6 +76,11 @@ CPU_BIND=map_cpu:$(seq -s, 0 15)
 # sub_pc_type of the default block Jacobi as unused.
 R=fieldsplit_v_0_fieldsplit_r_
 JACOBI_ON_R="\"${R}pc_type\": \"jacobi\""
+
+# PETSc's -log_view, through the environment, since aneurismFSI.py prefixes the options of
+# SOLVER_OPTIONS_UPDATE with solver_. It lumps the events of the MUMPS solve with those of the ILU
+# of v_r and v_f, so MatSolve and MatLUFactorNum are of both.
+LOG_VIEW=PETSC_OPTIONS=-log_view
 
 # launch NAME COMMAND...: submit the run NAME by COMMAND, or print COMMAND, unless the run exists
 launch() {
@@ -213,13 +227,29 @@ scaling_runs() {
     local mesh=$1 partition ranks
     local warmup=${PREFIX}_${mesh}_warmup_n64
     wait_for_warmup "$warmup"
-    local start=(INITIAL_STATE_RUN="$warmup" T=$SCALING_T CHECKPOINT_EVERY=None)
+    local start=(INITIAL_STATE_RUN="$warmup" T=$SCALING_T CHECKPOINT_EVERY=None "$LOG_VIEW")
     submit_node "$mesh" direct defq 64 "$SCALING_TIME_LIMIT" SOLVER=direct "${start[@]}"
     for partition in $SCALING_PARTITIONS; do
         for ranks in $(partition_ranks "$partition"); do
             submit_node "$mesh" "m1mm_$partition" "$partition" "$ranks" "$SCALING_TIME_LIMIT" \
                 SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 "${start[@]}"
         done
+    done
+    DEPENDENCY=
+}
+
+# m1mm_defq of the scaling stage on 64 ranks, with MUMPS on v_s on 64 / f of them for each f in
+# TELESCOPE_FACTORS, interlaced over both sockets (PCTELESCOPE's default). PETSc reports the
+# pc_factor_mat_solver_type of MUMPS_ON_SOLID's v_s, which the telescope PC does not read, as unused.
+telescope_runs() {
+    local mesh=$1 factor s=fieldsplit_v_0_fieldsplit_s_
+    local warmup=${PREFIX}_${mesh}_warmup_n64
+    wait_for_warmup "$warmup"
+    local start=(INITIAL_STATE_RUN="$warmup" T=$SCALING_T CHECKPOINT_EVERY=None "$LOG_VIEW")
+    for factor in $TELESCOPE_FACTORS; do
+        submit_node "$mesh" "m1mm_tele$factor" defq 64 "$SCALING_TIME_LIMIT" \
+            SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 "${start[@]}" \
+            "SOLVER_OPTIONS_UPDATE={\"${s}pc_type\": \"telescope\", \"${s}pc_telescope_reduction_factor\": $factor, \"${s}telescope_ksp_type\": \"preonly\", \"${s}telescope_pc_type\": \"lu\", \"${s}telescope_pc_factor_mat_solver_type\": \"mumps\"}"
     done
     DEPENDENCY=
 }
@@ -248,13 +278,21 @@ case $ONLY in
             scaling_runs "$mesh"
         done
         ;;
+    telescope)
+        for mesh in $TELESCOPE_MESHES; do
+            wait_for_warmup "${PREFIX}_${mesh}_warmup_n64" >/dev/null
+        done
+        for mesh in $TELESCOPE_MESHES; do
+            telescope_runs "$mesh"
+        done
+        ;;
     all)
         margin_runs 100k
         margin_runs 200k
         rank_runs
         ;;
     *)
-        echo "ONLY must be pilot, 100k, 200k, ranks, r_pc, warmup, scaling or all, not $ONLY" >&2
+        echo "ONLY must be pilot, 100k, 200k, ranks, r_pc, warmup, scaling, telescope or all, not $ONLY" >&2
         exit 1
         ;;
 esac

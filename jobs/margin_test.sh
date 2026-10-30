@@ -38,7 +38,9 @@
 #            v_f (DEFAULT_V_OPTIONS), in place of block Jacobi with ILU(0), for each of F_PC_MESHES.
 #            Block Jacobi relies on the mass, rho_f / dt, dominating the fluid rows, which the
 #            convection, U dt / h, erodes on finer meshes.
-# The runs of the scaling, telescope and f_pc stages print PETSc's -log_view at the end.
+# The runs of the scaling, telescope and f_pc stages print PETSc's -log_view at the end. Like the
+# margin tests, these stages first ran before the displacement prediction, so they are also submitted
+# with PREDICT_DISPLACEMENTS=False.
 # Shortly after the ramps, the 400k run took about 10% less time per step than from t = 0.1 on,
 # so compare the times of these stages with each other rather than with the full runs.
 #   ONLY=warmup SUBMIT=1 bash jobs/margin_test.sh
@@ -135,7 +137,10 @@ submit_node() {
     local mesh=$1 variant=$2 partition=$3 ranks=$4 time_limit=$5
     shift 5
     local name=${PREFIX}_${mesh}_${variant}_n${ranks}
-    local vars=(RUN_NAME="$name" MESH="$REPO/new_meshes/final_mesh_${mesh}_tagged.xdmf" DT=0.0001 "$@")
+    local vars=(
+        RUN_NAME="$name" MESH="$REPO/new_meshes/final_mesh_${mesh}_tagged.xdmf" DT=0.0001
+        PREDICT_DISPLACEMENTS=False "$@"
+    )
     local cmd=(
         env "${vars[@]}" sbatch -J "$name" -p "$partition" -N 1 --ntasks="$ranks"
         --ntasks-per-socket=$((ranks / 2)) -t "$time_limit" --export=ALL

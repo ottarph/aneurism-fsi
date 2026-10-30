@@ -6,7 +6,8 @@
 # with Jacobi on v_r, the default when they ran (2026-10-29); then other preconditioners on v_r,
 # after which block Jacobi with ILU(0) became the default. Each job
 # takes whole rome16q nodes (one EPYC 7302P, 16 cores, 125 GB), 16 ranks per node, for timings
-# undisturbed by other jobs. Summarize the runs with jobs/margin_test_summary.py.
+# undisturbed by other jobs. Summarize the runs with jobs/margin_test_summary.py. The runs predate
+# the displacement prediction (2026-10-30), so they are submitted with PREDICT_DISPLACEMENTS=False.
 #
 #   bash jobs/margin_test.sh                 # print the sbatch commands
 #   SUBMIT=1 bash jobs/margin_test.sh        # submit them
@@ -48,7 +49,7 @@ submit() {
     local vars=(
         RUN_NAME="$name" INITIAL_STATE_RUN=aneurismFSI_final_mesh_$mesh
         MESH="$REPO/new_meshes/final_mesh_${mesh}_tagged.xdmf" T=1.001 DT=0.0001 CHECKPOINT_EVERY=None
-        CPU_BIND="$CPU_BIND" "$@"
+        CPU_BIND="$CPU_BIND" PREDICT_DISPLACEMENTS=False "$@"
     )
     # --ntasks-per-socket=16 of aneurismFSI.sh admits only n049, the one rome16q node that Slurm
     # describes as one socket of 16 cores; Slurm describes the others as 32 sockets of one core.

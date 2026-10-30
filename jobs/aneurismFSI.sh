@@ -21,8 +21,13 @@
 # within MUMPS_SPHERE_MARGIN metres of the aneurysm sphere, by MUMPS LU, and the other solid dofs and
 # the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True).
 #
-# Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, checkpoints,
-# VTX output, QoI figures and a record of the code version and arguments. The job log goes to
+# PREDICT_DISPLACEMENTS sets the displacements from dt * v_old before each Newton solve, the default
+# upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
+# GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration.
+#
+# Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
+# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, VTX output, QoI
+# figures and a record of the code version and arguments. The job log goes to
 # ~/aneurismFSI/logs, which Slurm does not create: make it before the first submission,
 #   mkdir -p ~/aneurismFSI/logs
 #
@@ -74,6 +79,7 @@ DT=${DT:-0.0001}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-250}
 VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-None}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
+PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
 SOLVER=${SOLVER:-direct}
@@ -153,6 +159,7 @@ solve(
     output_path="$RUN_DIR/pv/$RUN_NAME.bp",
     output_path_p="$RUN_DIR/pv/${RUN_NAME}_p.bp",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
+    newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
 $REQUIRES_V_SUB_IS_ARG
     U_in=$U_IN,
@@ -165,6 +172,7 @@ $REQUIRES_V_SUB_IS_ARG
     restart=$RESTART,
     initial_state_dir=$INITIAL_STATE_DIR,
     gamma_reassemble=$GAMMA_REASSEMBLE,
+    predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
 )

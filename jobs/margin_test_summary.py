@@ -8,7 +8,9 @@ The QoI difference of a column is max_t |q - q_direct| / max_t |q_direct| over t
 start time, so a column that passes through zero is not blown up. The time per step leaves out the
 first step, which sets up the mesh motion and, on 100k, meets the transient of the plug inflow of
 the checkpoint. It still includes the steps that reassemble the Jacobian, which MUMPS refactorizes,
-so compare it together with the number of assemblies.
+so compare it together with the number of assemblies. The hours to T = 1 are that time per step over
+the 10,000 steps of dt = 1e-4 from rest, without setup and output; for a warm-up run, whose steps are
+mostly during the ramps, they are too low.
 """
 
 import argparse
@@ -122,9 +124,10 @@ def main():
         if "_".join(parts[2:-1]) == "direct":
             references[parts[1]] = read_qois(args.runs / name, name)
 
+    width = max([26, *map(len, names)])
     columns = (
-        f"{'run':<26} {'steps':>5} {'MUMPS dofs':>10} {'v_r dofs':>11} {'Newton/step':>11} "
-        f"{'FGMRES/solve':>12} {'assemblies':>10} {'s/step':>7} {'max rank GB':>11} {'total GB':>8} "
+        f"{'run':<{width}} {'steps':>5} {'MUMPS dofs':>10} {'v_r dofs':>11} {'Newton/step':>11} "
+        f"{'FGMRES/solve':>12} {'assemblies':>10} {'s/step':>7} {'h to T=1':>8} {'max rank GB':>11} {'total GB':>8} "
         f"{'Δ displacement':>20} {'Δ flow':>20}"
     )
     print(columns)
@@ -133,7 +136,7 @@ def main():
         mesh = name.split("_")[1]
         log, job_id = latest_log(args.logs, name)
         if log is None:
-            print(f"{name:<26} no log")
+            print(f"{name:<{width}} no log")
             continue
         info = parse_log(log)
         max_rank_gb, total_gb = memory(job_id)
@@ -145,9 +148,10 @@ def main():
             displacement = qoi_difference(qois, reference, DISPLACEMENT_QOIS)
             flow = qoi_difference(qois, reference, FLOW_QOIS)
         print(
-            f"{name:<26} {info['steps']:>5} {_or_blank(info['mumps_dofs']):>10} {_or_blank(info['r_dofs']):>11} "
+            f"{name:<{width}} {info['steps']:>5} {_or_blank(info['mumps_dofs']):>10} {_or_blank(info['r_dofs']):>11} "
             f"{info['newton_per_step']:>11.1f} {info['fgmres_per_solve']:>12.1f} {_or_blank(info['assemblies']):>10} "
-            f"{info['s_per_step']:>7.2f} {max_rank_gb:>11.2f} {total_gb:>8.1f} "
+            f"{info['s_per_step']:>7.2f} {info['s_per_step'] * 10_000 / 3600:>8.1f} "
+            f"{max_rank_gb:>11.2f} {total_gb:>8.1f} "
             f"{displacement[0]:>12.1e} {displacement[1]:>7} {flow[0]:>12.1e} {flow[1]:>7}"
             + ("" if info["finished"] else "  (not finished)")
         )

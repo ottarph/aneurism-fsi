@@ -2,11 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 #
-# From
-#     fenicsx_fsi_solver
-#     https://github.com/ottarph/fenicsx_fsi_solver.git
-#     restricted
-#     324a9c652d58b39cc6067d5e1a9679ffb0b34278
+# Building from threeDfsi_simplified.py, see that file for provenance.
 
 import sys
 import warnings
@@ -21,36 +17,18 @@ from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
 from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
-from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
+from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, theta_value
-from xfsi_solver.tools.qoi import (
-    QOI_HEADER_3D,
-    append_qoi_row,
-    assemble_force,
-    drag_lift_forms,
-    find_point_dof,
-    init_qoi_file,
-    point_value,
-)
+from xfsi_solver.tools.qoi import init_qoi_file
 from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
-PHYSICAL_MARKERS = {
-    "solid": 1,
-    "ALE_fluid": 2,
-    #
-    "solid_fluid_interface": 11,
-    #
-    "obstacle": 21,  # no-slip for fluid
-    "inflow": 22,  # parabolic inflow for fluid
-    "outflow": 23,  # do-nothing for fluid
-    "channel_side": 24,  # no-slip for fluid
-    "solid_obstacle_interface": 25,  # homogeneous Dirichlet BC for solid
-}
+from aneurysm_qoi import ANEURYSM_QOI_HEADER, ANEURYSM_QOI_LABELS, aneurysm_qois, append_row
+from boundary_tags import CellTag, FacetTag
 
 DEFAULT_SOLVER_OPTIONS = {
     # SNES options
@@ -197,8 +175,8 @@ def solve(
     mu_s=2.0e6,
     nu_s=None,
     lambda_s=None,
-    U_bar=1.75,
-    H=0.41,
+    U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
+    t_ramp_u=0.05,
     absolute_theta_shift=None,
     relative_theta_shift=None,
     checkpoint_dir=None,
@@ -312,30 +290,53 @@ def solve(
     # load mesh and meshtags
 
     with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
-        mesh = infile.read_mesh()
-        cell_tags = infile.read_meshtags(mesh, name="Cell tags")
+        mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        cell_tags = infile.read_meshtags(mesh, name="cell_tags")
         mesh.topology.create_connectivity(mesh.topology.dim - 1, mesh.topology.dim)
-        facet_tags = infile.read_meshtags(mesh, name="Facet tags")
+        facet_tags = infile.read_meshtags(mesh, name="facet_tags")
 
-    assert (
-        len(
-            np.setdiff1d(
-                np.union1d(cell_tags.values, facet_tags.values), [PHYSICAL_MARKERS[i] for i in PHYSICAL_MARKERS]
-            )
-        )
-        == 0
-    ), "Physical markers and cell tags do not match"
+    # Owned cells and facets only, so ghosts are not counted twice
+    n_owned_cells = mesh.topology.index_map(cell_tags.dim).size_local
+    owned_cell_tag_values = cell_tags.values[cell_tags.indices < n_owned_cells]
+
+    unique_cell_tags_local = np.unique(owned_cell_tag_values)
+    unique_cell_tags_gathered = comm.allgather(unique_cell_tags_local)
+    unique_cell_tags_global = np.unique(np.concatenate(unique_cell_tags_gathered))
+    if not np.array_equal(unique_cell_tags_global, np.array([CellTag.FLUID, CellTag.SOLID])):
+        raise RuntimeError(f"Unexpected cell tags: {unique_cell_tags_global}")
+
+    n_owned_facets = mesh.topology.index_map(facet_tags.dim).size_local
+    owned_facet_tag_values = facet_tags.values[facet_tags.indices < n_owned_facets]
+
+    unique_facet_tags_local = np.unique(owned_facet_tag_values)
+    unique_facet_tags_gathered = comm.allgather(unique_facet_tags_local)
+    unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
+    if not np.array_equal(
+        unique_facet_tags_global,
+        np.array(
+            [
+                FacetTag.INLET,
+                FacetTag.OUTLET_1,
+                FacetTag.OUTLET_2,
+                FacetTag.FSI,
+                FacetTag.NO_SLIP,
+                FacetTag.RIGID,
+                FacetTag.OUTER_FREE,
+            ]
+        ),
+    ):
+        raise RuntimeError(f"Unexpected facet tags: {unique_facet_tags_global}")
 
     # create submesh for fluid
 
     fluid_mesh, fluid_cell_map, fluid_vertex_map, _ = dolfinx.mesh.create_submesh(
-        mesh, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["ALE_fluid"])
+        mesh, mesh.topology.dim, cell_tags.find(CellTag.FLUID)
     )
 
     # create submesh for solid
 
     solid_mesh, solid_cell_map, solid_vertex_map, _ = dolfinx.mesh.create_submesh(
-        mesh, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["solid"])
+        mesh, mesh.topology.dim, cell_tags.find(CellTag.SOLID)
     )
 
     # create entity maps for mixed mesh integration
@@ -355,24 +356,28 @@ def solve(
     dx = ufl.Measure("dx", domain=mesh, subdomain_data=cell_tags)
     ds = ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags)
 
-    dx_fluid = dx(PHYSICAL_MARKERS["ALE_fluid"])
-    dx_solid = dx(PHYSICAL_MARKERS["solid"])
+    dx_fluid = dx(CellTag.FLUID)
+    dx_solid = dx(CellTag.SOLID)
 
     # Create measure for interface / solid-fluid boundary
 
     import scifem
 
     new_tag_fluid = 101
-    interface_facets = facet_tags.find(PHYSICAL_MARKERS["solid_fluid_interface"])
-    idata = scifem.compute_interface_data(cell_tags, interface_facets)
-    if idata.shape[0] > 0 and cell_tags.values[idata[0, 0]] == PHYSICAL_MARKERS["ALE_fluid"]:
-        fluid_entities = idata[:, :2]
-    else:
-        fluid_entities = idata[:, 2:]
-    new_measure_fluid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_fluid, fluid_entities.flatten())])
-    ds_interface_fluid = new_measure_fluid(new_tag_fluid)
+    new_tag_solid = 102
+    fsi_facets = facet_tags.find(FacetTag.FSI)
+    idata = scifem.compute_interface_data(cell_tags, fsi_facets)
 
-    # create problem parameters (Table 1 of Failer & Richter, 3d configuration)
+    # Most ranks own no FSI facets, so check the global count
+    if comm.allreduce(idata.shape[0], op=MPI.SUM) == 0:
+        raise RuntimeError("No FSI interface facets found")
+    # compute_interface_data puts the lower cell tag first: fluid (1), then solid (2)
+    fluid_entities, solid_entities = idata[:, :2], idata[:, 2:]
+
+    new_measure_fluid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_fluid, fluid_entities.flatten())])
+    new_measure_solid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_solid, solid_entities.flatten())])
+    ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
+    ds_fsi_solid = new_measure_solid(new_tag_solid)
 
     gdim = mesh.geometry.dim
 
@@ -382,8 +387,6 @@ def solve(
     rho_s = dolfinx.fem.Constant(mesh, rho_s)
     mu_s = dolfinx.fem.Constant(mesh, mu_s)
     lambda_s = dolfinx.fem.Constant(mesh, lambda_s_val)
-
-    # U_bar is the mean inflow velocity, H the channel height (y) and width (z)
 
     t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
     dt = dolfinx.fem.Constant(mesh, dt_val)
@@ -452,17 +455,19 @@ def solve(
     if vtx_save_every is not None:
         writers = [dolfinx.io.VTXWriter(comm, output_path, [u, v]), dolfinx.io.VTXWriter(comm, output_path_p, [p])]
 
-    # Quantities of interest: the displacement at the point B on the back face of the beam, and
-    # the drag and lift on the obstacle and on the fluid side of the solid-fluid interface.
-    spot_dof = find_point_dof(U_s, np.array([0.9, 0.2, 0.3], dtype=np.float64))
-    drag_forms, lift_forms = drag_lift_forms(
+    # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
+    measure_qois = aneurysm_qois(
         mesh,
         u_f,
+        u_s,
         v,
         p,
         nu_f,
         rho_f,
-        [ds(PHYSICAL_MARKERS["obstacle"]), ds_interface_fluid],
+        ds_fsi_fluid,
+        ds_fsi_solid,
+        fsi_facets,
+        fluid_entities,
         entity_maps,
         max_quadrature_degree=max_quadrature_degree,
     )
@@ -474,52 +479,69 @@ def solve(
             for writer in writers:
                 writer.write(t)
 
-        u_spot = point_value(u_s, spot_dof)
-        drag = assemble_force(drag_forms, comm)
-        lift = assemble_force(lift_forms, comm)
-        append_qoi_row(qoi_path, comm, t, drag, lift, u_spot)
+        append_row(qoi_path, comm, t, measure_qois())
 
     # create Dirichlet boundary condition
 
     from functools import reduce
-
-    inflow_bc_func = dolfinx.fem.Function(V)
-    inflow_bc_func.x.array[:] = 0.0
-    inflow_bc_facets = reduce(
-        np.union1d,
-        [
-            facet_tags.find(PHYSICAL_MARKERS["inflow"]),
-        ],
-    )
-    inflow_bc_dofs = dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, inflow_bc_facets)
-
-    inflow_bc = dolfinx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
-
-    class InflowFunc:
-        def __init__(self, t: float = 0.0):
-            self.t = t
-
-        def __call__(self, x: np.ndarray) -> np.ndarray:
-            # Bi-parabolic profile with mean U_bar, ramped up over 0 <= t < 1.
-            values = np.zeros((gdim, x.shape[1]), dtype=x.dtype)
-            values[0] = U_bar * 36 * x[1] * (H - x[1]) * x[2] * (H - x[2]) / H**4
-            if self.t < 1.0:
-                values[0] *= 0.5 * (1.0 - np.cos(np.pi * self.t))
-            return values
 
     noslip_bc_func = dolfinx.fem.Function(V)
     noslip_bc_func.x.array[:] = 0.0
     noslip_bc_facets = reduce(
         np.union1d,
         [
-            facet_tags.find(PHYSICAL_MARKERS["obstacle"]),
-            facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"]),
-            facet_tags.find(PHYSICAL_MARKERS["channel_side"]),
+            facet_tags.find(FacetTag.NO_SLIP),
+            facet_tags.find(FacetTag.RIGID),
         ],
     )
     noslip_bc_dofs = dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, noslip_bc_facets)
 
     noslip_bc = dolfinx.fem.dirichletbc(noslip_bc_func, noslip_bc_dofs)
+
+    inflow_bc_func = dolfinx.fem.Function(V)
+    inflow_bc_func.x.array[:] = 0.0
+    inflow_bc_facets = reduce(
+        np.union1d,
+        [
+            facet_tags.find(FacetTag.INLET),
+        ],
+    )
+    inflow_bc_dofs = np.setdiff1d(
+        dolfinx.fem.locate_dofs_topological(V, mesh.geometry.dim - 1, inflow_bc_facets), noslip_bc_dofs
+    )
+
+    inflow_bc = dolfinx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
+
+    # Parabolic inflow along the averaged inlet normal, with mean velocity U_in over the inlet. The
+    # inlet is planar and close to a circle, so the profile is that of Poiseuille flow in the circle
+    # of the same area about the inlet centroid, and 0 outside it.
+    def integrate_inlet(expr):
+        return comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(expr * ds(FacetTag.INLET))), op=MPI.SUM)
+
+    x_inlet = ufl.SpatialCoordinate(mesh)
+    inlet_area = integrate_inlet(1.0)
+    inlet_centroid = np.array([integrate_inlet(x_inlet[i]) for i in range(gdim)]) / inlet_area
+    inlet_radius = np.sqrt(inlet_area / np.pi)
+    n_int = np.array([integrate_inlet(ufl.FacetNormal(mesh)[i]) for i in range(gdim)])
+    n_bar = n_int / np.linalg.norm(n_int)
+
+    def inflow_shape(x: np.ndarray) -> np.ndarray:
+        r = x - inlet_centroid[:, None]
+        r_squared = np.sum(r**2, axis=0) - (n_bar @ r) ** 2
+        return -n_bar[:, None] * np.maximum(1.0 - r_squared / inlet_radius**2, 0.0)
+
+    # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
+    # to 0 by the no-slip condition, is U_in times the inlet area.
+    inflow_profile = dolfinx.fem.Function(V)
+    inflow_profile.interpolate(inflow_shape)
+    inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
+    inflow_profile.x.scatter_forward()
+    inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
+    inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
+    PETSc.Sys.Print(
+        f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
+        f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
+    )
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -536,24 +558,20 @@ def solve(
     u_s_bc_facets = reduce(
         np.union1d,
         [
-            solid_facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"]),
+            solid_facet_tags.find(FacetTag.RIGID),
         ],
     )
     u_s_bc_dofs = dolfinx.fem.locate_dofs_topological(U_s, solid_mesh.geometry.dim - 1, u_s_bc_facets)
     u_s_bc = dolfinx.fem.dirichletbc(u_s_bc_func, u_s_bc_dofs)
-
-    # Create Dirichlet boundary condition for restricting test functions.
-
-    total_interface_facets_found = mesh.comm.allreduce(interface_facets.size, op=MPI.SUM)
-    assert total_interface_facets_found > 0, "Interface not found."
 
     # Collect Dirichlet boundary conditions to pass to NonlinearProblem
 
     bcs = [inflow_bc, noslip_bc]
 
     # DESCRIBE FSI PROBLEM
-    # FLUID: Bi-parabolic inflow at x = 0, no-slip on the channel walls and the cylinder, do-nothing at x = 2.8
-    # SOLID: Homogeneous Dirichlet where the beam is attached to the cylinder
+    # FLUID: Parabolic inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
+    # SOLID: Homogeneous Dirichlet on the end rings and the outer surface outside the aneurysm sphere,
+    #        pressure load on the FSI interface, traction free on the rest of the outer surface
 
     from xfsi_solver.fsi.materials import Fluid, Solid
 
@@ -643,11 +661,6 @@ def solve(
 
     jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
 
-    # --------------------------------------------
-
-    # Do-nothing condition
-    # residual -= rho_f * nu_f * ufl.inner(ufl.grad(v).T * n, dv) * ds(PHYSICAL_MARKERS["outflow"])
-
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
     # matrix holds as separate matrices. MUMPS also works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
@@ -688,9 +701,7 @@ def solve(
         # outer fieldsplit takes from the nest as is: V's own global numbering, not the nest's.
         bs = V.dofmap.index_map_bs
         num_owned_nodes = V.dofmap.index_map.size_local
-        solid_nodes = dolfinx.fem.locate_dofs_topological(
-            V, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["solid"])
-        )
+        solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
         in_solid = np.zeros(bs * num_owned_nodes, dtype=bool)
         in_solid[(bs * solid_nodes[:, None] + np.arange(bs)).ravel()] = True
@@ -837,14 +848,16 @@ def solve(
 
     num_v = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
 
-    # The Dirichlet values of u_f are 0 on the fluid boundary and, on the interface, the displacement of
-    # the solid, which follows from the same kinematic relation as u_s: u_f = u_f_old + dt * (theta * v +
-    # (1 - theta) * v_old) at the interface dofs. U_f and V have the same element, so the dofmaps of the
-    # fluid cells give the dof of v at each local dof of u_f. Every dof of u_f on a rank lies in one of
-    # its fluid cells, whose dofs of v the rank holds too, and v is up to date on its ghosts, so the
-    # values are set on the owned and ghost dofs alike, without communication. locate_dofs_topological
-    # finds the interface dofs also on ranks that hold them only through fluid cells that touch the
-    # interface at a vertex (remote=True), which no interface facet of the rank would reach.
+    # The Dirichlet values of u_f are 0 on the fluid boundary and, on the movable (FSI) boundary, the
+    # displacement of the solid, which follows from the same kinematic relation as u_s: u_f = u_f_old + dt *
+    # (theta * v + (1 - theta) * v_old) at the FSI dofs. The other dofs of the fluid boundary stay 0, also
+    # those it shares with the solid: on NO_SLIP, u_s = 0 since v vanishes there, and next to the solid end
+    # rings u_s = 0 by the RIGID condition. U_f and V have the same element, so the dofmaps of the fluid
+    # cells give the dof of v at each local dof of u_f. Every dof of u_f on a rank lies in one of its fluid
+    # cells, whose dofs of v the rank holds too, and v is up to date on its ghosts, so the values are set
+    # on the owned and ghost dofs alike, without communication. locate_dofs_topological finds the FSI dofs
+    # also on ranks that hold them only through fluid cells that touch the interface at a vertex
+    # (remote=True), which no FSI facet of the rank would reach.
     fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
@@ -852,7 +865,7 @@ def solve(
     fluid_movable_dofs = dolfinx.fem.locate_dofs_topological(
         U_f,
         fluid_mesh.topology.dim - 1,
-        fluid_facet_tags.find(PHYSICAL_MARKERS["solid_fluid_interface"]),
+        fluid_facet_tags.find(FacetTag.FSI),
         remote=True,
     )
     fluid_parent_cells = fluid_cell_map.sub_topology_to_topology(fluid_cells, inverse=False)
@@ -897,7 +910,7 @@ def solve(
         solver.setInitialGuess(lambda snes, x: update_displacements())
 
     # Open qoi file on fresh runs, discard entries after the restart time if a restarted run.
-    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=QOI_HEADER_3D)
+    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=ANEURYSM_QOI_HEADER)
     if newton_log_path is not None:
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
         solver.setMonitor(newton_log)
@@ -916,8 +929,8 @@ def solve(
     while step < num_steps:
         step_start = timer()
         t = t0 + (step + 1) * dt_val
-        inflow_bc_func.interpolate(InflowFunc(t))
-        inflow_bc_func.x.scatter_forward()
+
+        inflow_bc_func.x.array[:] = inflow_profile.x.array * (1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0))
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]
@@ -1047,7 +1060,7 @@ def main():
     )
 
     if MPI.COMM_WORLD.rank == 0:
-        plot_run_qois(qoi_path, T, qoi_labels=QOI_LABELS_3D, reference_file=None, closeup_interval=(9.0, 10.0))
+        plot_run_qois(qoi_path, T, qoi_labels=ANEURYSM_QOI_LABELS, reference_file=None, closeup_interval=(0.9 * T, T))
 
 
 if __name__ == "__main__":

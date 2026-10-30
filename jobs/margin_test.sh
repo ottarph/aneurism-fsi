@@ -19,9 +19,11 @@
 #
 # For the 600k and 800k meshes, which have no t = 1.0 checkpoints, two more stages, which all leaves
 # out, with MUMPS_ON_SOLID at a margin of 1 mm:
-#   warmup   600k and 800k from rest to t = 0.06, past the ramps of t = 0.05, each on a whole defq
-#            node with 64 ranks, with a checkpoint at the end. The 400k run took about 37 min for
-#            these 600 steps on the same nodes, at about 3.6 s per step during the ramps.
+#   warmup   600k and 800k from rest to t = 0.06, past the ramps of t = 0.05, each with 64 ranks on
+#            one node of whichever of WARMUP_PARTITIONS has room first, with a checkpoint at the
+#            end. Only the checkpoint is needed, not the timing, so by default (WARMUP_EXCLUSIVE=0)
+#            they share their nodes with other jobs. The 400k run took about 37 min for these 600
+#            steps on a whole defq node, at about 3.6 s per step during the ramps.
 #   scaling  20 steps from each warm-up checkpoint on whole nodes of each partition in
 #            SCALING_PARTITIONS, at half and all of its cores, and direct LU on 64 defq ranks as the
 #            reference of the QoI differences. Submitted while its warm-up is queued or running,
@@ -45,6 +47,9 @@ PARTITION=${PARTITION:-rome16q}
 TIME_LIMIT=${TIME_LIMIT:-0-00:45:00}
 # milanq is left out by default, as its nodes were drained on 2026-10-30
 SCALING_PARTITIONS=${SCALING_PARTITIONS:-defq xeonmaxq genoaxq}
+# The partitions whose sockets hold 32 ranks each
+WARMUP_PARTITIONS=${WARMUP_PARTITIONS:-defq,milanq,xeonmaxq,genoaxq}
+WARMUP_EXCLUSIVE=${WARMUP_EXCLUSIVE:-0}
 WARMUP_TIME_LIMIT=${WARMUP_TIME_LIMIT:-0-03:00:00}
 # Direct LU on 800k may take most of it: 4.8 s per step on 200k, and its factorization grows faster
 # than the mesh
@@ -156,10 +161,11 @@ r_pc_runs() {
         "SOLVER_OPTIONS_UPDATE={\"${r}pc_type\": \"sor\"}"
 }
 
-# From rest to t = 0.06 on a whole defq node, with checkpoints every 100 steps, the last at t = 0.06
+# From rest to t = 0.06 on one node of WARMUP_PARTITIONS, with checkpoints every 100 steps, the last
+# at t = 0.06
 warmup_run() {
-    submit_node "$1" warmup defq 64 "$WARMUP_TIME_LIMIT" SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 \
-        T=$WARMUP_T CHECKPOINT_EVERY=100
+    EXCLUSIVE=$WARMUP_EXCLUSIVE submit_node "$1" warmup "$WARMUP_PARTITIONS" 64 "$WARMUP_TIME_LIMIT" \
+        SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 T=$WARMUP_T CHECKPOINT_EVERY=100
 }
 
 # The rank counts of the scaling stage on a partition: half and all of the cores of a node

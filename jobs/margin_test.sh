@@ -33,6 +33,7 @@
 #   ONLY=warmup SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SCALING_PARTITIONS="defq xeonmaxq" SUBMIT=1 bash jobs/margin_test.sh
+#   ONLY=scaling SCALING_MESHES=600k SUBMIT=1 bash jobs/margin_test.sh
 # With EXCLUSIVE=0 they share their nodes with other jobs, which start sooner on busy partitions
 # but time less reliably.
 set -euo pipefail
@@ -47,6 +48,7 @@ PARTITION=${PARTITION:-rome16q}
 TIME_LIMIT=${TIME_LIMIT:-0-00:45:00}
 # milanq is left out by default, as its nodes were drained on 2026-10-30
 SCALING_PARTITIONS=${SCALING_PARTITIONS:-defq xeonmaxq genoaxq}
+SCALING_MESHES=${SCALING_MESHES:-600k 800k}
 # The partitions whose sockets hold 32 ranks each
 WARMUP_PARTITIONS=${WARMUP_PARTITIONS:-defq,milanq,xeonmaxq,genoaxq}
 WARMUP_EXCLUSIVE=${WARMUP_EXCLUSIVE:-0}
@@ -239,10 +241,12 @@ case $ONLY in
         for partition in $SCALING_PARTITIONS; do
             partition_ranks "$partition" >/dev/null
         done
-        wait_for_warmup "${PREFIX}_600k_warmup_n64" >/dev/null
-        wait_for_warmup "${PREFIX}_800k_warmup_n64" >/dev/null
-        scaling_runs 600k
-        scaling_runs 800k
+        for mesh in $SCALING_MESHES; do
+            wait_for_warmup "${PREFIX}_${mesh}_warmup_n64" >/dev/null
+        done
+        for mesh in $SCALING_MESHES; do
+            scaling_runs "$mesh"
+        done
         ;;
     all)
         margin_runs 100k

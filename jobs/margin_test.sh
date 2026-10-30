@@ -33,7 +33,11 @@
 #            MUMPS spreads its work over all ranks of its communicator, however few of them own the
 #            rows of v_s, and with 64 ranks its forward and backward solves, one per FGMRES iteration,
 #            may be mostly communication.
-# The runs of the scaling and telescope stages print PETSc's -log_view at the end.
+#   f_pc     as m1mm_defq of the scaling stage on 64 ranks, with one GAMG V-cycle on the fluid dofs,
+#            v_f (DEFAULT_V_OPTIONS), in place of block Jacobi with ILU(0), for each of F_PC_MESHES.
+#            Block Jacobi relies on the mass, rho_f / dt, dominating the fluid rows, which the
+#            convection, U dt / h, erodes on finer meshes.
+# The runs of the scaling, telescope and f_pc stages print PETSc's -log_view at the end.
 # Shortly after the ramps, the 400k run took about 10% less time per step than from t = 0.1 on,
 # so compare the times of these stages with each other rather than with the full runs.
 #   ONLY=warmup SUBMIT=1 bash jobs/margin_test.sh
@@ -41,6 +45,7 @@
 #   ONLY=scaling SCALING_PARTITIONS="defq xeonmaxq" SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=scaling SCALING_MESHES=600k SUBMIT=1 bash jobs/margin_test.sh
 #   ONLY=telescope SUBMIT=1 bash jobs/margin_test.sh
+#   ONLY=f_pc SUBMIT=1 bash jobs/margin_test.sh
 # With EXCLUSIVE=0 they share their nodes with other jobs, which start sooner on busy partitions
 # but time less reliably.
 set -euo pipefail
@@ -58,6 +63,7 @@ SCALING_PARTITIONS=${SCALING_PARTITIONS:-defq xeonmaxq genoaxq}
 SCALING_MESHES=${SCALING_MESHES:-600k 800k}
 TELESCOPE_MESHES=${TELESCOPE_MESHES:-600k}
 TELESCOPE_FACTORS=${TELESCOPE_FACTORS:-4 8 16}
+F_PC_MESHES=${F_PC_MESHES:-800k}
 # The partitions whose sockets hold 32 ranks each
 WARMUP_PARTITIONS=${WARMUP_PARTITIONS:-defq,milanq,xeonmaxq,genoaxq}
 WARMUP_EXCLUSIVE=${WARMUP_EXCLUSIVE:-0}
@@ -254,6 +260,22 @@ telescope_runs() {
     DEPENDENCY=
 }
 
+# m1mm_defq of the scaling stage on 64 ranks, with GAMG on v_f by the options of DEFAULT_V_OPTIONS of
+# aneurismFSI.py, which aggregates the nodes of v_f by its block size, with the translations as
+# near-nullspace. PETSc reports the sub_pc_type of MUMPS_ON_SOLID's v_f, which GAMG does not read, as
+# unused.
+f_pc_runs() {
+    local mesh=$1 f=fieldsplit_v_0_fieldsplit_f_
+    local warmup=${PREFIX}_${mesh}_warmup_n64
+    wait_for_warmup "$warmup"
+    local start=(INITIAL_STATE_RUN="$warmup" T=$SCALING_T CHECKPOINT_EVERY=None "$LOG_VIEW")
+    local gamg="\"${f}pc_type\": \"gamg\", \"${f}pc_gamg_threshold\": 0.01, \"${f}pc_gamg_reuse_interpolation\": True"
+    local smoothing="\"${f}mg_levels_ksp_type\": \"richardson\", \"${f}mg_levels_ksp_max_it\": 3, \"${f}mg_levels_pc_type\": \"sor\", \"${f}mg_levels_pc_sor_omega\": 0.4"
+    submit_node "$mesh" m1mm_fgamg defq 64 "$SCALING_TIME_LIMIT" \
+        SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 "${start[@]}" "SOLVER_OPTIONS_UPDATE={$gamg, $smoothing}"
+    DEPENDENCY=
+}
+
 case $ONLY in
     pilot) submit 100k m1m 1 SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0 "SOLVER_OPTIONS_UPDATE={$JACOBI_ON_R}" ;;
     100k | 200k) margin_runs "$ONLY" ;;
@@ -286,13 +308,21 @@ case $ONLY in
             telescope_runs "$mesh"
         done
         ;;
+    f_pc)
+        for mesh in $F_PC_MESHES; do
+            wait_for_warmup "${PREFIX}_${mesh}_warmup_n64" >/dev/null
+        done
+        for mesh in $F_PC_MESHES; do
+            f_pc_runs "$mesh"
+        done
+        ;;
     all)
         margin_runs 100k
         margin_runs 200k
         rank_runs
         ;;
     *)
-        echo "ONLY must be pilot, 100k, 200k, ranks, r_pc, warmup, scaling, telescope or all, not $ONLY" >&2
+        echo "ONLY must be pilot, 100k, 200k, ranks, r_pc, warmup, scaling, telescope, f_pc or all, not $ONLY" >&2
         exit 1
         ;;
 esac

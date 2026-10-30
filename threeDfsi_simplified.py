@@ -6,7 +6,7 @@
 #     fenicsx_fsi_solver
 #     https://github.com/ottarph/fenicsx_fsi_solver.git
 #     restricted
-#     07d477a8ff7145cdef05e17aabccc066cef232fe
+#     324a9c652d58b39cc6067d5e1a9679ffb0b34278
 
 import sys
 import warnings
@@ -24,6 +24,7 @@ from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_mo
 from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
 from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
+from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, theta_value
 from xfsi_solver.tools.qoi import (
     QOI_HEADER_3D,
@@ -210,6 +211,8 @@ def solve(
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
     requires_v_sub_IS=False,
+    predict_displacements=True,
+    newton_log_path=None,
 ):
     """Solve the 3d FSI benchmark of Failer & Richter (J. Sci. Comput. 82:28, 2020, Sect. 5.1.2), an
     elastic beam attached to a cylinder in a channel of square cross section, with Newton's method on
@@ -240,12 +243,14 @@ def solve(
     off the velocity block; it is needed with, and only with, a fieldsplit of the velocity block.
 
     The displacements are not unknowns of the Newton system: after each linear solve, a post-solve hook
-    of the KSP updates v to the next iterate, sets the solid displacement u_s on the solid mesh from the
-    kinematic relation, node by node, and extends it into the fluid as u_f on the fluid mesh with the
-    mesh motion ``mesh_motion_type``, one of the functions of ``xfsi_solver.mesh_motion``, by default
-    ``biharmonic_c0ip_mesh_motion``, the mesh motion of threeDfsi_c0ip, before SNES evaluates the
-    residual there. The mesh motion does not couple the x, y and z components, which have the same
-    matrix, so only the x component is factorized, by MUMPS once for the whole run, and the three
+    of the KSP updates v to the next iterate and sets the displacements from the kinematic relation,
+    node by node: the solid displacement u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), and the
+    same at the interface dofs of the fluid displacement u_f, which the mesh motion
+    ``mesh_motion_type``, one of the functions of ``xfsi_solver.mesh_motion``, by default
+    ``biharmonic_c0ip_mesh_motion``, the mesh motion of threeDfsi_c0ip, extends into the fluid, before
+    SNES evaluates the residual there. The interface values come from v on the fluid cells, so no values
+    pass between the meshes. The mesh motion does not couple the x, y and z components, which have the
+    same matrix, so only the x component is factorized, by MUMPS once for the whole run, and the three
     components are solved with that factorization at once, by one MatMatSolve: by Cholesky for the
     symmetric positive definite C0IP matrix, as in threeDfsi_c0ip, and by LU for the other mesh motions.
     ``mesh_motion_options``, the PETSc options of its KSP, replace that default. The quadrature degree
@@ -253,6 +258,24 @@ def solve(
     threeDfsi_c0ip caps its C0IP forms: UFL estimates degree 12 on the facets for P2 on the P2
     tetrahedral mesh, and the mesh motion residual is assembled in every Newton iteration. This cap is
     required too, and None raises ``ValueError``.
+
+    As in fsi2_simplified, with ``predict_displacements=True``, the default, the displacements are also
+    set before each Newton solve, by an initial-guess hook of the SNES, as after a linear solve but from
+    the velocity of the previous step: u_s = u_s_old + dt * v_old, the same on the interface for u_f,
+    and its mesh motion. Without it, u_f in the initial guess is still the fluid displacement of the
+    previous step, so the mesh velocity (u_f - u_f_old) / dt in its residual vanishes, and the first
+    Newton step, whose Jacobian has no derivative through the mesh motion, is followed by a mesh update
+    by the displacement of a whole time step. In fsi2_simplified on mesh_sec, the prediction cut the
+    first-iteration contraction from 0.16 to 3e-3, and the time per step by 11% with the default
+    Jacobian reuse and by 27% without (notes/newton-convergence/report.md).
+
+    The Jacobian is reassembled when the residual norm decreased by less than a factor
+    ``gamma_reassemble`` in the last Newton iteration, and otherwise reused, also across time steps;
+    with ``gamma_reassemble=None``, it is reassembled in every Newton iteration.
+
+    With ``newton_log_path``, every Newton iterate is recorded in that file by
+    ``xfsi_solver.tools.newton_log.NewtonLog``, with the norms on the blocks v and p, as in
+    fsi2_simplified.
 
     Checkpoints store the displacement as one function u on the parent mesh, with v and p, as the 3d
     solvers do, so runs can restart from or start from each other's states. They hold no field of the
@@ -757,7 +780,9 @@ def solve(
         # Reuse J if the last Newton iteration converged fast enough, or at the first iteration
         # of a time step, where there is no rate yet. Leaving J unchanged makes PETSc skip
         # PCSetUp, so the fieldsplit submatrices and the factorization of K_c are reused too.
-        if jacobian_state["assembled"] and (previous_norm is None or norm <= gamma_reassemble * previous_norm):
+        # With gamma_reassemble=None, J is never reused.
+        reuse = gamma_reassemble is not None and jacobian_state["assembled"]
+        if reuse and (previous_norm is None or norm <= gamma_reassemble * previous_norm):
             return
         fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         jacobian_state["assembled"] = True
@@ -812,25 +837,14 @@ def solve(
 
     num_v = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
 
-    # The Dirichlet values of u_f are u_s on the interface and 0 on the rest of the fluid boundary. They
-    # pass through u_s_parent on the parent mesh, which is u_s on the solid cells and 0 on the rest. The
-    # cells and dofs of the meshes match, so interpolating u_s_parent into U_f on fluid cells is exact,
-    # and gives u_s at the interface dofs and 0 at the others. The owner of an interface dof need not
-    # hold a solid cell with it, as its cells with that dof may be fluid cells that touch the interface
-    # only at a vertex or an edge, so the ranks that do hold one add their values into the owner by a
-    # reverse scatter, and the owner divides the sum by the number of such ranks, solid_rank_count.
-    U_parent = u.function_space
-    num_u_parent = U_parent.dofmap.index_map.size_local * block_size_u
-    u_s_parent = dolfinx.fem.Function(U_parent)
-    u_s_parent.x.array.reshape(-1, block_size_u)[U_parent.dofmap.list[solid_parent_cells], :] = 1.0
-    u_s_parent.x.scatter_reverse(dolfinx.la.InsertMode.add)
-    solid_rank_count = np.maximum(u_s_parent.x.array[:num_u_parent], 1.0)  # 1 where no rank adds a value
-
-    # Interpolation writes only the dofs of the cells it is given, and the other dofs of u_f_bc_func stay
-    # 0, so it is done on the local fluid cells with an interface dof, including cells that touch the
-    # interface only at a vertex or an edge: locate_dofs_topological finds the interface dofs also on
-    # ranks that hold them only through such cells (remote=True), which no interface facet of the rank
-    # would reach.
+    # The Dirichlet values of u_f are 0 on the fluid boundary and, on the interface, the displacement of
+    # the solid, which follows from the same kinematic relation as u_s: u_f = u_f_old + dt * (theta * v +
+    # (1 - theta) * v_old) at the interface dofs. U_f and V have the same element, so the dofmaps of the
+    # fluid cells give the dof of v at each local dof of u_f. Every dof of u_f on a rank lies in one of
+    # its fluid cells, whose dofs of v the rank holds too, and v is up to date on its ghosts, so the
+    # values are set on the owned and ghost dofs alike, without communication. locate_dofs_topological
+    # finds the interface dofs also on ranks that hold them only through fluid cells that touch the
+    # interface at a vertex (remote=True), which no interface facet of the rank would reach.
     fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
@@ -841,8 +855,26 @@ def solve(
         fluid_facet_tags.find(PHYSICAL_MARKERS["solid_fluid_interface"]),
         remote=True,
     )
-    movable_cells = fluid_cells[np.isin(U_f.dofmap.list[fluid_cells], fluid_movable_dofs).any(axis=1)]
-    movable_parent_cells = fluid_cell_map.sub_topology_to_topology(movable_cells, inverse=False)
+    fluid_parent_cells = fluid_cell_map.sub_topology_to_topology(fluid_cells, inverse=False)
+    num_u_f_dofs = U_f.dofmap.index_map.size_local + U_f.dofmap.index_map.num_ghosts
+    v_dof_of_u_f = np.empty(num_u_f_dofs, dtype=np.int32)
+    v_dof_of_u_f[U_f.dofmap.list[fluid_cells]] = V.dofmap.list[fluid_parent_cells]
+    interface_u_f = (block_size_u * fluid_movable_dofs[:, None] + np.arange(block_size_u)).ravel()  # unrolled
+    interface_v = (block_size_u * v_dof_of_u_f[fluid_movable_dofs][:, None] + np.arange(block_size_u)).ravel()
+
+    def update_displacements() -> None:
+        """Set u_s and the interface values of u_f from v by the kinematic relation, node by node, and u_f
+        by the mesh motion."""
+        # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
+        # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
+        u_s.x.array[:] = u_s_old.x.array + dt_val * (
+            theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
+        )
+        u_s_bc.set(u_s.x.array)
+        u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
+            theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
+        )
+        mesh_motion.solve()
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -852,31 +884,23 @@ def solve(
         x_v = x.getNestSubVecs()[0] if x.getType() == PETSc.Vec.Type.NEST else x
         v.x.array[:num_v] -= x_v.getArray(readonly=True)[:num_v]
         v.x.scatter_forward()
-
-        # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
-        # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
-        u_s.x.array[:] = u_s_old.x.array + dt_val * (
-            theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
-        )
-        u_s_bc.set(u_s.x.array)
-
-        u_s_parent.x.array[:] = 0.0
-        u_s_parent.interpolate(u_s, cells0=solid_cells, cells1=solid_parent_cells)
-        u_s_parent.x.scatter_reverse(dolfinx.la.InsertMode.add)
-        u_s_parent.x.array[:num_u_parent] /= solid_rank_count
-        u_s_parent.x.scatter_forward()
-        u_f_bc_func.interpolate(u_s_parent, cells0=movable_parent_cells, cells1=movable_cells)
-        u_f_bc_func.x.scatter_forward()
-
-        mesh_motion.solve()
+        update_displacements()
 
     # A KSP has one post-solve hook, so KSPConvCheck, which sets its own, cannot be attached to this KSP.
     # A failed linear solve of (v, p) makes the SNES stop with DIVERGED_LINEAR_SOLVE, which
     # check_converged reports.
     solver.getKSP().setPostSolve(post_velocity_solve_update)
 
+    if predict_displacements:
+        # SNES calls this once per solve, before it evaluates the residual of the initial guess, when v is
+        # still v_old, so the displacements become u_s_old + dt * v_old and the same on the interface.
+        solver.setInitialGuess(lambda snes, x: update_displacements())
+
     # Open qoi file on fresh runs, discard entries after the restart time if a restarted run.
     init_qoi_file(qoi_path, comm, restart, t, dt_val, header=QOI_HEADER_3D)
+    if newton_log_path is not None:
+        newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
+        solver.setMonitor(newton_log)
 
     if not restart:
         write_output(t, step)
@@ -901,6 +925,8 @@ def solve(
 
         PETSc.Sys.Print(f"\n{t = :.3f}")
 
+        if newton_log_path is not None:
+            newton_log.start_step(t)
         problem.solve()
         step_newton_iterations = solver.getIterationNumber()
         step_linear_iterations = solver.getLinearSolveIterations()
@@ -926,6 +952,14 @@ def solve(
             checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
+    if gamma_reassemble is None:
+        reuse_description = "none, reassembled in every Newton iteration"
+    else:
+        reuse_description = f"reassembled when ||R_l|| > gamma_reassemble * ||R_(l-1)||, with {gamma_reassemble = }"
+    if predict_displacements:
+        initial_guess_description = "the previous step, with the displacements predicted from dt * v_old"
+    else:
+        initial_guess_description = "the previous step"
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -939,13 +973,13 @@ def solve(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
-            "  Newton system: (v, p) only; u_s set node by node and u_f by the mesh motion after each\n"
-            "    linear solve\n"
+            "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
+            "    and u_f by the mesh motion, after each linear solve\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Mesh motion quadrature degree: {quadrature_description(mesh_motion_max_quadrature_degree)}\n"
-            f"  Jacobian reuse: reassembled when ||R_l|| > gamma_reassemble * ||R_(l-1)||, "
-            f"with {gamma_reassemble = }\n"
+            f"  Initial guess: {initial_guess_description}\n"
+            f"  Jacobian reuse: {reuse_description}\n"
             f"  Jacobian assemblies: {jacobian_state['num_assemblies']} in {num_newton_iterations} Newton iterations "
             f"over {step - first_step} time steps\n"
         )
@@ -977,6 +1011,7 @@ def main():
     output_path = f"output/pv/{run_name}.bp"
     output_path_p = f"output/pv/{run_name}_p.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
+    newton_log_path = f"output/qoi/{run_name}_newton.txt"
     checkpoint_dir = f"output/checkpoints/{run_name}"
     checkpoint_every = 250
     vtx_save_every = None
@@ -998,6 +1033,7 @@ def main():
         output_path=output_path,
         output_path_p=output_path_p,
         qoi_path=qoi_path,
+        newton_log_path=newton_log_path,
         checkpoint_dir=checkpoint_dir,
         checkpoint_every=checkpoint_every,
         vtx_save_every=vtx_save_every,

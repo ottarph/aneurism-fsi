@@ -23,7 +23,9 @@
 #   SUBMIT=1 bash jobs/contraction_test.sh        # submit them
 #   ONLY=100k SUBMIT=1 bash jobs/contraction_test.sh
 #
-# ONLY selects one mesh; by default all five. A run whose directory exists is skipped. Summarize the
+# ONLY selects one mesh; by default all five. STEPS sets the number of steps (50), and PREDICT=True
+# starts every step from the displacement prediction instead (to separate the first iteration's
+# dependence on the interface increment). A run whose directory exists is skipped. Summarize the
 # runs with jobs/contraction_test_summary.py. A test of two steps on 100k on 8 ranks of a workstation
 # took about 20 s per step, with 3 and 5 Newton iterations and 22 to 26 FGMRES iterations per solve;
 # the time limit of 3 h leaves room for 800k, at an estimated 1 to 1.5 min per step on 64 ranks.
@@ -40,6 +42,7 @@ NTASKS=${NTASKS:-64}
 NTASKS_PER_SOCKET=${NTASKS_PER_SOCKET:-32}
 TIME_LIMIT=${TIME_LIMIT:-0-03:00:00}
 STEPS=${STEPS:-50}
+PREDICT=${PREDICT:-False}
 # The end time as a number: aneurismFSI.sh inserts it into Python expressions such as 0.9 * $T
 T_END=$(LC_ALL=C awk -v n="$STEPS" 'BEGIN { printf "%.4f", 1.0 + n * 1.0e-4 }')
 
@@ -60,7 +63,7 @@ submit() {
         RUN_NAME="$name" INITIAL_STATE_RUN=aneurismFSI_final_mesh_$mesh
         MESH="$REPO/new_meshes/final_mesh_${mesh}_tagged.xdmf" T="$T_END" DT=0.0001
         CHECKPOINT_EVERY=None SOLVER=mumps_on_solid MUMPS_SPHERE_MARGIN=1.0e-3 GAMMA_REASSEMBLE=None
-        PREDICT_DISPLACEMENTS=False U_IN="$u_in" SOLVER_OPTIONS_UPDATE="$OPTIONS"
+        PREDICT_DISPLACEMENTS="$PREDICT" U_IN="$u_in" SOLVER_OPTIONS_UPDATE="$OPTIONS"
     )
     local cmd=(
         env "${vars[@]}" sbatch -J "$name" -p "$PARTITION" -N 1 --ntasks="$NTASKS"

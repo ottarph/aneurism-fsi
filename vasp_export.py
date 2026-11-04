@@ -1,0 +1,560 @@
+"""Convert the VTX output of an aneurismFSI.py run into a VaSP run folder.
+
+VaSP's post-processing (https://github.com/KVSlab/VaSP, v1.1, from ``vasp-refine-mesh`` on) reads the
+output of turtleFSI. This script writes our output in that layout, so those commands run on it unchanged:
+
+    <out>/Mesh/mesh.h5                                  copy of the legacy mesh (/mesh, /domains, /boundaries)
+    <out>/Visualization/velocity.xdmf + velocity.h5     v, P1 on the refined mesh (= our P2 nodes)
+    <out>/Visualization/displacement.xdmf + .h5         u, the same
+    <out>/Visualization/pressure.xdmf + pressure.h5     p, P1 on the vertices of the legacy mesh, 0 on the solid
+    <out>/Checkpoint/default_variables.json             parameters VaSP reads (dt, save_step, save_deg, ...)
+
+Usage, in our environment (it needs adios2, h5py, numpy and scipy; VaSP's environment has no adios2):
+
+    python vasp_export.py <run_dir> meshes/final_mesh_100k.h5 ~/aneurismFSI_vasp/100k
+    python vasp_export.py run.bp meshes/final_mesh_100k.h5 out --p run_p.bp [--t-min 0.9 --t-max 1 --stride 2]
+
+``<run_dir>`` is a run directory of jobs/aneurismFSI.sh, with the VTX files in ``pv/`` and ``run_info.txt``.
+A ``.bp`` path is the (u, v) file instead, with the p file next to it as ``<stem>_p.bp`` or given by
+``--p``. Restarted runs wrote ``<stem>_from_t<t>.bp`` next to the first file
+(``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the later file taking over from
+its first time. ``--p none`` skips the pressure.
+
+The legacy mesh must be the one the run's XDMF mesh was made from by make_tagged_mesh.py. Then in VaSP's
+environment (``conda activate vasp``), for the window [t0, t1] that was converted, with dt the time
+between the written steps (the ``dt`` of default_variables.json), and ``<out>`` an absolute path (VaSP
+names the spectra after the parent folder):
+
+    vasp-refine-mesh --folder <out>
+    vasp-separate-mesh --folder <out>
+    vasp-create-hdf5 --folder <out> -st <t0 + dt/2> -et <t1>
+    python -c "from vasp.postprocessing.postprocessing_h5py import create_spectrum as c, spectrograms as s; \
+        r = s.read_command_line_spec; \
+        s.read_command_line_spec = lambda: (a := r(), setattr(a, 'point_id', a.point_ids), a)[2]; c.main()" \
+        --folder <out> --quantity v --start-time <t0> --end-time <t1>
+
+``vasp-create-spectrum`` itself fails in VaSP v1.1 (and on its master as of 2026-11): its main() reads
+``args.point_id``, but its parser defines ``--point-ids``. The ``python -c`` line runs the same main() with
+that attribute added. For ``--quantity p``, add ``--component mag``: the default, ``all``, looks for x, y
+and z components.
+
+Point order: the points of velocity.h5 and displacement.h5 are the vertices of the legacy mesh, in its
+order, then the midpoints of its edges, (a + b) / 2 as dolfin's refine() computes them. On the 100k mesh,
+vasp-refine-mesh finds its refined mesh numbered as velocity.h5 already, with equal coordinates. The VTX
+points (our P2 dofs, block by rank, with ghosts) are matched to these by coordinates, which differ by
+rounding, about 1e-17 m, once per VTX file. The points of pressure.h5 are the vertices of the legacy mesh,
+as turtleFSI writes a P1 pressure with save_deg = 2: our pressure lives on the fluid submesh, so it is 0 at
+the vertices of the solid only.
+
+Time steps: VaSP assumes the series starts at t = dt * save_step and is evenly spaced, and its h5py tools
+(vasp-create-spectrum and the others) index the series by t / dt. So ``dt`` in default_variables.json is
+the time between the written steps and ``save_step`` is 1; the solver's own dt and VTX interval are kept
+as ``solver_dt`` and ``vtx_save_every`` when the run record has them. A series that starts later, such as
+a window t in [0.9, 1], gets padding entries in the XDMF files from t = dt on, pointing to
+``<field>_padding.h5``, which reads as NaN and takes no space; ParaView shows NaN before t0.
+vasp-create-hdf5 starts at index int(st / dt) - 1, which with ``-st t0`` can round down to the padding
+step before t0 (0.3 / 0.1 = 2.9999999999999996): hence ``-st t0 + dt/2``. Without ``-st`` it starts at
+the padding and writes NaN.
+"""
+
+import argparse
+import json
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+
+import adios2
+import h5py
+import numpy as np
+from scipy.spatial import cKDTree
+
+from trim_vtx import read_variable
+
+# Parameters of aneurismFSI.solve (its defaults) that VaSP's post-processing reads
+FLUID_ID = 1
+SOLID_ID = 2
+RHO_F = 1025.0
+MU_F = 3.5e-3
+RHO_S = 1.0e3
+E_S = 1.0e6
+NU_S = 0.45
+# The aneurysm sphere of boundary_tags.py, (x, y, z, r), VaSP's fsi_region
+FSI_REGION = [0.024, 0.02, 0.03, 0.008]
+
+# The 6 edges of a tetrahedron, as pairs of local vertices
+TET_EDGES = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
+
+FIELDS = {"u": "displacement", "v": "velocity", "p": "pressure"}
+
+
+# --- Mesh and point sets ---------------------------------------------------------------------------------
+
+
+@dataclass
+class LegacyMesh:
+    """The tetrahedra of a legacy (dolfin) mesh.h5 and the P2 nodes of it."""
+
+    coordinates: np.ndarray  # (n_vertices, 3)
+    cells: np.ndarray  # (n_cells, 4)
+    domains: np.ndarray  # (n_cells,), the cell markers
+    edges: np.ndarray  # (n_edges, 2), sorted vertex pairs
+    cell_edges: np.ndarray  # (n_cells, 6), index into edges of TET_EDGES of each cell
+
+    @property
+    def p2_points(self):
+        """Vertices, then edge midpoints: the vertices of the plaza-refined mesh."""
+        x = self.coordinates
+        return np.vstack([x, (x[self.edges[:, 0]] + x[self.edges[:, 1]]) / 2])
+
+    def refined_cells(self):
+        """The 8 tetrahedra of each cell after splitting at its edge midpoints, numbered as p2_points."""
+        n = len(self.coordinates)
+        v = self.cells
+        m = {pair: n + self.cell_edges[:, i] for i, pair in enumerate(TET_EDGES)}
+        corners = [
+            (v[:, 0], m[0, 1], m[0, 2], m[0, 3]),
+            (m[0, 1], v[:, 1], m[1, 2], m[1, 3]),
+            (m[0, 2], m[1, 2], v[:, 2], m[2, 3]),
+            (m[0, 3], m[1, 3], m[2, 3], v[:, 3]),
+        ]
+        # The octahedron in the middle, split along its diagonal from m01 to m23
+        inner = [
+            (m[0, 1], m[2, 3], m[0, 2], m[0, 3]),
+            (m[0, 1], m[2, 3], m[0, 3], m[1, 3]),
+            (m[0, 1], m[2, 3], m[1, 3], m[1, 2]),
+            (m[0, 1], m[2, 3], m[1, 2], m[0, 2]),
+        ]
+        return np.concatenate([np.stack(c, axis=1) for c in corners + inner])
+
+    def vertices_of(self, domain_id):
+        """Sorted indices of the vertices of the cells marked ``domain_id``."""
+        return np.unique(self.cells[self.domains == domain_id])
+
+
+def read_legacy_mesh(path):
+    """Read the tetrahedra and cell markers of a legacy mesh.h5 (as written by dolfin's HDF5File)."""
+    with h5py.File(path, "r") as f:
+        coordinates = f["mesh/coordinates"][:]
+        cells = f["mesh/topology"][:].astype(np.int64)
+        domains = f["domains/values"][:]
+        if not np.array_equal(f["domains/topology"][:], cells):
+            raise ValueError(f"{path}: /domains/topology is not /mesh/topology")
+    local = np.concatenate([cells[:, list(pair)] for pair in TET_EDGES])
+    local.sort(axis=1)
+    edges, inverse = np.unique(local, axis=0, return_inverse=True)
+    cell_edges = inverse.reshape(len(TET_EDGES), len(cells)).T
+    return LegacyMesh(coordinates, cells, domains, edges, cell_edges)
+
+
+def match_points(points, targets, priority=None, rtol=1e-9):
+    """Index array ``src`` with ``points[src[j]]`` at ``targets[j]``, or -1 for targets with no point.
+
+    Each point must lie within ``rtol`` times the size of the target set of a target. Where several points
+    lie on one target (the ghosts of the ranks), the one with the smallest ``priority`` is taken.
+    """
+    tol = rtol * np.ptp(targets, axis=0).max()
+    distance, nearest = cKDTree(targets).query(points, distance_upper_bound=10 * tol)
+    if np.any(distance > tol):
+        bad = np.flatnonzero(distance > tol)
+        raise ValueError(
+            f"{len(bad)} of {len(points)} points are not on a point of the mesh, e.g. {points[bad[0]]} "
+            f"(tolerance {tol:.3g}); is it the mesh the run was made from?"
+        )
+    order = np.lexsort((np.zeros(len(points)) if priority is None else priority, nearest))
+    first = np.ones(len(order), dtype=bool)
+    first[1:] = nearest[order[1:]] != nearest[order[:-1]]
+    src = np.full(len(targets), -1, dtype=np.int64)
+    src[nearest[order[first]]] = order[first]
+    return src
+
+
+# --- VTX input ---------------------------------------------------------------------------------------------
+
+
+def vtx_steps(path, fields, want=lambda t: True):
+    """Yield (t, mesh, values) for each step of a VTX file: ``values`` maps each of ``fields`` to an array
+    of all blocks, or is None where ``want(t)`` is false, and ``mesh`` is (geometry, ghost) of all blocks
+    when the step holds the mesh, else None."""
+    adios = adios2.Adios()
+    io = adios.declare_io("vasp_export")
+    reader = io.open(str(path), adios2.bindings.Mode.Read)
+    try:
+        while reader.begin_step() == adios2.bindings.StepStatus.OK:
+            names = io.available_variables()
+            mesh = None
+            if "geometry" in names:
+                _, blocks = read_variable(reader, io, "geometry")
+                geometry = np.concatenate(blocks)
+                ghost = None
+                if "vtkGhostType" in names:
+                    ghost = np.concatenate([b.ravel() for b in read_variable(reader, io, "vtkGhostType")[1]])
+                mesh = (geometry, ghost)
+            _, (t,) = read_variable(reader, io, "step")
+            t = float(t[0])
+            if not want(t):
+                reader.end_step()
+                yield t, mesh, None
+                continue
+            values = {}
+            for name in fields:
+                if name not in names:
+                    raise KeyError(f"{path} has no variable {name}, only {sorted(names)}")
+                blocks = read_variable(reader, io, name)[1]
+                values[name] = np.concatenate([b.reshape(len(b), -1) for b in blocks])
+            reader.end_step()
+            yield t, mesh, values
+    finally:
+        reader.close()
+
+
+def vtx_times(path):
+    """The times of the steps of a VTX file, read without the fields."""
+    adios = adios2.Adios()
+    io = adios.declare_io("vasp_export_times")
+    reader = io.open(str(path), adios2.bindings.Mode.Read)
+    times = []
+    try:
+        while reader.begin_step() == adios2.bindings.StepStatus.OK:
+            times.append(float(read_variable(reader, io, "step")[1][0][0]))
+            reader.end_step()
+    finally:
+        reader.close()
+    return times
+
+
+def restart_files(path):
+    """``path`` and the files ``<stem>_from_t<t>.bp`` of its restarts next to it."""
+    path = Path(path)
+    pattern = re.compile(re.escape(path.stem) + r"_from_t[0-9.eE+-]+\.bp$")
+    return [path] + sorted(p for p in path.parent.iterdir() if pattern.fullmatch(p.name))
+
+
+def join_series(files, t_min=-np.inf, t_max=np.inf, stride=1, tol=1e-9):
+    """The steps to write from the VTX ``files`` of one run and its restarts, as a list of (file, times).
+
+    The files are ordered by their first time, and each is used up to the first time of the next, so a
+    restart replaces the steps that the run before it wrote after the checkpoint it restarted from. Of
+    the steps in [t_min, t_max], every ``stride``-th is kept.
+    """
+    series = sorted(((vtx_times(f), Path(f)) for f in files), key=lambda s: s[0][0] if s[0] else np.inf)
+    series = [(times, f) for times, f in series if times]
+    selected = []
+    for i, (times, f) in enumerate(series):
+        t_next = series[i + 1][0][0] if i + 1 < len(series) else np.inf
+        selected += [(f, t) for t in times if t < t_next - tol and t_min - tol <= t <= t_max + tol]
+    selected = selected[::stride]
+    plan = []
+    for f, t in selected:
+        if not plan or plan[-1][0] != f:
+            plan.append((f, []))
+        plan[-1][1].append(t)
+    return plan
+
+
+# --- VaSP output -------------------------------------------------------------------------------------------
+
+
+XDMF_HEAD = """<?xml version="1.0"?>
+<!DOCTYPE Xdmf SYSTEM "Xdmf.dtd" []>
+<Xdmf Version="3.0" xmlns:xi="http://www.w3.org/2001/XInclude">
+  <Domain>
+    <Grid Name="TimeSeries_{name}" GridType="Collection" CollectionType="Temporal">
+"""
+XDMF_FIRST_GRID = """      <Grid Name="mesh_{i}" GridType="Uniform">
+        <Topology NumberOfElements="{n_cells}" TopologyType="Tetrahedron" NodesPerElement="4">
+          <DataItem Dimensions="{n_cells} 4" NumberType="UInt" Format="HDF">{h5}:/Mesh/0/mesh/topology</DataItem>
+        </Topology>
+        <Geometry GeometryType="XYZ">
+          <DataItem Dimensions="{n_points} 3" Format="HDF">{h5}:/Mesh/0/mesh/geometry</DataItem>
+        </Geometry>
+"""
+XDMF_NEXT_GRID = """      <Grid Name="mesh_{i}" GridType="Uniform">
+        <xi:include xpointer="xpointer(//Grid[@Name=&quot;TimeSeries_{name}&quot;]/Grid[1]/*[self::Topology or self::Geometry])" />
+"""  # noqa: E501
+XDMF_STEP = """        <Time Value="{t}" />
+        <Attribute Name="{name}" AttributeType="{kind}" Center="Node">
+          <DataItem Dimensions="{n_points} {n_comp}" Format="HDF">{h5}:/VisualisationVector/{index}</DataItem>
+        </Attribute>
+      </Grid>
+"""
+XDMF_TAIL = """    </Grid>
+  </Domain>
+</Xdmf>
+"""
+
+
+def write_xdmf(path, name, entries, n_points, n_cells, n_comp):
+    """Write the XDMF of a time series in legacy dolfin's form, ``XDMFFile.write(f, t)`` with
+    rewrite_function_mesh off: the mesh in the first grid, and each step on lines that VaSP's
+    postprocessing_common.output_file_lists parses. ``entries`` is a list of (t, h5 file name, index)."""
+    kind = "Scalar" if n_comp == 1 else "Vector"
+    text = XDMF_HEAD.format(name=name)
+    for i, (t, h5, index) in enumerate(entries):
+        grid = XDMF_FIRST_GRID if i == 0 else XDMF_NEXT_GRID
+        # The mesh is in the main h5 file, never in the padding file
+        text += grid.format(i=i, name=name, n_cells=n_cells, n_points=n_points, h5=f"{name}.h5")
+        text += XDMF_STEP.format(t=repr(t), name=name, kind=kind, n_points=n_points, n_comp=n_comp, h5=h5, index=index)
+    text += XDMF_TAIL
+    Path(path).write_text(text)
+
+
+class SeriesWriter:
+    """``<folder>/<name>.h5`` in legacy dolfin's layout, a step at a time, and its XDMF at the end."""
+
+    def __init__(self, folder, name, points, cells, n_comp):
+        self.folder, self.name, self.n_comp = Path(folder), name, n_comp
+        self.n_points, self.n_cells = len(points), len(cells)
+        self.h5 = h5py.File(self.folder / f"{name}.h5", "w")
+        self.h5.create_dataset("Mesh/0/mesh/geometry", data=points)
+        self.h5.create_dataset("Mesh/0/mesh/topology", data=cells.astype(np.uint64))
+        self.entries = []
+        self.count = 0
+
+    def pad(self, times):
+        """Steps at ``times`` that read as NaN, from a padding file with an unallocated dataset."""
+        if not times:
+            return
+        name = f"{self.name}_padding.h5"
+        with h5py.File(self.folder / name, "w") as f:
+            f.create_dataset(
+                "VisualisationVector/0", shape=(self.n_points, self.n_comp), dtype="f8", chunks=True, fillvalue=np.nan
+            )
+        self.entries += [(t, name, 0) for t in times]
+
+    def write(self, t, values):
+        self.h5.create_dataset(f"VisualisationVector/{self.count}", data=values.reshape(self.n_points, self.n_comp))
+        self.entries.append((t, f"{self.name}.h5", self.count))
+        self.count += 1
+
+    def close(self):
+        self.h5.close()
+        write_xdmf(self.folder / f"{self.name}.xdmf", self.name, self.entries, self.n_points, self.n_cells, self.n_comp)
+
+
+def convert_series(plan, fields, writers, targets, fill=None, check_coverage=None):
+    """Write the steps of ``plan`` (from join_series) of each VTX ``fields`` name with ``writers[name]``.
+
+    The VTX points are matched to ``targets`` once per file, from its first step, which holds the mesh.
+    Targets with no point get ``fill``; ``check_coverage(src)`` may check which targets have one.
+    """
+    times = []
+    for path, wanted in plan:
+        src = None
+        wanted = list(wanted)
+
+        def want(t, wanted=wanted):
+            return abs(t - wanted[0]) <= 1e-9
+
+        for t, mesh, values in vtx_steps(path, fields, want):
+            if mesh is not None:
+                geometry, ghost = mesh
+                src = match_points(geometry, targets, priority=ghost)
+                if check_coverage is not None:
+                    check_coverage(src)
+                missing = src < 0
+                src = np.where(missing, 0, src)
+            if values is None:
+                if t > wanted[0] + 1e-9:
+                    raise RuntimeError(f"{path}: step at t = {wanted[0]} not found")
+                continue
+            if src is None:
+                raise RuntimeError(f"{path}: no mesh before t = {t}")
+            for name in fields:
+                out = values[name][src]
+                out[missing] = fill if fill is not None else np.nan
+                writers[name].write(t, out)
+            times.append(t)
+            wanted.pop(0)
+            if not wanted:
+                break
+    return times
+
+
+def padding_times(t_first, interval, tol=1e-6):
+    """The times interval, 2 interval, ... before ``t_first``, where VaSP expects the series to start."""
+    n = t_first / interval
+    if abs(n - round(n)) > tol:
+        raise ValueError(
+            f"The first time, {t_first}, is not a multiple of the time between steps, {interval}, so VaSP cannot "
+            "index the series; choose another --t-min, or no padding (--no-pad)"
+        )
+    return [round(k * interval, 12) for k in range(1, int(round(n)))]
+
+
+def parse_run_info(path):
+    """Arguments of the last solve() call recorded in a run_info.txt of jobs/aneurismFSI.sh."""
+    text = Path(path).read_text()
+    found = {}
+    for key in ["output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]:
+        values = re.findall(rf"^\s*{key}=(.+?),?$", text, flags=re.MULTILINE)
+        if values:
+            value = values[-1].strip().strip('"')
+            try:
+                found[key] = float(value) if key not in ("output_path", "output_path_p") else value
+            except ValueError:
+                found[key] = value
+    return found
+
+
+def default_variables(interval, t_end, run_info, fsi_region):
+    """Checkpoint/default_variables.json: the keys VaSP v1.1's post-processing reads, in turtleFSI's form."""
+    mu_s = E_S / (2 * (1 + NU_S))
+    lambda_s = 2 * mu_s * NU_S / (1 - 2 * NU_S)
+    variables = {
+        # Time between the written steps, see the docstring; with save_step = 1
+        "dt": interval,
+        "save_step": 1,
+        "T": t_end,
+        "save_deg": 2,
+        "dx_f_id": FLUID_ID,
+        "dx_s_id": SOLID_ID,
+        "fsi_region": list(fsi_region),
+        "rho_f": RHO_F,
+        "mu_f": MU_F,
+        "rho_s": RHO_S,
+        "mu_s": mu_s,
+        "lambda_s": lambda_s,
+        "nu_s": NU_S,
+        "fluid_properties": [{"dx_f_id": FLUID_ID, "rho_f": RHO_F, "mu_f": MU_F}],
+        "solid_properties": [
+            {
+                "dx_s_id": SOLID_ID,
+                "material_model": "StVenantKirchoff",
+                "rho_s": RHO_S,
+                "mu_s": mu_s,
+                "lambda_s": lambda_s,
+            }
+        ],
+        # Not read by VaSP: where this came from
+        "converted_by": "aneurism-fsi vasp_export.py",
+        "pressure_on_solid": "0 (our pressure lives on the fluid only)",
+    }
+    if "dt_val" in run_info:
+        variables["solver_dt"] = run_info["dt_val"]
+    if isinstance(run_info.get("vtx_save_every"), float):
+        variables["vtx_save_every"] = int(run_info["vtx_save_every"])
+    return variables
+
+
+def find_inputs(source, p_arg):
+    """The (u, v) VTX file, the p VTX file or None, and the run record (or {}) of a run dir or a .bp path."""
+    source = Path(source).expanduser()
+    run_info = {}
+    if source.suffix == ".bp":
+        uv = source
+        if (source.parent.parent / "run_info.txt").exists():
+            run_info = parse_run_info(source.parent.parent / "run_info.txt")
+    else:
+        if (source / "run_info.txt").exists():
+            run_info = parse_run_info(source / "run_info.txt")
+        if "output_path" in run_info and (source / "pv" / Path(run_info["output_path"]).name).exists():
+            uv = source / "pv" / Path(run_info["output_path"]).name
+        else:
+            candidates = [
+                p
+                for p in sorted((source / "pv").glob("*.bp"))
+                if not re.search(r"(_p|_cell_tags|_from_t[0-9.eE+-]+)\.bp$", p.name)
+            ]
+            if len(candidates) != 1:
+                raise FileNotFoundError(f"Expected one (u, v) VTX file in {source / 'pv'}, found {candidates}")
+            uv = candidates[0]
+    if p_arg is not None:
+        p = None if p_arg.lower() == "none" else Path(p_arg).expanduser()
+    else:
+        p = uv.with_name(f"{uv.stem}_p.bp")
+        if not p.exists():
+            raise FileNotFoundError(f"No pressure file {p}; give it with --p, or --p none")
+    return uv, p, run_info
+
+
+def export(source, mesh_path, out, p=None, t_min=-np.inf, t_max=np.inf, stride=1, pad=True, fsi_region=FSI_REGION):
+    """Convert a run (see the module docstring) and return the times written."""
+    uv_path, p_path, run_info = find_inputs(source, p)
+    out = Path(out).expanduser()
+    mesh = read_legacy_mesh(mesh_path)
+
+    uv_plan = join_series(restart_files(uv_path), t_min, t_max, stride)
+    times = [t for _, ts in uv_plan for t in ts]
+    if len(times) < 2:
+        raise ValueError(f"{len(times)} steps of {uv_path} in [{t_min}, {t_max}]; VaSP needs at least two")
+    steps = np.diff(times)
+    interval = float(f"{np.median(steps):.10g}")  # 1e-3, not 1.0000000000000009e-3, for VaSP's int(t / dt)
+    if pad and times[0] < 0.5 * interval:
+        # turtleFSI writes no step at t = 0, and VaSP takes the first step to be at t = interval
+        print(f"Leaving out the step at t = {times[0]:g}")
+        uv_plan = join_series(restart_files(uv_path), max(t_min, 0.5 * interval), t_max, stride)
+        times = [t for _, ts in uv_plan for t in ts]
+    if np.any(np.abs(steps - interval) > 1e-6 * interval):
+        print(f"Warning: uneven time steps between {steps.min()} and {steps.max()}")
+    if "dt_val" in run_info and isinstance(run_info.get("vtx_save_every"), float):
+        expected = run_info["dt_val"] * run_info["vtx_save_every"] * stride
+        if abs(expected - interval) > 1e-6 * interval:
+            print(f"Warning: steps {interval} apart, but dt_val * vtx_save_every * stride = {expected}")
+    padding = padding_times(times[0], interval) if pad else []
+
+    (out / "Mesh").mkdir(parents=True, exist_ok=True)
+    (out / "Visualization").mkdir(exist_ok=True)
+    (out / "Checkpoint").mkdir(exist_ok=True)
+    shutil.copyfile(mesh_path, out / "Mesh" / "mesh.h5")
+
+    p2_points = mesh.p2_points
+    refined = mesh.refined_cells()
+    writers = {name: SeriesWriter(out / "Visualization", FIELDS[name], p2_points, refined, 3) for name in ("u", "v")}
+
+    def all_p2_points(src):
+        if np.any(src < 0):
+            raise ValueError(f"{np.count_nonzero(src < 0)} P2 nodes of the mesh have no point in {uv_path}")
+
+    for w in writers.values():
+        w.pad(padding)
+    written = convert_series(uv_plan, ["u", "v"], writers, p2_points, check_coverage=all_p2_points)
+    for w in writers.values():
+        w.close()
+
+    if p_path is not None:
+        fluid_vertices = mesh.vertices_of(FLUID_ID)
+
+        def fluid_vertices_only(src):
+            if not np.array_equal(np.flatnonzero(src >= 0), fluid_vertices):
+                raise ValueError(f"The points of {p_path} are not the vertices of the fluid cells")
+
+        writer = SeriesWriter(out / "Visualization", "pressure", mesh.coordinates, mesh.cells, 1)
+        writer.pad(padding)
+        p_plan = join_series(restart_files(p_path), times[0], times[-1])
+        p_plan = [(f, [t for t in ts if np.min(np.abs(np.array(times) - t)) < 1e-9]) for f, ts in p_plan]
+        p_written = convert_series(
+            [s for s in p_plan if s[1]], ["p"], {"p": writer}, mesh.coordinates, 0.0, fluid_vertices_only
+        )
+        writer.close()
+        if len(p_written) != len(written) or not np.allclose(p_written, written, rtol=0, atol=1e-9):
+            raise ValueError(f"{p_path} does not have the times of {uv_path}")
+
+    variables = default_variables(interval, written[-1], run_info, fsi_region)
+    (out / "Checkpoint" / "default_variables.json").write_text(json.dumps(variables, indent=2) + "\n")
+    print(
+        f"Wrote {len(written)} steps, t = {written[0]:g} to {written[-1]:g} every {interval:g}"
+        + (f", after {len(padding)} padding steps from t = {padding[0]:g}," if padding else ",")
+        + f" of {len(p2_points)} points to {out}"
+    )
+    return written
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("source", help="run directory of jobs/aneurismFSI.sh, or the (u, v) VTX file")
+    parser.add_argument("mesh", help="legacy mesh.h5 the run's mesh was made from")
+    parser.add_argument("out", help="VaSP run folder to write")
+    parser.add_argument("--p", help="pressure VTX file (default: <stem>_p.bp next to the (u, v) file), or none")
+    parser.add_argument("--t-min", type=float, default=-np.inf)
+    parser.add_argument("--t-max", type=float, default=np.inf)
+    parser.add_argument("--stride", type=int, default=1, help="write every stride-th step")
+    parser.add_argument("--no-pad", action="store_true", help="no padding steps before a late first step")
+    parser.add_argument(
+        "--fsi-region", type=float, nargs=4, default=FSI_REGION, metavar=("X", "Y", "Z", "R"),
+        help="aneurysm sphere for VaSP's fsi_region (default: that of boundary_tags.py)",
+    )  # fmt: skip
+    args = parser.parse_args()
+    export(
+        args.source, args.mesh, args.out, args.p, args.t_min, args.t_max, args.stride, not args.no_pad, args.fsi_region
+    )

@@ -20,8 +20,8 @@
 #                environment under Slurm, else .venv/bin/python of the checkout if there is one.
 #
 # Time and disk use are appended to <OUT>/export_info.txt. Measured on a workstation (nvme disk) for the
-# trimmed windows t in [0.9, 1] (101 steps): 100k 3 s and 0.6 GB written; 600k 20 s and 3.5 GB; that is
-# 0.2 s and 35 MB per step on 600k. The full 600k run (1000 steps from t = 0.001) is then about 3-4 min
+# trimmed windows t in [0.9, 1] (101 steps): 100k 2 s and 0.6 GB written; 600k 16 s and 3.8 GB; that is
+# 0.16 s and 35 MB per step on 600k. The full 600k run (1000 steps from t = 0.001) is then about 3-4 min
 # and 35 GB. VaSP's post-processing writes about as much again.
 #SBATCH -J vasp-export
 #SBATCH -p defq

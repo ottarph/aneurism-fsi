@@ -41,8 +41,9 @@
 #     any input. It is run as `python -c` with that attribute added; VaSP itself is unchanged.
 #   - OMP_NUM_THREADS=1: otherwise each rank's BLAS starts threads of its own.
 #
-# Time per step is logged. On a workstation, for the 600k window t in [0.9, 1] (101 steps): see
-# docs/vasp-integration/results-600k-800k.md.
+# Time per step is logged. On a workstation with NP=8, for the 600k window t in [0.9, 1] (101 steps), all
+# steps took 70 min: hipass 39 min (serial), hemo 25 min, the rest 6 min; they wrote 21 GB, 12 GB of it
+# in StressStrain/. See docs/vasp-integration/results-600k-800k.md for 100k and 800k.
 #SBATCH -J vasp-post
 #SBATCH -p defq
 #SBATCH -N 1

@@ -8,6 +8,7 @@ Run serially, ``python -m pytest test_vasp_export.py``; the tests start the MPI 
 file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.bp> <t> ...``.
 """
 
+import json
 import re
 import subprocess
 import sys
@@ -195,8 +196,6 @@ def test_xdmf_matches_vasp_patterns(tmp_path, mesh_path):
             assert np.isnan(f["VisualisationVector/0"][:]).all()
             assert f["VisualisationVector/0"].id.get_storage_size() == 0
 
-    import json
-
     variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
     assert variables["dt"] == 0.1 and variables["save_step"] == 1 and variables["T"] == 0.5
     assert (variables["save_deg"], variables["dx_f_id"], variables["dx_s_id"]) == (2, FLUID, SOLID)
@@ -238,6 +237,35 @@ def test_join_restart(tmp_path, mesh_path):
     assert written == [0.1, 0.3, 0.5]
     with pytest.raises(ValueError, match="not a multiple"):
         export(tmp_path / "run.bp", mesh_path, tmp_path / "vasp3", stride=2)
+
+
+RUN_INFO = """=== job 123 on n001, 2026-10-30T12:00:00+01:00, 32 ranks
+af7383f Add VaSP integration plan and sub-project briefs
+fenicsx_fsi_solver: 324a9c6 ...
+from aneurismFSI import DEFAULT_DIRECT_SOLVER_OPTIONS, solve
+
+solve(
+    mesh_path="/home/x/new_meshes/final_mesh_100k_tagged.xdmf",
+    T=1.0,
+    dt_val=0.05,
+    output_path="/home/x/runs/{name}/pv/{name}.bp",
+    output_path_p="/home/x/runs/{name}/pv/{name}_p.bp",
+    vtx_save_every=2,
+    restart=False,
+)
+"""
+
+
+def test_run_dir(tmp_path, mesh_path):
+    """A run directory of jobs/aneurismFSI.sh: the VTX files in pv/, dt and the interval in run_info.txt."""
+    name = "aneurismFSI_tiny"
+    (tmp_path / "pv").mkdir()
+    run_writer(mesh_path, tmp_path / "pv" / f"{name}.bp", tmp_path / "pv" / f"{name}_p.bp", [0.1, 0.2, 0.3], 1)
+    (tmp_path / "run_info.txt").write_text(RUN_INFO.format(name=name))
+    out = tmp_path / "vasp"
+    assert export(tmp_path, mesh_path, out) == [0.1, 0.2, 0.3]
+    variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
+    assert (variables["dt"], variables["solver_dt"], variables["vtx_save_every"]) == (0.1, 0.05, 2)
 
 
 def test_padding_times():

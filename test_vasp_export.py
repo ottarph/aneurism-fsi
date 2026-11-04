@@ -9,6 +9,7 @@ file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -109,7 +110,9 @@ def run_writer(mesh_path, out, out_p, times, nproc, offset=0.0):
     mpiexec = Path(sys.base_prefix) / "bin" / "mpiexec"
     command = [str(mpiexec) if mpiexec.exists() else "mpiexec", "-n", str(nproc), sys.executable, __file__]
     command += [str(mesh_path), str(out), str(out_p), str(offset)] + [repr(t) for t in times]
-    subprocess.run(command, check=True)
+    # One thread per rank: otherwise each rank's BLAS starts threads of its own
+    env = os.environ | {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    subprocess.run(command, check=True, env=env)
 
 
 def parse_xdmf(path):

@@ -16,7 +16,7 @@ import ufl
 from mpi4py import MPI
 from xfsi_solver.tools.qoi import drag_lift_forms, find_point_dof
 
-from aneurysm_qoi import DOME_NORMAL, DOME_POINT, WSS_EPSILON, aneurysm_qois, nearest_facet_node
+from aneurysm_qoi import DOME_NORMAL, DOME_POINT, WSS_EPSILON, aneurysm_qois, dome_from_mesh, nearest_facet_node
 from boundary_tags import CellTag, FacetTag
 
 MESH_PATH = Path(__file__).parent / "new_meshes" / "final_mesh_100k_tagged.xdmf"
@@ -190,3 +190,20 @@ def test_dome_node(mesh_name, max_distance):
     assert np.linalg.norm(dome_node - DOME_POINT) <= max_distance
     assert np.all(comm.allgather(dome_node) == dome_node)
     find_point_dof(dolfinx.fem.functionspace(solid_mesh, element), dome_node, atol=1e-9)
+
+
+def test_dome_from_mesh_100k():
+    """The dome rule gives DOME_POINT on final_mesh_100k, where it was defined, and nearly DOME_NORMAL."""
+    if not MESH_PATH.exists():
+        pytest.skip(f"{MESH_PATH} not found")
+    with dolfinx.io.XDMFFile(MPI.COMM_WORLD, MESH_PATH, "r") as infile:
+        mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        ct = infile.read_meshtags(mesh, name="cell_tags")
+        mesh.topology.create_connectivity(mesh.topology.dim - 1, mesh.topology.dim)
+        ft = infile.read_meshtags(mesh, name="facet_tags")
+    point, normal = dome_from_mesh(mesh, ft, ct)
+    np.testing.assert_allclose(point, DOME_POINT, rtol=0, atol=1e-12)
+    assert np.degrees(np.arccos(normal @ DOME_NORMAL)) < 1.0
+    near, near_normal = dome_from_mesh(mesh, ft, ct, near=DOME_POINT + 1e-5)
+    np.testing.assert_allclose(near, DOME_POINT, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(near_normal, normal, rtol=0, atol=1e-14)

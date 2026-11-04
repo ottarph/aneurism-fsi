@@ -78,3 +78,52 @@ The same file also holds `<mesh>_probe_point.json` (fluid probes), and `vasp-gen
 Run `vasp-generate-mesh` on one of VaSP's tutorial models (see the VaSP docs) in the VaSP environment.
 Keep the mesh small, for example with a coarse `--meshing-method constant` edge length, so tests stay fast.
 Do not commit meshes; write in the test or the docs where each one came from.
+
+## Outcome
+
+Checked against VaSP v1.1 (conda-forge `vasp=1.1`) and its source.
+
+- **What `vasp-generate-mesh` writes.**
+  - `<mesh>_info.json` has `inlet_id` and `outlet_ids` as lists, even with one inlet. With
+    `--has-multiple-inlets` it writes `inlet_ids` and `outlet_id` instead. The facet ids in it match the
+    `.h5` file.
+  - The volume ids in the JSON are those given to the generator (default fluid 0, solid 1). The `.h5` file
+    has them plus 1 (fluid 1, solid 2): see `convert_xml_mesh_to_hdf5` in `preprocessing_common.py`.
+    `read_mesh_info` adds the 1.
+  - The fluid side of the wall is tagged 1 in the `.h5` file, on the same facets as the interface 22.
+- **Units.**
+  - The `.h5` coordinates are in the units of the surface model times `--scale-factor-h5`. VaSP's
+    tutorials pass `-sch5 0.001` to turn a model in mm into metres.
+  - The info file (inlet and outlet centres and areas) and the probe points stay in the units of the
+    surface model, usually mm.
+  - `make_tagged_mesh.py --scale` rescales a mesh that is still in mm. The script prints the inlet area,
+    the equivalent diameter and the length ratio to the info file, and warns when the diameter is
+    implausible for metres.
+- **Outlets.** Outlet k (from 0) is tagged `OUTLET_1` = 2 and `OUTLET_2` = 3 for the first two, as before,
+  and `100 + k` after them (`boundary_tags.outlet_tag`).
+  - With an info file, the outlets follow the order of `outlet_ids`.
+  - Without one, they are sorted by decreasing area, which gives the same tags as before on the ICA meshes.
+  - `solve()` checks that the required tags are present (inlet, FSI, no-slip, rigid, outer free) and that
+    every tag is known, so the number of outlets is free.
+- **FSI region and dome.** `make_tagged_mesh.py` writes `<tagged mesh>_tags.json` next to the XDMF file.
+  It holds the FSI sphere (`--fsi-region`), the dome point and normal of the displacement QoIs, the outlet
+  tags and the legacy ids.
+  - `solve()` reads the sphere for the `MUMPS_ON_SOLID` split and the dome for the QoIs.
+  - A tagged mesh without the file (all the existing ICA ones) gets the ICA defaults, with a warning.
+  - With the default region, the dome is `DOME_POINT` and `DOME_NORMAL`. Otherwise it comes from
+    `--dome-point` or from `aneurysm_qoi.dome_from_mesh`: the FSI vertex farthest from the no-slip wall,
+    with the area-weighted normal there. On the 100k mesh that rule gives `DOME_POINT` exactly, and a
+    normal within 0.5 degrees of `DOME_NORMAL`.
+- **Predeformed meshes.** `vasp-predeform-mesh` writes a copy `<mesh>_predeformed.h5` with only the
+  coordinates moved, and no info file of its own. `mesh_info_path` falls back to `<mesh>_info.json`, and a
+  test checks that a predeformed copy gets the same tags.
+- **Test mesh.** No public VaSP model with three or more outlets was at hand (AneuriskWeb did not respond),
+  so `make_test_surface.py` builds a synthetic open surface in mm: a parent vessel with a sidewall sac and
+  three daughter branches. The test docstring in `test_boundary_tags.py` gives the `vasp-generate-mesh`
+  command. The mesh (54k cells) is tagged with `--fsi-region 0.0032 0 0.010 0.0035`. A T = 3 dt run of
+  `solve()` with MUMPS on 4 ranks works on it.
+- **Unchanged default.**
+  - `make_tagged_mesh.py` on `meshes/final_mesh_100k.h5` writes byte-identical `.xdmf` and `.h5` files;
+    only `_tags.json` is new.
+  - A T = 3 dt run on 100k gives the same QoIs as before the change, up to the 2e-11 relative
+    run-to-run noise of the solver.

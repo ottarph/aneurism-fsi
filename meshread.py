@@ -1,21 +1,22 @@
-from mpi4py import MPI
-from h5py import File
-import ufl
 import basix.ufl
 import dolfinx
 import numpy as np
+import ufl
+from h5py import File
+from mpi4py import MPI
 
 
-def read_legacy_mesh(path, comm=MPI.COMM_WORLD):
+def read_legacy_mesh(path, comm=MPI.COMM_WORLD, scale=1.0):
     """Read a legacy FEniCS HDF5 mesh with /mesh, /domains and /boundaries.
 
     Returns the dolfinx mesh, the cell tags and the facet tags. Facets with
-    value 0 (untagged) are dropped. The file is read on rank 0 only, so this
-    also works in parallel.
+    value 0 (untagged) are dropped. The coordinates are multiplied by
+    ``scale``, for example 1e-3 for a mesh in mm. The file is read on rank 0
+    only, so this also works in parallel.
     """
     if comm.rank == 0:
         with File(path, "r") as infile:
-            points = infile["mesh"]["coordinates"][:]
+            points = scale * infile["mesh"]["coordinates"][:]
             connectivity = infile["mesh"]["topology"][:].astype(np.int64)
             m_vals = infile["domains"]["values"][:].astype(np.int32)
             b_top = infile["boundaries"]["topology"][:].astype(np.int64)

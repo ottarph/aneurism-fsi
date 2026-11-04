@@ -32,7 +32,9 @@
 #   mkdir -p ~/aneurismFSI/logs
 #
 # The mesh is not in git: copy new_meshes/final_mesh_100k_tagged.{xdmf,h5} to the checkout on eX3
-# first. fenicsx_fsi_solver is not in git either: clone it to external/fenicsx_fsi_solver and check
+# first, with the *_tags.json file that make_tagged_mesh.py writes next to them (the FSI sphere and the
+# dome; without it, those of the ICA aneurysm are used). A mesh from VaSP (vasp-generate-mesh) is tagged
+# with make_tagged_mesh.py and run with MESH set to it. fenicsx_fsi_solver is not in git either: clone it to external/fenicsx_fsi_solver and check
 # out the commit in external/external_commits.txt. The job refuses to run from another commit.
 #
 # FEniCSx and PETSc come from the Spack environment fenicsx-v011

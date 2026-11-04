@@ -32,8 +32,15 @@ from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_descr
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
-from aneurysm_qoi import ANEURYSM_QOI_HEADER, ANEURYSM_QOI_LABELS, aneurysm_qois, append_row
-from boundary_tags import SPHERE_CENTER, SPHERE_RADIUS, CellTag, FacetTag
+from aneurysm_qoi import (
+    ANEURYSM_QOI_HEADER,
+    ANEURYSM_QOI_LABELS,
+    DOME_NORMAL,
+    DOME_POINT,
+    aneurysm_qois,
+    append_row,
+)
+from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 
 DEFAULT_SOLVER_OPTIONS = {
     # SNES options
@@ -237,10 +244,12 @@ def solve(
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
     ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
-    within ``mumps_sphere_margin`` (in metres) of the aneurysm sphere of boundary_tags.py, by MUMPS LU, and
+    within ``mumps_sphere_margin`` (in metres) of the FSI sphere of the mesh, by MUMPS LU, and
     the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
     default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
-    the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py. With ``vtx_save_every``, the
+    the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py and any number of outlets, from
+    any VaSP mesh. The FSI sphere and the dome of the QoIs are read from the ``*_tags.json`` file that
+    make_tagged_mesh.py writes next to it; without one, they are those of the ICA aneurysm. With ``vtx_save_every``, the
     cell tags are written once to ``output_path_cell_tags``, by default ``output_path`` with ``_cell_tags``
     added to its name, for splitting the VTX output into fluid and solid in ParaView. The other arguments are
     those of ``threeDfsi_simplified.solve``.
@@ -295,21 +304,16 @@ def solve(
     unique_facet_tags_local = np.unique(owned_facet_tag_values)
     unique_facet_tags_gathered = comm.allgather(unique_facet_tags_local)
     unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
-    if not np.array_equal(
-        unique_facet_tags_global,
-        np.array(
-            [
-                FacetTag.INLET,
-                FacetTag.OUTLET_1,
-                FacetTag.OUTLET_2,
-                FacetTag.FSI,
-                FacetTag.NO_SLIP,
-                FacetTag.RIGID,
-                FacetTag.OUTER_FREE,
-            ]
-        ),
-    ):
-        raise RuntimeError(f"Unexpected facet tags: {unique_facet_tags_global}")
+    # Every mesh has the tags of REQUIRED_FACET_TAGS, and any number of traction-free outlets
+    outlet_tags = check_facet_tags(unique_facet_tags_global)
+
+    # The FSI sphere that make_tagged_mesh.py tagged the mesh with, and the dome of the displacement QoIs
+    tag_info = read_tag_info(mesh_path)
+    if comm.rank == 0:
+        print(
+            f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "
+            f"radius {tag_info.fsi_radius}"
+        )
 
     # create submesh for fluid
 
@@ -471,6 +475,8 @@ def solve(
         fluid_entities,
         entity_maps,
         max_quadrature_degree=max_quadrature_degree,
+        dome_point=DOME_POINT if tag_info.dome_point is None else tag_info.dome_point,
+        dome_normal=DOME_NORMAL if tag_info.dome_normal is None else tag_info.dome_normal,
     )
 
     def write_output(t, step):
@@ -710,9 +716,9 @@ def solve(
         solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
         node_distance = np.linalg.norm(
-            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(SPHERE_CENTER), axis=1
+            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(tag_info.fsi_center), axis=1
         )
-        near_sphere = node_distance <= SPHERE_RADIUS + mumps_sphere_margin
+        near_sphere = node_distance <= tag_info.fsi_radius + mumps_sphere_margin
         solid_split = np.full(num_owned_nodes, "f")
         solid_split[solid_nodes] = np.where(near_sphere[solid_nodes], "s", "r")
         split_of_dof = np.repeat(solid_split, bs)

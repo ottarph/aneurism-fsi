@@ -1,0 +1,261 @@
+# Copyright (C) 2026 Ottar Hellan
+#
+# SPDX-License-Identifier: MIT
+
+"""Tests of vasp_export.py on tiny VTX files, written by dolfinx on one and on two ranks in a subprocess.
+
+Run serially, ``python -m pytest test_vasp_export.py``; the tests start the MPI writers themselves. This
+file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.bp> <t> ...``.
+"""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from vasp_export import export, padding_times, read_legacy_mesh, vtx_steps
+
+# The patterns of VaSP v1.1's postprocessing_common.output_file_lists
+# (src/vasp/postprocessing/postprocessing_common.py), which parses the XDMF files of turtleFSI's output
+TIME_PATTERN = '<Time Value="(.+?)"'
+H5_PATTERN = '"HDF">(.+?):/'
+INDEX_PATTERN = "VisualisationVector/(.+?)</DataItem"
+
+FLUID, SOLID = 1, 2
+
+
+def u_exact(x, t):
+    """A displacement in P2, so the VTX values at the P2 nodes are exact."""
+    return np.stack([x[0] * x[1], x[2] ** 2, x[0] + t])
+
+
+def v_exact(x, t):
+    return np.stack([x[1] + t, x[0] * x[2], x[2] ** 2 - t])
+
+
+def p_exact(x, t):
+    return 1.0 + x[0] + 2.0 * x[1] + 3.0 * x[2] + t
+
+
+def write_legacy_mesh(path, n=3):
+    """A unit cube of 6 n^3 tetrahedra in legacy mesh.h5 form, fluid for x < 1/2 and solid for x > 1/2."""
+    g = np.linspace(0.0, 1.0, n + 1)
+    coordinates = np.stack(np.meshgrid(g, g, g, indexing="ij"), axis=-1).reshape(-1, 3)
+
+    def vertex(i, j, k):
+        return (i * (n + 1) + j) * (n + 1) + k
+
+    cells = []
+    for i, j, k in np.ndindex(n, n, n):
+        c = [vertex(i + a, j + b, k + d) for a in (0, 1) for b in (0, 1) for d in (0, 1)]
+        # Kuhn's split of the cube into 6 tetrahedra along its diagonal c[0]-c[7]
+        for path_ in [(4, 6), (4, 5), (2, 6), (2, 3), (1, 5), (1, 3)]:
+            cells.append([c[0], c[path_[0]], c[path_[0] | path_[1]], c[7]])
+    cells = np.array(cells, dtype=np.int64)
+    centroid_x = coordinates[cells, 0].mean(axis=1)
+    domains = np.where(centroid_x < 0.5, FLUID, SOLID).astype(np.uint64)
+    # Shuffle the vertices, so that their order is not that of a grid
+    perm = np.random.default_rng(1).permutation(len(coordinates))
+    inverse = np.argsort(perm)
+    with h5py.File(path, "w") as f:
+        f["mesh/coordinates"] = coordinates[perm]
+        f["mesh/topology"] = inverse[cells]
+        f["domains/topology"] = inverse[cells]
+        f["domains/values"] = domains
+        f["domains/coordinates"] = coordinates[perm]
+
+
+def write_vtx(mesh_path, out, out_p, times, offset=0.0):
+    """Write u, v (P2, parent mesh) and p (P1, fluid submesh) as aneurismFSI.solve does, at ``times``."""
+    import basix.ufl
+    import dolfinx
+    import ufl
+    from mpi4py import MPI
+
+    comm = MPI.COMM_WORLD
+    with h5py.File(mesh_path, "r") as f:
+        x = f["mesh/coordinates"][:] if comm.rank == 0 else np.zeros((0, 3))
+        cells = f["mesh/topology"][:] if comm.rank == 0 else np.zeros((0, 4), dtype=np.int64)
+        domains = f["domains/values"][:]
+    element = ufl.Mesh(basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    mesh = dolfinx.mesh.create_mesh(comm, cells=cells, x=x, e=element)
+    n_local = mesh.topology.index_map(3).size_local
+    original = mesh.topology.original_cell_index[:n_local]
+    fluid_cells = np.flatnonzero(domains[original] == FLUID).astype(np.int32)
+    fluid_mesh, _, _, _ = dolfinx.mesh.create_submesh(mesh, 3, fluid_cells)
+
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 2, (3,)))
+    P = dolfinx.fem.functionspace(fluid_mesh, ("Lagrange", 1))
+    u, v, p = dolfinx.fem.Function(V, name="u"), dolfinx.fem.Function(V, name="v"), dolfinx.fem.Function(P, name="p")
+    policy = dolfinx.io.VTXMeshPolicy.reuse
+    with (
+        dolfinx.io.VTXWriter(comm, out, [u, v], engine="BP4", mesh_policy=policy) as writer,
+        dolfinx.io.VTXWriter(comm, out_p, [p], engine="BP4", mesh_policy=policy) as writer_p,
+    ):
+        for t in times:
+            u.interpolate(lambda x, t=t: u_exact(x, t) + offset)
+            v.interpolate(lambda x, t=t: v_exact(x, t) + offset)
+            p.interpolate(lambda x, t=t: p_exact(x, t) + offset)
+            writer.write(t)
+            writer_p.write(t)
+
+
+def run_writer(mesh_path, out, out_p, times, nproc, offset=0.0):
+    mpiexec = Path(sys.base_prefix) / "bin" / "mpiexec"
+    command = [str(mpiexec) if mpiexec.exists() else "mpiexec", "-n", str(nproc), sys.executable, __file__]
+    command += [str(mesh_path), str(out), str(out_p), str(offset)] + [repr(t) for t in times]
+    subprocess.run(command, check=True)
+
+
+def parse_xdmf(path):
+    """(h5 files, times, indices) of an XDMF file, the way VaSP's output_file_lists finds them."""
+    h5_files, times, indices = [], [], []
+    for line in Path(path).read_text().splitlines():
+        if "<Time Value" in line:
+            times.append(float(re.findall(TIME_PATTERN, line)[0]))
+        if "VisualisationVector" in line:
+            h5_files.append(re.findall(H5_PATTERN, line)[0])
+            indices.append(int(re.findall(INDEX_PATTERN, line)[0]))
+    return h5_files, times, indices
+
+
+@pytest.fixture(scope="module")
+def mesh_path(tmp_path_factory):
+    path = tmp_path_factory.mktemp("mesh") / "mesh.h5"
+    write_legacy_mesh(path)
+    return path
+
+
+def read_step(out, field, index):
+    with h5py.File(out / "Visualization" / f"{field}.h5", "r") as f:
+        return f["Mesh/0/mesh/geometry"][:], f[f"VisualisationVector/{index}"][:]
+
+
+@pytest.mark.parametrize("nproc", [1, 2])
+def test_export_values_and_points(tmp_path, mesh_path, nproc):
+    """The duplicated points of the ranks are removed, and every field is at the right point."""
+    times = [0.1, 0.2, 0.3]
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", times, nproc)
+    out = tmp_path / "vasp"
+    assert export(tmp_path / "run.bp", mesh_path, out) == times
+
+    mesh = read_legacy_mesh(mesh_path)
+    n_vertices = len(mesh.coordinates)
+    # On two ranks, the VTX file holds the points on the rank boundary twice
+    _, (vtx_geometry, _), _ = next(vtx_steps(tmp_path / "run.bp", []))
+    assert (len(vtx_geometry) > n_vertices + len(mesh.edges)) == (nproc > 1)
+    for k, t in enumerate(times):
+        x, u = read_step(out, "displacement", k)
+        _, v = read_step(out, "velocity", k)
+        # The vertices of the refined mesh: those of the mesh, in its order, then the edge midpoints
+        assert len(x) == n_vertices + len(mesh.edges)
+        np.testing.assert_array_equal(x, mesh.p2_points)
+        np.testing.assert_allclose(u, u_exact(x.T, t).T, atol=1e-13)
+        np.testing.assert_allclose(v, v_exact(x.T, t).T, atol=1e-13)
+
+        xp, p = read_step(out, "pressure", k)
+        np.testing.assert_array_equal(xp, mesh.coordinates)
+        assert p.shape == (n_vertices, 1)
+        fluid = np.zeros(n_vertices, dtype=bool)
+        fluid[mesh.vertices_of(FLUID)] = True
+        np.testing.assert_allclose(p[fluid, 0], p_exact(xp[fluid].T, t), atol=1e-13)
+        np.testing.assert_array_equal(p[~fluid, 0], 0.0)
+
+    with h5py.File(out / "Visualization" / "velocity.h5", "r") as f:
+        # 8 tetrahedra per cell, on the points
+        topology = f["Mesh/0/mesh/topology"][:]
+        assert topology.shape == (8 * len(mesh.cells), 4)
+        assert set(np.unique(topology)) == set(range(len(x)))
+    assert (out / "Mesh" / "mesh.h5").read_bytes() == Path(mesh_path).read_bytes()
+
+
+def test_xdmf_matches_vasp_patterns(tmp_path, mesh_path):
+    """A window that starts late is padded from t = dt on, so VaSP's indices int(t / dt) - 1 find t."""
+    times = [0.3, 0.4, 0.5]
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", times, 1)
+    out = tmp_path / "vasp"
+    export(tmp_path / "run.bp", mesh_path, out)
+
+    for field in ["velocity", "displacement", "pressure"]:
+        h5_files, xdmf_times, indices = parse_xdmf(out / "Visualization" / f"{field}.xdmf")
+        np.testing.assert_allclose(xdmf_times, [0.1, 0.2, 0.3, 0.4, 0.5])
+        assert h5_files == [f"{field}_padding.h5"] * 2 + [f"{field}.h5"] * 3
+        assert indices == [0, 0, 0, 1, 2]
+        # vasp-create-hdf5's start index, int(st / dt) - 1, with -st half a step past the first step: at
+        # the first step, int(0.3 / 0.1) = 2 would start one step early, at the padding
+        start = int((times[0] + 0.05) / 0.1) - 1
+        assert xdmf_times[start] == pytest.approx(times[0])
+        # and its end index, int(et / dt), with -et at the last step
+        assert xdmf_times[int(times[-1] / 0.1) - 1] == pytest.approx(times[-1])
+        with h5py.File(out / "Visualization" / f"{field}_padding.h5", "r") as f:
+            assert np.isnan(f["VisualisationVector/0"][:]).all()
+            assert f["VisualisationVector/0"].id.get_storage_size() == 0
+
+    import json
+
+    variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
+    assert variables["dt"] == 0.1 and variables["save_step"] == 1 and variables["T"] == 0.5
+    assert (variables["save_deg"], variables["dx_f_id"], variables["dx_s_id"]) == (2, FLUID, SOLID)
+
+
+def test_no_padding(tmp_path, mesh_path):
+    times = [0.3, 0.4]
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", times, 1)
+    export(tmp_path / "run.bp", mesh_path, tmp_path / "vasp", pad=False)
+    _, xdmf_times, indices = parse_xdmf(tmp_path / "vasp" / "Visualization" / "velocity.xdmf")
+    assert xdmf_times == times and indices == [0, 1]
+
+
+def test_join_restart(tmp_path, mesh_path):
+    """A restart from t = 0.3 takes over from its first step, also from the steps the first run wrote
+    after its checkpoint, and on another partition of the mesh."""
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", [0.1, 0.2, 0.3, 0.4, 0.5], 1)
+    restart_times = [0.4, 0.5, 0.6]
+    offset = 100.0
+    run_writer(
+        mesh_path, tmp_path / "run_from_t0.3000.bp", tmp_path / "run_p_from_t0.3000.bp", restart_times, 2, offset
+    )
+    out = tmp_path / "vasp"
+    written = export(tmp_path / "run.bp", mesh_path, out, t_min=0.2, stride=1, pad=False)
+    assert written == [0.2, 0.3, 0.4, 0.5, 0.6]
+
+    _, xdmf_times, _ = parse_xdmf(out / "Visualization" / "velocity.xdmf")
+    assert xdmf_times == written
+    for k, t in enumerate(written):
+        shift = offset if t in restart_times else 0.0
+        x, v = read_step(out, "velocity", k)
+        np.testing.assert_allclose(v, v_exact(x.T, t).T + shift, atol=1e-12)
+        xp, p = read_step(out, "pressure", k)
+        fluid = read_legacy_mesh(mesh_path).vertices_of(FLUID)
+        np.testing.assert_allclose(p[fluid, 0], p_exact(xp[fluid].T, t) + shift, atol=1e-12)
+
+    # With a stride, over the joined series; t = 0.1 is not a multiple of 0.2, so VaSP cannot index it
+    written = export(tmp_path / "run.bp", mesh_path, tmp_path / "vasp2", stride=2, pad=False)
+    assert written == [0.1, 0.3, 0.5]
+    with pytest.raises(ValueError, match="not a multiple"):
+        export(tmp_path / "run.bp", mesh_path, tmp_path / "vasp3", stride=2)
+
+
+def test_padding_times():
+    assert padding_times(0.9, 0.001)[:2] == [0.001, 0.002]
+    assert len(padding_times(0.9, 0.001)) == 899
+    assert padding_times(0.001, 0.001) == []
+    with pytest.raises(ValueError):
+        padding_times(0.9005, 0.001)
+
+
+def test_wrong_mesh(tmp_path, mesh_path):
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", [0.1, 0.2], 1)
+    other = tmp_path / "other.h5"
+    write_legacy_mesh(other, n=2)
+    with pytest.raises(ValueError, match="not on a point of the mesh"):
+        export(tmp_path / "run.bp", other, tmp_path / "vasp")
+
+
+if __name__ == "__main__":
+    mesh_arg, out_arg, out_p_arg, offset_arg, *times_arg = sys.argv[1:]
+    write_vtx(mesh_arg, out_arg, out_p_arg, [float(t) for t in times_arg], float(offset_arg))

@@ -102,3 +102,37 @@ again before relying on it.
     source;
   - joining a restarted series.
 - A short usage section in this brief or in the script's docstring.
+
+## Result
+
+`vasp_export.py` does this; its docstring has the usage and the VaSP commands to run after it, and
+`test_vasp_export.py` the tests. On the trimmed 100k window, t ∈ [0.9, 1.0] of the eX3 run (101 steps), the
+conversion takes 3 s, and `vasp-refine-mesh`, `vasp-separate-mesh`, `vasp-create-hdf5` and
+`vasp-create-spectrum` (v, d and p) run without errors. The same holds on the 600k window (721,692 points):
+20 s for the conversion, 3.5 min for all the steps, at most 3 GB of memory (`vasp-separate-mesh`), and
+8.5 GB on disk. Where VaSP v1.1 differs from the brief above:
+
+- **The refined mesh needs no renumbering.** We write the vertices of the legacy mesh in its order, then the
+  edge midpoints \((a + b)/2\) in the order of the sorted vertex pairs. `vasp-refine-mesh` reports "Node
+  numbering is already correct": its coordinates equal those of `velocity.h5` bit for bit. The VTX
+  coordinates themselves differ from these by rounding (about 1e-17 m, also between the ghost copies of a
+  point), so the converter matches them with a k-d tree (scipy) and writes the exact coordinates.
+- **The h5py tools index the series by \(t / \Delta t\),** with `dt` from `default_variables.json`, not by
+  \(t / (\Delta t \cdot \text{save\_step})\) as `vasp-create-hdf5` does. Both agree only with
+  `save_step = 1`, which is what VaSP's own aneurysm problem uses. So `dt` is the time between the written
+  steps (1e-3 for our runs) and `save_step` is 1; the solver's dt goes into `solver_dt`.
+- **Windows that start late** get padding steps in the XDMF files from \(t = \Delta t\) on, which read as NaN
+  from an empty dataset. `vasp-create-hdf5` truncates `int(start_time / dt) - 1`, which with `-st` at the
+  first step can land one step early (`int(0.3 / 0.1) = 2`), so pass `-st t0 + dt/2`. `-et t1` is fine.
+- **`pressure.h5`** holds the vertices of the unrefined mesh, the whole domain, as turtleFSI's
+  `save_files_visualization` writes a P1 pressure with `save_deg = 2`. The spectral tools index it with the
+  vertex ids of `Mesh/mesh.h5`. It is 0 at the vertices of the solid only.
+- **`default_variables.json`** also needs `T` (default end time of the spectral tools), `fsi_region`
+  (sampling sphere), `mu_f` (`vasp-compute-hemo`), and `solid_properties`/`fluid_properties` in turtleFSI's
+  form (`vasp-compute-stress`). The converter fills them from the defaults of `aneurismFSI.solve`.
+- **`vasp-create-spectrum` fails on any input in v1.1** (and on VaSP's master): its `main()` reads
+  `args.point_id`, but the parser defines `--point-ids`. The docstring of `vasp_export.py` has a one-line
+  `python -c` that runs the same `main()` with the attribute added. For `--quantity p` it also needs
+  `--component mag`.
+- **VaSP's environment has no adios2,** so the converter runs in ours. VaSP names the spectra after the
+  parent of `--folder`, so give it an absolute path.

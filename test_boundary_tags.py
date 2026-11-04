@@ -41,9 +41,11 @@ from boundary_tags import (
     legacy_ids_by_area,
     mesh_info_path,
     outlet_tag,
+    probe_scale,
     read_mesh_info,
     read_tag_info,
     tag_info_path,
+    vasp_file,
     write_tag_info,
 )
 from meshread import read_legacy_mesh
@@ -211,6 +213,25 @@ def test_bc_cell_tags(cube):
     assert counts(domain, bc_cell_tags(domain, shifted, 0, 1)) == counts(domain, ct)
     with pytest.raises(ValueError, match="volume ids"):
         bc_cell_tags(domain, shifted)
+
+
+def test_probe_scale(cube):
+    """VaSP's fluid probes are in the units of the surface model, usually mm, and the solid ones in those of
+    the mesh."""
+    domain, _, _ = cube
+    points = np.array([[0.2, 0.3, 0.4], [0.9, 0.1, 0.5]])  # in the unit cube, in metres
+    assert probe_scale(domain, 1000 * points) == 1e-3
+    assert probe_scale(domain, points) == 1.0
+
+
+def test_vasp_file(shared_tmp):
+    for name in ("m_probe_point.json", "m_solid_probe.json"):
+        if comm.rank == 0:
+            (shared_tmp / name).write_text("[[0, 0, 0]]")
+    comm.barrier()
+    assert vasp_file(shared_tmp / "m.h5", "_probe_point.json") == shared_tmp / "m_probe_point.json"
+    assert vasp_file(shared_tmp / "m_predeformed.h5", "_solid_probe.json") == shared_tmp / "m_solid_probe.json"
+    assert vasp_file(shared_tmp / "m.h5", "_info.json") is None
 
 
 def test_tag_info_roundtrip(shared_tmp):

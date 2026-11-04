@@ -29,6 +29,7 @@ from pathlib import Path
 
 import dolfinx
 import numpy as np
+from mpi4py import MPI
 
 
 class CellTag(IntEnum):
@@ -111,21 +112,43 @@ class LegacyIds:
     source: str = "area"
 
 
-def mesh_info_path(mesh_path):
-    """The VaSP ``<mesh>_info.json`` of the legacy mesh at ``mesh_path``, or ``None`` if there is none.
+def vasp_file(mesh_path, suffix):
+    """VaSP's file ``<mesh><suffix>`` next to the legacy mesh at ``mesh_path``, such as ``_info.json``, or
+    ``None`` if there is none.
 
-    vasp-predeform-mesh writes ``<mesh>_predeformed.h5`` with only the coordinates changed and no info file of
-    its own, so the info file of ``<mesh>.h5`` is used for it.
+    vasp-predeform-mesh writes ``<mesh>_predeformed.h5`` with only the coordinates changed and no files of
+    its own next to it, so those of ``<mesh>.h5`` are used for it.
     """
     mesh_path = Path(mesh_path)
     stems = [mesh_path.stem]
     if mesh_path.stem.endswith("_predeformed"):
         stems.append(mesh_path.stem.removesuffix("_predeformed"))
     for stem in stems:
-        path = mesh_path.with_name(stem + "_info.json")
+        path = mesh_path.with_name(stem + suffix)
         if path.exists():
             return path
     return None
+
+
+def mesh_info_path(mesh_path):
+    """The VaSP ``<mesh>_info.json`` of the legacy mesh at ``mesh_path``, or ``None``; see ``vasp_file``."""
+    return vasp_file(mesh_path, "_info.json")
+
+
+def probe_scale(domain, points):
+    """The factor, 1 or 1e-3, that brings VaSP's probe ``points`` into the units of ``domain``: the one that
+    puts the most of them inside its bounding box. vasp-generate-mesh writes the fluid probes in the units of
+    the surface model, usually mm, also when it scales the mesh to metres. Collective."""
+    x = domain.geometry.x
+    low, high = np.empty(3), np.empty(3)
+    domain.comm.Allreduce(x.min(axis=0) if len(x) else np.full(3, np.inf), low, op=MPI.MIN)
+    domain.comm.Allreduce(x.max(axis=0) if len(x) else np.full(3, -np.inf), high, op=MPI.MAX)
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+
+    def inside(scale):
+        return int(np.all((scale * points >= low) & (scale * points <= high), axis=1).sum())
+
+    return max((1.0, 1e-3), key=inside)
 
 
 def _ids(info, *keys):
@@ -284,13 +307,16 @@ def tag_info_path(xdmf_path):
 class TagInfo:
     """What make_tagged_mesh.py records about a tagged mesh: the FSI region (sphere) it split the wall at,
     the dome point and outward wall normal of the displacement QoIs (``None`` for the defaults of
-    aneurysm_qoi.py), the outlet tags, and where the tags came from."""
+    aneurysm_qoi.py), the outlet tags, VaSP's fluid and solid probe points in metres (``None`` if there
+    are none), and where the tags came from."""
 
     fsi_center: tuple[float, float, float] = SPHERE_CENTER
     fsi_radius: float = SPHERE_RADIUS
     dome_point: tuple[float, float, float] | None = None
     dome_normal: tuple[float, float, float] | None = None
     outlet_tags: list[int] = field(default_factory=lambda: [int(FacetTag.OUTLET_1), int(FacetTag.OUTLET_2)])
+    probe_points: list[list[float]] | None = None
+    solid_probe_points: list[list[float]] | None = None
     legacy_ids: dict | None = None
     source_mesh: str | None = None
     scale: float = 1.0

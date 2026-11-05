@@ -39,8 +39,17 @@ print.
      - The mean is diluted by the solid volume.
      - The mean is unweighted, so small cells count as much as large ones.
 4. **Mean over ranks.**
-   - **VaSP:** the printed mean is the mean of the per-rank means. So it depends on the partition and on
-     the number of ranks.
+   - **VaSP:** each rank takes the mean over the cells it owns, and rank 0 prints the plain mean of those
+     per-rank means (`simulation_common.py`, `np.mean(V_mean)`). Every rank gets the same weight,
+     whatever its number of cells.
+   - **Why that is not the mean over the mesh:** with N_r cells and mean m_r on rank r, VaSP prints
+     (1/R) Σ m_r, while the mean over all cells is Σ N_r m_r / Σ N_r. They differ by Σ (1/R − N_r/N) m_r.
+     That is not rounding error: it is zero only if every rank owns the same number of cells, or every
+     rank has the same mean.
+   - **Effect:** the partitioner balances cell counts to within a few percent, but the per-rank means
+     differ a lot: a rank in the clamped solid has m_r ≈ 0, a rank in the jet a large m_r. So the
+     difference is small, probably well under a percent, but it changes with the number of ranks and the
+     partition. The min and max are exact.
    - **What we print:** the mean over all cells. On one rank this is the same as VaSP's.
 5. **Flow rate at the inlet.**
    - **VaSP:** |∫ v·n ds| over the inlet.

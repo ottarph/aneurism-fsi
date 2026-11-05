@@ -25,6 +25,10 @@
 # upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
 # GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration.
 #
+# BCS=vasp runs the pulsatile boundary data of VaSP's aneurysm problem (sub-project 05, see BCS below)
+# instead of the steady ones, e.g. two cycles of 0.951 s:
+#   sbatch --export=ALL,BCS=vasp,T=1.902,RUN_NAME=aneurismFSI_100k_vasp_bcs -t 1-00:00:00 jobs/aneurismFSI.sh
+#
 # With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
 # (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
 # interface pressure and the step time, at about 1% of the time of a step. Plot them in the
@@ -94,8 +98,48 @@ SOLVER=${SOLVER:-direct}
 MUMPS_SPHERE_MARGIN=${MUMPS_SPHERE_MARGIN:-1.0e-3}
 U_IN=${U_IN:-0.611}
 P_IN_MAX=${P_IN_MAX:-5333.0}
-T_RAMP_U=${T_RAMP_U:-0.05}
-T_RAMP_P=${T_RAMP_P:-0.05}
+# BCS=steady: the parabolic inflow U_IN and the constant interface pressure P_IN_MAX, ramped up linearly.
+# BCS=vasp: the boundary data and fluid of VaSP's aneurysm problem: a Womersley inflow of the waveform
+# FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
+# T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3. The coefficient
+# files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
+BCS=${BCS:-steady}
+case $BCS in
+    steady)
+        T_RAMP_U=${T_RAMP_U:-0.05}
+        T_RAMP_P=${T_RAMP_P:-0.05}
+        BCS_ARGS="    U_in=$U_IN,
+    p_in_max=$P_IN_MAX,"
+        ;;
+    vasp)
+        T_RAMP_U=${T_RAMP_U:-0.25}
+        T_RAMP_P=${T_RAMP_P:-0.2}
+        VASP_FC_DIR=${VASP_FC_DIR:-$HOME/code/VaSP/src/vasp/simulations}
+        Q_MEAN=${Q_MEAN:-1.25e-6}
+        P_MEAN=${P_MEAN:-11200.0}
+        T_CYCLE=${T_CYCLE:-0.951}
+        for f in FC_MCA_10 FC_Pressure; do
+            if [[ ! -f $VASP_FC_DIR/$f ]]; then
+                echo "$VASP_FC_DIR/$f not found; set VASP_FC_DIR to VaSP's src/vasp/simulations" >&2
+                exit 1
+            fi
+        done
+        # womersley_nu stays at its default, VaSP's 3.5e-3 (see pulsatile_bcs.py)
+        BCS_ARGS="    inflow=\"womersley\",
+    interface_pressure=\"fourier\",
+    flow_coefficients_path=\"$VASP_FC_DIR/FC_MCA_10\",
+    pressure_coefficients_path=\"$VASP_FC_DIR/FC_Pressure\",
+    Q_mean=$Q_MEAN,
+    P_mean=$P_MEAN,
+    T_cycle=$T_CYCLE,
+    rho_f=1000.0,
+    nu_f=3.5e-3 / 1000.0,"
+        ;;
+    *)
+        echo "BCS must be steady or vasp, not $BCS" >&2
+        exit 1
+        ;;
+esac
 RESTART=${RESTART:-False}
 VASP_LOG=${VASP_LOG:-True}
 VASP_LOG_EVERY=${VASP_LOG_EVERY:-1}
@@ -172,9 +216,8 @@ solve(
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
 $REQUIRES_V_SUB_IS_ARG
-    U_in=$U_IN,
+$BCS_ARGS
     t_ramp_u=$T_RAMP_U,
-    p_in_max=$P_IN_MAX,
     t_ramp_p=$T_RAMP_P,
     checkpoint_dir="$RUN_DIR/checkpoints",
     checkpoint_every=$CHECKPOINT_EVERY,

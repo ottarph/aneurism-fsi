@@ -9,6 +9,14 @@ output of turtleFSI. This script writes our output in that layout, so those comm
     <out>/Visualization/pressure.xdmf + pressure.h5     p, P1 on the vertices of the legacy mesh, 0 on the solid
     <out>/Checkpoint/default_variables.json             parameters VaSP reads (dt, save_step, save_deg, ...)
 
+With ``--save-deg 1`` (turtleFSI's ``save_deg=1``), v and u are written P1 instead, on the vertices of the
+legacy mesh in the order of its ``mesh/coordinates``, as the pressure: our P2 values at the vertices. That is
+the layout ``vasp-predeform-mesh`` reads, which subtracts the last step of displacement.h5 from the
+coordinates of the mesh (sub-project 06):
+
+    python vasp_export.py <predeform run_dir> meshes/final_mesh_100k.h5 <out> --save-deg 1
+    vasp-predeform-mesh --folder <out> --mesh-path meshes/final_mesh_100k.h5   # in VaSP's environment
+
 Usage, in our environment (it needs adios2, h5py, numpy and scipy; VaSP's environment has no adios2):
 
     python vasp_export.py <run_dir> meshes/final_mesh_100k.h5 ~/aneurismFSI_vasp/100k
@@ -337,11 +345,12 @@ class SeriesWriter:
         write_xdmf(self.folder / f"{self.name}.xdmf", self.name, self.entries, self.n_points, self.n_cells, self.n_comp)
 
 
-def convert_series(plan, fields, writers, targets, fill=None, check_coverage=None):
+def convert_series(plan, fields, writers, targets, fill=None, check_coverage=None, num_written=None):
     """Write the steps of ``plan`` (from join_series) of each VTX ``fields`` name with ``writers[name]``.
 
     The VTX points are matched to ``targets`` once per file, from its first step, which holds the mesh.
-    Targets with no point get ``fill``; ``check_coverage(src)`` may check which targets have one.
+    Targets with no point get ``fill``; ``check_coverage(src)`` may check which targets have one. With
+    ``num_written``, only the values at the first ``num_written`` targets are written.
     """
     times = []
     for path, wanted in plan:
@@ -357,6 +366,7 @@ def convert_series(plan, fields, writers, targets, fill=None, check_coverage=Non
                 src = match_points(geometry, targets, priority=ghost)
                 if check_coverage is not None:
                     check_coverage(src)
+                src = src[:num_written]
                 missing = src < 0
                 src = np.where(missing, 0, src)
             if values is None:
@@ -428,7 +438,7 @@ def find_fsi_region(tagged_mesh, run_info):
     return list(FSI_REGION)
 
 
-def default_variables(interval, t_end, run_info, fsi_region):
+def default_variables(interval, t_end, run_info, fsi_region, save_deg=2):
     """Checkpoint/default_variables.json: the keys VaSP v1.1's post-processing reads, in turtleFSI's form."""
     mu_s = E_S / (2 * (1 + NU_S))
     lambda_s = 2 * mu_s * NU_S / (1 - 2 * NU_S)
@@ -437,7 +447,7 @@ def default_variables(interval, t_end, run_info, fsi_region):
         "dt": interval,
         "save_step": 1,
         "T": t_end,
-        "save_deg": 2,
+        "save_deg": save_deg,
         "dx_f_id": FLUID_ID,
         "dx_s_id": SOLID_ID,
         "fsi_region": list(fsi_region),
@@ -500,9 +510,23 @@ def find_inputs(source, p_arg):
 
 
 def export(
-    source, mesh_path, out, p=None, t_min=-np.inf, t_max=np.inf, stride=1, pad=True, fsi_region=None, tagged_mesh=None
+    source,
+    mesh_path,
+    out,
+    p=None,
+    t_min=-np.inf,
+    t_max=np.inf,
+    stride=1,
+    pad=True,
+    fsi_region=None,
+    tagged_mesh=None,
+    save_deg=2,
 ):
-    """Convert a run (see the module docstring) and return the times written."""
+    """Convert a run (see the module docstring) and return the times written. With ``save_deg=2``, v and u
+    are written on the P2 nodes (the vertices of the refined mesh), with ``save_deg=1`` on the vertices of
+    the legacy mesh."""
+    if save_deg not in (1, 2):
+        raise ValueError(f"save_deg must be 1 or 2, not {save_deg}")
     uv_path, p_path, run_info = find_inputs(source, p)
     if fsi_region is None:
         fsi_region = find_fsi_region(tagged_mesh, run_info)
@@ -533,9 +557,14 @@ def export(
     (out / "Checkpoint").mkdir(exist_ok=True)
     shutil.copyfile(mesh_path, out / "Mesh" / "mesh.h5")
 
+    # The VTX points are matched to all P2 nodes; with save_deg = 1, only those at the vertices are written,
+    # which come first
     p2_points = mesh.p2_points
-    refined = mesh.refined_cells()
-    writers = {name: SeriesWriter(out / "Visualization", FIELDS[name], p2_points, refined, 3) for name in ("u", "v")}
+    if save_deg == 2:
+        points, cells, num_written = p2_points, mesh.refined_cells(), None
+    else:
+        points, cells, num_written = mesh.coordinates, mesh.cells, len(mesh.coordinates)
+    writers = {name: SeriesWriter(out / "Visualization", FIELDS[name], points, cells, 3) for name in ("u", "v")}
 
     def all_p2_points(src):
         if np.any(src < 0):
@@ -543,7 +572,9 @@ def export(
 
     for w in writers.values():
         w.pad(padding)
-    written = convert_series(uv_plan, ["u", "v"], writers, p2_points, check_coverage=all_p2_points)
+    written = convert_series(
+        uv_plan, ["u", "v"], writers, p2_points, check_coverage=all_p2_points, num_written=num_written
+    )
     for w in writers.values():
         w.close()
 
@@ -565,12 +596,12 @@ def export(
         if len(p_written) != len(written) or not np.allclose(p_written, written, rtol=0, atol=1e-9):
             raise ValueError(f"{p_path} does not have the times of {uv_path}")
 
-    variables = default_variables(interval, written[-1], run_info, fsi_region)
+    variables = default_variables(interval, written[-1], run_info, fsi_region, save_deg)
     (out / "Checkpoint" / "default_variables.json").write_text(json.dumps(variables, indent=2) + "\n")
     print(
         f"Wrote {len(written)} steps, t = {written[0]:g} to {written[-1]:g} every {interval:g}"
         + (f", after {len(padding)} padding steps from t = {padding[0]:g}," if padding else ",")
-        + f" of {len(p2_points)} points to {out}"
+        + f" of {len(points)} points (save_deg = {save_deg}) to {out}"
     )
     return written
 
@@ -593,6 +624,10 @@ if __name__ == "__main__":
         "--tagged-mesh", help="tagged XDMF mesh of the run, whose _tags.json gives fsi_region "
         "(default: mesh_path of the run record)",
     )  # fmt: skip
+    parser.add_argument(
+        "--save-deg", type=int, choices=(1, 2), default=2,
+        help="2: v and u on the P2 nodes (default); 1: on the vertices of the mesh, for vasp-predeform-mesh",
+    )  # fmt: skip
     args = parser.parse_args()
     export(
         args.source,
@@ -605,4 +640,5 @@ if __name__ == "__main__":
         not args.no_pad,
         args.fsi_region,
         args.tagged_mesh,
+        args.save_deg,
     )

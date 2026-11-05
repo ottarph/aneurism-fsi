@@ -11,6 +11,7 @@ file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -175,6 +176,61 @@ def test_export_values_and_points(tmp_path, mesh_path, nproc):
         assert topology.shape == (8 * len(mesh.cells), 4)
         assert set(np.unique(topology)) == set(range(len(x)))
     assert (out / "Mesh" / "mesh.h5").read_bytes() == Path(mesh_path).read_bytes()
+
+
+# The datasets whose coordinates vasp-predeform-mesh (VaSP v1.1, postprocessing/predeform_mesh.py) moves
+PREDEFORM_DATASETS = ["mesh/coordinates", "domains/coordinates", "boundaries/coordinates"]
+
+
+@pytest.mark.parametrize("nproc", [1, 2])
+def test_save_deg_1_predeform_mesh(tmp_path, mesh_path, nproc):
+    """With save_deg = 1, displacement.h5 holds u at the vertices of the legacy mesh, in its order, so that
+    vasp-predeform-mesh's formula, the coordinates of a copy of the mesh minus the last step of
+    displacement.h5, moves every vertex of the fluid and of the solid by -u."""
+    times = [0.1, 0.2, 0.3]
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", times, nproc)
+    out = tmp_path / "vasp"
+    assert export(tmp_path / "run.bp", mesh_path, out, save_deg=1) == times
+    mesh = read_legacy_mesh(mesh_path)
+    variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
+    assert variables["save_deg"] == 1
+    for field in ["displacement", "velocity", "pressure"]:
+        _, xdmf_times, indices = parse_xdmf(out / "Visualization" / f"{field}.xdmf")
+        assert xdmf_times == times and indices == [0, 1, 2]
+        with h5py.File(out / "Visualization" / f"{field}.h5", "r") as f:
+            np.testing.assert_array_equal(f["Mesh/0/mesh/geometry"][:], mesh.coordinates)
+            np.testing.assert_array_equal(f["Mesh/0/mesh/topology"][:], mesh.cells)
+    _, v = read_step(out, "velocity", 1)
+    np.testing.assert_allclose(v, v_exact(mesh.coordinates.T, times[1]).T, atol=1e-13)
+
+    # The mesh as VaSP writes it has the coordinates in all three groups
+    original = tmp_path / "mesh.h5"
+    shutil.copyfile(mesh_path, original)
+    with h5py.File(original, "r+") as f:
+        f["boundaries/coordinates"] = f["mesh/coordinates"][:]
+    # vasp-predeform-mesh's formula, on a copy <mesh>_predeformed.h5
+    predeformed = tmp_path / "mesh_predeformed.h5"
+    shutil.copyfile(original, predeformed)
+    with h5py.File(out / "Visualization" / "displacement.h5", "r") as f:
+        last = f[f"VisualisationVector/{len(f['VisualisationVector']) - 1}"][:, :]
+    with h5py.File(predeformed, "r+") as f:
+        for name in PREDEFORM_DATASETS:
+            f[name][...] = f[name][:, :] - last
+
+    x = mesh.coordinates
+    expected = x - u_exact(x.T, times[-1]).T
+    with h5py.File(predeformed, "r") as f:
+        moved = {name: f[name][:] for name in PREDEFORM_DATASETS}
+    for name in PREDEFORM_DATASETS:
+        for domain in (FLUID, SOLID):
+            vertices = mesh.vertices_of(domain)
+            assert len(vertices) > 0
+            np.testing.assert_allclose(moved[name][vertices], expected[vertices], atol=1e-13)
+    # u is not 0 at any vertex, so every vertex has moved
+    assert np.all(np.linalg.norm(moved["mesh/coordinates"] - x, axis=1) > 0)
+
+    with pytest.raises(ValueError, match="save_deg"):
+        export(tmp_path / "run.bp", mesh_path, tmp_path / "vasp3", save_deg=3)
 
 
 def test_xdmf_matches_vasp_patterns(tmp_path, mesh_path):

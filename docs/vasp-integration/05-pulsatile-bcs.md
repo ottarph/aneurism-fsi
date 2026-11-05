@@ -63,3 +63,74 @@ centre, radius and normal from `compute_boundary_geometry_acrn`. Both are legacy
 - There are pytest tests for the Womersley flux and Poiseuille limit, and for the pressure mean.
 - A T = 3 dt 100k smoke run with the pulsatile options works. Ask before running it.
 - The docstring of `solve()` and the header of `jobs/aneurismFSI.sh` describe the new options.
+
+## Outcome
+
+- **`pulsatile_bcs.py`** is written from the formulas, with numpy and scipy, and copies no VaMPy or VaSP
+  code. It has:
+  - `read_fourier_coefficients`, which reads VaSP's `FC_*` files, with C_n = A_n − i B_n;
+  - `fourier_series`;
+  - `cosine_ramp`, VaSP's ramp;
+  - `FourierPressure`;
+  - `WomersleyProfile`. Its `modes(x)` evaluates the Bessel parts at the inlet dofs once, and
+    `velocity(modes, t)` combines the modes each step with one small matrix product. The instance also
+    works with `Function.interpolate`, after `set_time`.
+- **Conventions,** checked against VaSP v1.1 and VaMPy, and written up in the module's docstring:
+  - Q(t) = Q_mean Re Σ C_n e^{inωt}.
+  - P(t) = P_mean |Σ C_n e^{inωt}|. VaSP takes the modulus, not the real part.
+  - The cosine ramps are 1/2 − cos(πt/t_ramp)/2, over 0.25 s for the inflow and 0.2 s for the pressure.
+  - The inlet centre, radius and normal are those of `compute_boundary_geometry_acrn`: the centroid,
+    √(A/π) and the averaged normal. Those are the ones `solve()` already computed.
+- **`solve()`** has new arguments:
+  - `inflow="parabolic" | "womersley"`;
+  - `interface_pressure="constant" | "fourier"`;
+  - `flow_coefficients_path` and `pressure_coefficients_path`;
+  - `Q_mean`, `P_mean`, `T_cycle` and `womersley_nu`.
+
+  The pulsatile options reuse `t_ramp_u` and `t_ramp_p` as the lengths of the cosine ramps. The defaults
+  are the steady set-up, and that code path is unchanged.
+- **The VaSP log:** `cardiac_cycle` is `T_cycle`, `ramp_factor` is the cosine ramp of the pressure, and the
+  parameter dict holds the pulsatile parameters.
+- **`jobs/aneurismFSI.sh`:**
+  - `BCS=vasp` sets the Womersley inflow and the Fourier pressure, the ramps of 0.25 s and 0.2 s, and
+    VaSP's fluid, rho_f = 1000 kg/m³ and ν = 3.5e-6 m²/s.
+  - It reads the coefficient files from `VASP_FC_DIR`, by default `~/code/VaSP/src/vasp/simulations`.
+    They are not vendored. eX3 has no GitHub access, so copy the two files there.
+- **Deliberately not changed:**
+  - θ stays at `theta_value(...)`, 0.5001 by default, against VaSP's 0.501.
+  - The mesh motion stays ours.
+- **VaSP's definitions, followed although they look wrong,** are in
+  [measurement-caveats.md](measurement-caveats.md), items 13–16:
+  - the Womersley numbers from μ instead of ν;
+  - the modulus of the pressure series;
+  - the dead-load pressure, where VaSP's docs describe a follower load;
+  - the flux of the inflow, which is not corrected.
+- **Scale of the flow.** `Q_mean = 1.25e-6 m³/s` is VaSP's value for its MCA aneurysm case. On our ICA
+  inlet (A = 1.006e-5 m²) that is a mean velocity of 0.124 m/s. Our steady runs use 0.611 m/s, so a
+  `BCS=vasp` run has about a fifth of their flow. `Q_MEAN` sets it.
+- **Checks:**
+  - `test_pulsatile_bcs.py` has 10 tests:
+    - the flux of the profile equals Q(t) to 1e-10 on a tilted disc, for synthetic coefficients and for
+      `FC_MCA_10`, with both viscosities;
+    - a single steady mode is Poiseuille flow;
+    - with tiny Womersley numbers the profile is Poiseuille flow of Q(t);
+    - the real part of the series has the mean A_0;
+    - the pressure is P_mean times the modulus, with the mean 1.0109 P_mean for `FC_Pressure`.
+  - [figures/pulsatile_bcs.png](figures/pulsatile_bcs.png) (`figures/plot_pulsatile_bcs.py`) shows one cycle.
+    The pressure spans 69.8–108.9 mmHg, which matches the "70–110 mmHg" of VaSP's docs. Q(t) spans
+    0.72–2.03 mL/s.
+  - **Trifurcation, T = 3 dt on 4 ranks:**
+    - with VaSP's ramps, and without them so that the boundary data are at full amplitude;
+    - the logged interface pressure matches the formula to rounding;
+    - the inlet flux is 0.9966 Q(t) (item 16);
+    - Newton converges in 1 iteration per step with the ramp and 4 without it.
+  - **100k, T = 3 dt on 4 ranks, the same two runs:**
+    - Both finish, and their QoIs are finite.
+    - The inlet flux is 0.9992 Q(t).
+    - The interface pressure matches the formula.
+    - With the ramp, each step takes 1 Newton iteration and 2.4 s.
+    - Without the ramp, the full load from rest takes 4 Newton iterations and 33 s per step. The minimum
+      Jacobian falls to 0.987 by the third step.
+    - p_mean responds to the interface pressure with the opposite sign, about −P, as in the steady runs
+      (−30 Pa for P = 32 Pa).
+    - `vasp-log-plotter` makes its 10 plots that need no probes.

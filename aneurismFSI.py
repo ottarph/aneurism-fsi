@@ -41,6 +41,7 @@ from aneurysm_qoi import (
     append_row,
 )
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
+from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
 DEFAULT_SOLVER_OPTIONS = {
@@ -234,6 +235,14 @@ def solve(
     vasp_log_every=1,
     probe_points=None,
     solid_probe_points=None,
+    inflow="parabolic",
+    interface_pressure="constant",
+    flow_coefficients_path=None,
+    pressure_coefficients_path=None,
+    Q_mean=1.25e-6,
+    P_mean=11200.0,
+    T_cycle=0.951,
+    womersley_nu=3.5e-3,  # VaSP's value: its dynamic viscosity mu_f, see pulsatile_bcs.py
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -273,7 +282,32 @@ def solve(
     per-step lines against the steps that have them. The fluid probes ``probe_points`` (v and p) and the
     solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
     make_tagged_mesh.py found next to the VaSP mesh, if any.
+
+    The boundary data of VaSP's aneurysm problem (VaSP v1.1, ``src/vasp/simulations/aneurysm.py``) replace the
+    steady ones with ``inflow="womersley"`` and ``interface_pressure="fourier"`` (see pulsatile_bcs.py), each
+    on its own:
+
+    - ``inflow="womersley"``: the Womersley profile of the flow rate Q_mean Re sum_n C_n exp(i n omega t),
+      omega = 2 pi / ``T_cycle``, with C_n from the VaSP coefficient file ``flow_coefficients_path``
+      (``FC_MCA_10``), in the circle of the inlet area about the inlet centroid, along the averaged inlet
+      normal, with the Womersley numbers of the viscosity ``womersley_nu``. It is ramped up by VaSP's
+      cosine ramp over ``t_ramp_u`` (VaSP: 0.25 s), and ``U_in`` is not used.
+    - ``interface_pressure="fourier"``: P_mean |sum_n C_n exp(i n omega t)|, with C_n from
+      ``pressure_coefficients_path`` (``FC_Pressure``), ramped up by the cosine ramp over ``t_ramp_p``
+      (VaSP: 0.2 s), in place of ``p_in_max``.
+
+    VaSP's aneurysm problem also has ``rho_f=1000`` and ``nu_f=3.5e-6``. jobs/aneurismFSI.sh sets all of
+    these with ``BCS=vasp``. The defaults are the steady set-up.
     """
+    if inflow not in ("parabolic", "womersley"):
+        raise ValueError(f"inflow must be 'parabolic' or 'womersley', not {inflow!r}")
+    if interface_pressure not in ("constant", "fourier"):
+        raise ValueError(f"interface_pressure must be 'constant' or 'fourier', not {interface_pressure!r}")
+    if inflow == "womersley" and flow_coefficients_path is None:
+        raise ValueError("inflow='womersley' needs flow_coefficients_path, VaSP's FC_MCA_10")
+    if interface_pressure == "fourier" and pressure_coefficients_path is None:
+        raise ValueError("interface_pressure='fourier' needs pressure_coefficients_path, VaSP's FC_Pressure")
+    pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
     if max_quadrature_degree is None:
         raise ValueError(
@@ -550,18 +584,40 @@ def solve(
         r_squared = np.sum(r**2, axis=0) - (n_bar @ r) ** 2
         return -n_bar[:, None] * np.maximum(1.0 - r_squared / inlet_radius**2, 0.0)
 
-    # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
-    # to 0 by the no-slip condition, is U_in times the inlet area.
-    inflow_profile = dolfinx.fem.Function(V)
-    inflow_profile.interpolate(inflow_shape)
-    inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
-    inflow_profile.x.scatter_forward()
-    inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
-    inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
-    PETSc.Sys.Print(
-        f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
-        f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
-    )
+    if inflow == "parabolic":
+        # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
+        # to 0 by the no-slip condition, is U_in times the inlet area.
+        inflow_profile = dolfinx.fem.Function(V)
+        inflow_profile.interpolate(inflow_shape)
+        inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
+        inflow_profile.x.scatter_forward()
+        inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
+        inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
+        PETSc.Sys.Print(
+            f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
+            f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
+        )
+    else:
+        # The Womersley profile at the inflow dofs, whose radial parts are computed once here: a time
+        # step only combines the Fourier modes. The dofs on the edge of the inlet stay 0 by no-slip.
+        womersley = WomersleyProfile(
+            Q_mean * read_fourier_coefficients(flow_coefficients_path), T_cycle, womersley_nu, inlet_centroid,
+            inlet_radius, n_bar,
+        )
+        womersley_modes = womersley.modes(V.tabulate_dof_coordinates()[inflow_bc_dofs].T)
+        cycle = np.linspace(0.0, T_cycle, 1000, endpoint=False)
+        flow_rates = [womersley.flow_rate(s) for s in cycle]
+        PETSc.Sys.Print(
+            f"Womersley inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, flow rate "
+            f"{min(flow_rates):.4e} to {max(flow_rates):.4e} m^3/s over the cycle of {T_cycle} s (mean {Q_mean:.4e}), "
+            f"Womersley numbers {womersley.alpha[0]:.3g} to {womersley.alpha[-1]:.3g} (nu = {womersley_nu:.3g})"
+        )
+
+    if interface_pressure == "fourier":
+        fourier_pressure = FourierPressure(
+            read_fourier_coefficients(pressure_coefficients_path), T_cycle, P_mean, t_ramp_p
+        )
+        PETSc.Sys.Print(f"Fourier interface pressure: mean coefficient P_mean = {P_mean} Pa, ramp over {t_ramp_p} s")
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -965,17 +1021,23 @@ def solve(
         solver.setMonitor(newton_log)
 
     if vasp_log:
-        # The parameter dict that vasp-log-plotter reads: one cycle of the steady set-up is the whole run
+        # The parameter dict that vasp-log-plotter reads. Without pulsatile data, the whole run is one cycle
         mu_f_val = float(rho_f.value * nu_f.value)
         parameters = {
-            "T": T, "dt": dt_val, "cardiac_cycle": T, "mesh_path": mesh_path, "rho_f": float(rho_f.value),
-            "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value), "mu_s": float(mu_s.value),
-            "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u, "p_in_max": p_in_max,
-            "t_ramp_p": t_ramp_p, "theta": theta_val, "inlet_area": inlet_area,
+            "T": T, "dt": dt_val, "cardiac_cycle": T_cycle if pulsatile else T, "mesh_path": mesh_path,
+            "rho_f": float(rho_f.value), "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value),
+            "mu_s": float(mu_s.value), "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u,
+            "p_in_max": p_in_max, "t_ramp_p": t_ramp_p, "theta": theta_val, "inlet_area": inlet_area,
             "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius], "outlet_tags": outlet_tags,
             "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
-            "num_ranks": comm.size,
+            "num_ranks": comm.size, "inflow": inflow, "interface_pressure": interface_pressure,
         }
+        if pulsatile:
+            parameters.update({
+                "T_cycle": T_cycle, "Q_mean": Q_mean, "P_mean": P_mean, "womersley_nu": womersley_nu,
+                "flow_coefficients_path": flow_coefficients_path,
+                "pressure_coefficients_path": pressure_coefficients_path,
+            })
         if comm.rank == 0:
             print(format_parameters(parameters), flush=True)
         solver.setMonitor(NewtonPrinter(comm))
@@ -1005,8 +1067,20 @@ def solve(
         step_start = timer()
         t = t0 + (step + 1) * dt_val
 
-        inflow_bc_func.x.array[:] = inflow_profile.x.array * (1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0))
-        p_in.value = p_in_max if t_ramp_p is None else p_in_max * min(t / t_ramp_p, 1.0)
+        if inflow == "parabolic":
+            inflow_bc_func.x.array[:] = inflow_profile.x.array * (
+                1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0)
+            )
+        else:
+            inflow_bc_func.x.array.reshape(-1, V.dofmap.index_map_bs)[inflow_bc_dofs] = cosine_ramp(
+                t, t_ramp_u
+            ) * womersley.velocity(womersley_modes, t)
+        if interface_pressure == "constant":
+            ramp_p = 1.0 if t_ramp_p is None else min(t / t_ramp_p, 1.0)
+            p_in.value = p_in_max * ramp_p
+        else:
+            ramp_p = fourier_pressure.ramp(t)
+            p_in.value = fourier_pressure(t)
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]
@@ -1037,7 +1111,6 @@ def solve(
         if vasp_log and step % vasp_log_every == 0:
             vasp_log_start = timer()
             displacement.gather()  # u, for the minimum Jacobian
-            ramp_p = float(p_in.value) / p_in_max if p_in_max else 0.0
             vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
             vasp_log_time += timer() - vasp_log_start
         write_output(t, step)

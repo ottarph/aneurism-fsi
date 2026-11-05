@@ -110,3 +110,46 @@ Found in the post-processing of the 100k, 600k and 800k windows
     - **Effect:**
       - On a 0.1 s window the frequency axis is 2% low: a 112 Hz peak shows at 110 Hz.
       - Over t ≥ 0.2 (800 steps) the error is 0.25%.
+
+## Pulsatile boundary data (`pulsatile_bcs.py`, sub-project 05)
+
+From VaSP v1.1's `aneurysm.py`, `InterfacePressure` in `simulation_common.py`, VaMPy's `Womersley.py`, and
+VaSP's `docs/aneurysm.md`. [figures/pulsatile_bcs.png](figures/pulsatile_bcs.png) shows one cycle of each.
+
+13. **Womersley numbers from the dynamic viscosity.**
+    - **VaSP:** passes `mu_f` = 3.5e-3 Pa s to `make_womersley_bcs` as its `nu`. Its own docs say that
+      α_n = R √(nω/ν) uses the kinematic viscosity, which is 3.5e-6 m²/s.
+    - **Effect:** the Womersley numbers are √1000 ≈ 32 times too small. On the 100k inlet (R = 1.79 mm),
+      α_1 = 0.078 instead of 2.46. So every mode is quasi-steady, and the inlet profile is Poiseuille
+      flow of Q(t).
+      - At peak flow, the centreline velocity is 0.40 m/s, against 0.37 m/s for the blunter profile of
+        the kinematic viscosity.
+      - The flow rate is the same either way.
+    - **What we do:** `womersley_nu` defaults to VaSP's 3.5e-3.
+14. **Interface pressure from the modulus of the series.**
+    - **VaSP:** P(t) = P_mean |Σ C_n e^{inωt}|. For a real waveform with coefficients (A_n, B_n), one
+      would expect the real part, Σ (A_n cos nωt + B_n sin nωt).
+    - **Effect:** with `FC_Pressure`, the modulus is up to 5.2 mmHg above the real part, at t ≈ 0.03 s in
+      the cycle. Its time mean is 1.011 P_mean, not P_mean. Its range, 69.8–108.9 mmHg, is close to
+      the "70–110 mmHg" of VaSP's docs. The real part gives 68.7–108.0 mmHg.
+    - **What we do:** take the modulus, as VaSP does.
+15. **Interface pressure as a dead load.**
+    - **VaSP's docs** apply the pressure with the deformed normal, J F⁻ᵀ n (Nanson's formula).
+    - **The v1.1 code** applies it with the reference normal, `inner(n('+'), psi('+'))`, so as a dead load.
+    - **What we do:** follow the code. Our residual has `p_in * inner(n, dv)` with the reference normal, for
+      the steady pressure and the pulsatile one alike.
+16. **The flux of the inflow profile is not corrected.**
+    - **VaSP:** sets the analytic profile of the circle of the inlet area at the inlet dofs. Then the
+      solid's boundary condition sets the dofs on the edge of the inlet to 0. Nothing rescales the result
+      to Q(t).
+    - **Effect on the discrete inlet:** the flux of the profile is below Q(t):
+
+      | Mesh | Flux / Q(t) | Largest r / R of an inlet dof |
+      |---|---|---|
+      | 100k | 0.9990–0.9993 | 0.995 |
+      | trifurcation | 0.9958–0.9971 | 0.901 |
+
+    - **Points outside the circle:** VaSP does not cut the profile off at r > R. On these two meshes no
+      inlet dof has r > R, so that does not matter here.
+    - **What we do:** the Womersley inflow follows VaSP. Our steady parabolic inflow does rescale its flux
+      to U_in A, and it still does.

@@ -16,9 +16,13 @@ Usage, in our environment (it needs adios2, h5py, numpy and scipy; VaSP's enviro
 
 ``<run_dir>`` is a run directory of jobs/aneurismFSI.sh, with the VTX files in ``pv/`` and ``run_info.txt``.
 A ``.bp`` path is the (u, v) file instead, with the p file next to it as ``<stem>_p.bp`` or given by
-``--p``. Restarted runs wrote ``<stem>_from_t<t>.bp`` next to the first file
-(``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the later file taking over from
-its first time. ``--p none`` skips the pressure.
+``--p``; ``--p none`` skips the pressure. Restarted runs wrote ``<stem>_from_t<t>.bp`` next to the first
+file (``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the later file taking over
+from its first time.
+
+VaSP's ``fsi_region``, the sphere its spectra sample in, comes from the ``<tagged>_tags.json`` that
+make_tagged_mesh.py writes next to the run's tagged mesh: that given by ``--tagged-mesh``, or else the
+``mesh_path`` of the run record. Without one, it is the sphere of the ICA meshes.
 
 The legacy mesh must be the one the run's XDMF mesh was made from by make_tagged_mesh.py. Then in VaSP's
 environment (``conda activate vasp``), for the window [t0, t1] that was converted, with dt the time
@@ -79,7 +83,8 @@ MU_F = 3.5e-3
 RHO_S = 1.0e3
 E_S = 1.0e6
 NU_S = 0.45
-# The aneurysm sphere of boundary_tags.py, (x, y, z, r), VaSP's fsi_region
+# The aneurysm sphere of the ICA meshes, (x, y, z, r), VaSP's fsi_region: SPHERE_CENTER and SPHERE_RADIUS of
+# boundary_tags.py, for tagged meshes without a _tags.json
 FSI_REGION = [0.024, 0.02, 0.03, 0.008]
 
 # The 6 edges of a tetrahedron, as pairs of local vertices
@@ -386,15 +391,41 @@ def parse_run_info(path):
     """Arguments of the last solve() call recorded in a run_info.txt of jobs/aneurismFSI.sh."""
     text = Path(path).read_text()
     found = {}
-    for key in ["output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]:
+    for key in ["mesh_path", "output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]:
         values = re.findall(rf"^\s*{key}=(.+?),?$", text, flags=re.MULTILINE)
         if values:
             value = values[-1].strip().strip('"')
             try:
-                found[key] = float(value) if key not in ("output_path", "output_path_p") else value
+                found[key] = value if key in ("mesh_path", "output_path", "output_path_p") else float(value)
             except ValueError:
                 found[key] = value
     return found
+
+
+def read_fsi_region(tagged_mesh):
+    """VaSP's fsi_region, [x, y, z, r], from the ``<tagged>_tags.json`` that make_tagged_mesh.py writes next to
+    the tagged mesh (as boundary_tags.read_tag_info, which needs dolfinx), or None if there is none."""
+    path = Path(tagged_mesh).expanduser()
+    path = path.with_name(path.stem + "_tags.json")
+    if not path.exists():
+        return None
+    info = json.loads(path.read_text())
+    return [float(c) for c in info["fsi_center"]] + [float(info["fsi_radius"])]
+
+
+def find_fsi_region(tagged_mesh, run_info):
+    """fsi_region from the tags of ``tagged_mesh``, else of the run record's mesh_path, else the ICA sphere."""
+    candidates = [tagged_mesh] if tagged_mesh is not None else []
+    if "mesh_path" in run_info:
+        candidates.append(run_info["mesh_path"])
+    for mesh in candidates:
+        region = read_fsi_region(mesh)
+        if region is not None:
+            print(f"fsi_region {region} from the tags of {mesh}")
+            return region
+    tried = ", ".join(str(m) for m in candidates) or "no tagged mesh (give one with --tagged-mesh)"
+    print(f"No _tags.json next to {tried}: fsi_region is the sphere of the ICA meshes, {FSI_REGION}")
+    return list(FSI_REGION)
 
 
 def default_variables(interval, t_end, run_info, fsi_region):
@@ -468,9 +499,13 @@ def find_inputs(source, p_arg):
     return uv, p, run_info
 
 
-def export(source, mesh_path, out, p=None, t_min=-np.inf, t_max=np.inf, stride=1, pad=True, fsi_region=FSI_REGION):
+def export(
+    source, mesh_path, out, p=None, t_min=-np.inf, t_max=np.inf, stride=1, pad=True, fsi_region=None, tagged_mesh=None
+):
     """Convert a run (see the module docstring) and return the times written."""
     uv_path, p_path, run_info = find_inputs(source, p)
+    if fsi_region is None:
+        fsi_region = find_fsi_region(tagged_mesh, run_info)
     out = Path(out).expanduser()
     mesh = read_legacy_mesh(mesh_path)
 
@@ -551,10 +586,23 @@ if __name__ == "__main__":
     parser.add_argument("--stride", type=int, default=1, help="write every stride-th step")
     parser.add_argument("--no-pad", action="store_true", help="no padding steps before a late first step")
     parser.add_argument(
-        "--fsi-region", type=float, nargs=4, default=FSI_REGION, metavar=("X", "Y", "Z", "R"),
-        help="aneurysm sphere for VaSP's fsi_region (default: that of boundary_tags.py)",
+        "--fsi-region", type=float, nargs=4, default=None, metavar=("X", "Y", "Z", "R"),
+        help="aneurysm sphere for VaSP's fsi_region (default: from the tags of the tagged mesh)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--tagged-mesh", help="tagged XDMF mesh of the run, whose _tags.json gives fsi_region "
+        "(default: mesh_path of the run record)",
     )  # fmt: skip
     args = parser.parse_args()
     export(
-        args.source, args.mesh, args.out, args.p, args.t_min, args.t_max, args.stride, not args.no_pad, args.fsi_region
+        args.source,
+        args.mesh,
+        args.out,
+        args.p,
+        args.t_min,
+        args.t_max,
+        args.stride,
+        not args.no_pad,
+        args.fsi_region,
+        args.tagged_mesh,
     )

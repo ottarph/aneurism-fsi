@@ -19,7 +19,7 @@ import h5py
 import numpy as np
 import pytest
 
-from vasp_export import export, padding_times, read_legacy_mesh, vtx_steps
+from vasp_export import FSI_REGION, export, padding_times, read_legacy_mesh, vtx_steps
 
 # The patterns of VaSP v1.1's postprocessing_common.output_file_lists
 # (src/vasp/postprocessing/postprocessing_common.py), which parses the XDMF files of turtleFSI's output
@@ -248,7 +248,7 @@ fenicsx_fsi_solver: 324a9c6 ...
 from aneurismFSI import DEFAULT_DIRECT_SOLVER_OPTIONS, solve
 
 solve(
-    mesh_path="/home/x/new_meshes/final_mesh_100k_tagged.xdmf",
+    mesh_path="{tagged}",
     T=1.0,
     dt_val=0.05,
     output_path="/home/x/runs/{name}/pv/{name}.bp",
@@ -264,11 +264,37 @@ def test_run_dir(tmp_path, mesh_path):
     name = "aneurismFSI_tiny"
     (tmp_path / "pv").mkdir()
     run_writer(mesh_path, tmp_path / "pv" / f"{name}.bp", tmp_path / "pv" / f"{name}_p.bp", [0.1, 0.2, 0.3], 1)
-    (tmp_path / "run_info.txt").write_text(RUN_INFO.format(name=name))
+    (tmp_path / "run_info.txt").write_text(RUN_INFO.format(name=name, tagged="/home/x/mesh_tagged.xdmf"))
     out = tmp_path / "vasp"
     assert export(tmp_path, mesh_path, out) == [0.1, 0.2, 0.3]
     variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
     assert (variables["dt"], variables["solver_dt"], variables["vtx_save_every"]) == (0.1, 0.05, 2)
+    # The tagged mesh of the run record is not here: the sphere of the ICA meshes
+    assert variables["fsi_region"] == FSI_REGION
+
+
+def test_fsi_region_from_tags(tmp_path, mesh_path):
+    """fsi_region from the _tags.json of make_tagged_mesh.py, next to --tagged-mesh or the run's mesh_path."""
+    name = "aneurismFSI_tiny"
+    (tmp_path / "pv").mkdir()
+    run_writer(mesh_path, tmp_path / "pv" / f"{name}.bp", tmp_path / "pv" / f"{name}_p.bp", [0.1, 0.2], 1)
+    tags = {"fsi_center": [0.5, 0.25, 0.75], "fsi_radius": 0.125, "dome_point": None, "outlet_tags": [3, 4]}
+    (tmp_path / "mesh_tagged_tags.json").write_text(json.dumps(tags))
+    other_tags = dict(tags, fsi_center=[0.0, 0.0, 0.0], fsi_radius=1.0)
+    (tmp_path / "other_tagged_tags.json").write_text(json.dumps(other_tags))
+    (tmp_path / "run_info.txt").write_text(RUN_INFO.format(name=name, tagged=tmp_path / "mesh_tagged.xdmf"))
+
+    def fsi_region(out):
+        return json.loads((out / "Checkpoint" / "default_variables.json").read_text())["fsi_region"]
+
+    export(tmp_path, mesh_path, tmp_path / "a")
+    assert fsi_region(tmp_path / "a") == [0.5, 0.25, 0.75, 0.125]
+    # --tagged-mesh before the run record
+    export(tmp_path, mesh_path, tmp_path / "b", tagged_mesh=tmp_path / "other_tagged.xdmf")
+    assert fsi_region(tmp_path / "b") == [0.0, 0.0, 0.0, 1.0]
+    # and --fsi-region before both
+    export(tmp_path, mesh_path, tmp_path / "c", fsi_region=[1.0, 2.0, 3.0, 4.0])
+    assert fsi_region(tmp_path / "c") == [1.0, 2.0, 3.0, 4.0]
 
 
 def test_padding_times():

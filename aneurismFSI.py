@@ -41,6 +41,7 @@ from aneurysm_qoi import (
     append_row,
 )
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
+from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
 DEFAULT_SOLVER_OPTIONS = {
     # SNES options
@@ -229,6 +230,10 @@ def solve(
     mumps_sphere_margin=1.0e-3,
     predict_displacements=True,
     newton_log_path=None,
+    vasp_log=True,
+    vasp_log_every=1,
+    probe_points=None,
+    solid_probe_points=None,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -260,6 +265,14 @@ def solve(
     ``gamma_reassemble=None``, the Jacobian is reassembled in every Newton iteration instead of reused,
     and with ``newton_log_path``, every Newton iterate is recorded in that file by
     ``xfsi_solver.tools.newton_log.NewtonLog``.
+
+    With ``vasp_log``, the default, the run log has the lines that VaSP's ``vasp-log-plotter`` parses (see
+    vasp_log.py): a parameter dict at start-up, a line per Newton iterate, and every ``vasp_log_every`` steps
+    the flow statistics, the probe values, the interface pressure and the step time, with the definitions of
+    VaSP's turtleFSI problems (see docs/vasp-integration/measurement-caveats.md). The plotter plots the
+    per-step lines against the steps that have them. The fluid probes ``probe_points`` (v and p) and the
+    solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
+    make_tagged_mesh.py found next to the VaSP mesh, if any.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
     if max_quadrature_degree is None:
@@ -951,6 +964,29 @@ def solve(
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
         solver.setMonitor(newton_log)
 
+    if vasp_log:
+        # The parameter dict that vasp-log-plotter reads: one cycle of the steady set-up is the whole run
+        mu_f_val = float(rho_f.value * nu_f.value)
+        parameters = {
+            "T": T, "dt": dt_val, "cardiac_cycle": T, "mesh_path": mesh_path, "rho_f": float(rho_f.value),
+            "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value), "mu_s": float(mu_s.value),
+            "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u, "p_in_max": p_in_max,
+            "t_ramp_p": t_ramp_p, "theta": theta_val, "inlet_area": inlet_area,
+            "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius], "outlet_tags": outlet_tags,
+            "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
+            "num_ranks": comm.size,
+        }
+        if comm.rank == 0:
+            print(format_parameters(parameters), flush=True)
+        solver.setMonitor(NewtonPrinter(comm))
+        inlet_flux_form = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
+        vasp_logger = VaspLog(
+            v, p, u, u_s, inlet_flux_form, inlet_area, dt_val, float(nu_f.value),
+            probe_points=tag_info.probe_points if probe_points is None else probe_points,
+            solid_probe_points=tag_info.solid_probe_points if solid_probe_points is None else solid_probe_points,
+        )
+    vasp_log_time = 0.0
+
     if not restart:
         write_output(t, step)
 
@@ -998,6 +1034,12 @@ def solve(
             sys.stdout.flush()
 
         step += 1
+        if vasp_log and step % vasp_log_every == 0:
+            vasp_log_start = timer()
+            displacement.gather()  # u, for the minimum Jacobian
+            ramp_p = float(p_in.value) / p_in_max if p_in_max else 0.0
+            vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
+            vasp_log_time += timer() - vasp_log_start
         write_output(t, step)
 
         if checkpoint_every is not None and step % checkpoint_every == 0:
@@ -1022,6 +1064,8 @@ def solve(
             print(f"Time per step after the first: {sum(step_times[1:]) / (len(step_times) - 1):.3f} s")
         if use_fieldsplit and num_newton_iterations > 0:
             print(f"Linear iterations per solve: {num_linear_iterations / num_newton_iterations:.1f}")
+        if vasp_log and step > first_step:
+            print(f"VaSP log time per step: {vasp_log_time / (step - first_step):.4f} s")
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"

@@ -11,7 +11,8 @@ shows which. A mesh from ``vasp-predeform-mesh`` goes through like the mesh it w
 
 Next to the output, ``*_tags.json`` records the FSI region, the dome point and normal of the displacement QoIs
 (those of the ICA aneurysm with the default region, else ``--dome-point`` or the FSI vertex farthest from the
-clamped wall), and the outlet tags. aneurismFSI.solve reads it.
+clamped wall), the outlet tags, and VaSP's fluid and solid probe points (``<mesh>_probe_point.json`` and
+``<mesh>_solid_probe.json``) in metres, if there are any. aneurismFSI.solve reads it.
 
 With --facets, the tagged facets are also written on their own to *_facets.xdmf, which opens directly in
 ParaView.
@@ -36,8 +37,10 @@ from boundary_tags import (
     legacy_ids,
     mesh_info_path,
     present_values,
+    probe_scale,
     tag_info_path,
     tagged_area,
+    vasp_file,
     write_tag_info,
 )
 from meshread import read_legacy_mesh, write_facet_xdmf, write_xdmf
@@ -87,6 +90,10 @@ def main():
         "--dome-point", nargs=3, type=float, metavar=("X", "Y", "Z"),
         help="dome of the displacement QoIs in metres (default: see above)",
     )
+    parser.add_argument(
+        "--probe-scale", type=float,
+        help="multiply VaSP's probe points by this (default: 1 or 1e-3, whichever puts them in the mesh)",
+    )
     args = parser.parse_args()
 
     domain, legacy_ct, legacy_ft = read_legacy_mesh(args.infile, scale=args.scale)
@@ -113,10 +120,21 @@ def main():
     else:
         dome_point, dome_normal = (x.tolist() for x in dome_from_mesh(domain, ft, ct))
     outlets = [tag for tag in present_values(domain, ft) if is_outlet_tag(tag)]
+    probes = {}
+    for key, suffix in (("probe_points", "_probe_point.json"), ("solid_probe_points", "_solid_probe.json")):
+        path = vasp_file(args.infile, suffix)
+        if path is None:
+            continue
+        with open(path) as f:
+            points = np.asarray(json.load(f), dtype=float).reshape(-1, 3)
+        scale = probe_scale(domain, points) if args.probe_scale is None else args.probe_scale
+        probes[key] = (scale * points).tolist()
+        if domain.comm.rank == 0:
+            print(f"{len(points)} probe points from {path}, scaled by {scale:g}")
     info = TagInfo(
         fsi_center=tuple(float(c) for c in center), fsi_radius=float(radius),
         dome_point=tuple(dome_point), dome_normal=tuple(dome_normal), outlet_tags=[int(t) for t in outlets],
-        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale,
+        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale, **probes,
     )
     if domain.comm.rank == 0:
         write_tag_info(args.outfile, info)

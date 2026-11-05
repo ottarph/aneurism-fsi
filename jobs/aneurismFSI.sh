@@ -25,6 +25,12 @@
 # upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
 # GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration.
 #
+# With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
+# (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
+# interface pressure and the step time, at about 1% of the time of a step. Plot them in the
+# VaSP environment with
+#   vasp-log-plotter <job log> --plot-all --save --output-directory <dir>
+#
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
 # log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, VTX output, QoI
 # figures and a record of the code version and arguments. The job log goes to
@@ -91,6 +97,8 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 T_RAMP_U=${T_RAMP_U:-0.05}
 T_RAMP_P=${T_RAMP_P:-0.05}
 RESTART=${RESTART:-False}
+VASP_LOG=${VASP_LOG:-True}
+VASP_LOG_EVERY=${VASP_LOG_EVERY:-1}
 # A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
 SOLVER_OPTIONS_UPDATE=${SOLVER_OPTIONS_UPDATE:-}
 # srun --cpu-bind. Where Slurm counts each hardware thread as a core (rome16q except n049), "cores"
@@ -177,6 +185,8 @@ $REQUIRES_V_SUB_IS_ARG
     predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
+    vasp_log=$VASP_LOG,
+    vasp_log_every=$VASP_LOG_EVERY,
 )
 EOF
 )

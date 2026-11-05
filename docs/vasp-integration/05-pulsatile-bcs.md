@@ -124,3 +124,13 @@ centre, radius and normal from `compute_boundary_geometry_acrn`. Both are legacy
     - the logged interface pressure matches the formula to rounding;
     - the inlet flux is 0.9966 Q(t) (item 16);
     - Newton converges in 1 iteration per step with the ramp and 4 without it.
+  - **100k, T = 3 dt on 4 ranks, the same two runs:**
+    - Both finish, and their QoIs are finite.
+    - The inlet flux is 0.9992 Q(t).
+    - The interface pressure matches the formula.
+    - With the ramp, each step takes 1 Newton iteration and 2.4 s.
+    - Without the ramp, the full load from rest takes 4 Newton iterations and 33 s per step. The minimum
+      Jacobian falls to 0.987 by the third step.
+    - p_mean responds to the interface pressure with the opposite sign, about −P, as in the steady runs
+      (−30 Pa for P = 32 Pa).
+    - `vasp-log-plotter` makes its 10 plots that need no probes.

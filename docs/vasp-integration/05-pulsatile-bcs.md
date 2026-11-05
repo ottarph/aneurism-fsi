@@ -92,12 +92,15 @@ centre, radius and normal from `compute_boundary_geometry_acrn`. Both are legacy
 - **The VaSP log:** `cardiac_cycle` is `T_cycle`, `ramp_factor` is the cosine ramp of the pressure, and the
   parameter dict holds the pulsatile parameters.
 - **`jobs/aneurismFSI.sh`:**
-  - `BCS=vasp` sets the Womersley inflow and the Fourier pressure, the ramps of 0.25 s and 0.2 s, and
-    VaSP's fluid, rho_f = 1000 kg/m³ and ν = 3.5e-6 m²/s.
+  - `BCS=vasp` sets the Womersley inflow and the Fourier pressure, the ramps of 0.25 s and 0.2 s,
+    VaSP's fluid, rho_f = 1000 kg/m³ and ν = 3.5e-6 m²/s, and VaSP's θ = 0.501
+    (`absolute_theta_shift=0.001`).
+  - VaSP fixes θ = 0.501 at any dt, in `aneurysm.py` and as turtleFSI's default. turtleFSI's help text
+    recommends 0.5 + dt, which 0.501 equals only at VaSP's template dt of 1e-3. Our default,
+    0.5 + dt, gives 0.5001 at dt = 1e-4, so the steady set-up keeps that.
   - It reads the coefficient files from `VASP_FC_DIR`, by default `~/code/VaSP/src/vasp/simulations`.
     They are not vendored. eX3 has no GitHub access, so copy the two files there.
 - **Deliberately not changed:**
-  - θ stays at `theta_value(...)`, 0.5001 by default, against VaSP's 0.501.
   - The mesh motion stays ours.
 - **VaSP's definitions, followed although they look wrong,** are in
   [measurement-caveats.md](measurement-caveats.md), items 13–16:

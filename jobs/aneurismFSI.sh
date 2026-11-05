@@ -101,7 +101,8 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # BCS=steady: the parabolic inflow U_IN and the constant interface pressure P_IN_MAX, ramped up linearly.
 # BCS=vasp: the boundary data and fluid of VaSP's aneurysm problem: a Womersley inflow of the waveform
 # FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
-# T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3. The coefficient
+# T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
+# theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
 BCS=${BCS:-steady}
 case $BCS in
@@ -133,7 +134,8 @@ case $BCS in
     P_mean=$P_MEAN,
     T_cycle=$T_CYCLE,
     rho_f=1000.0,
-    nu_f=3.5e-3 / 1000.0,"
+    nu_f=3.5e-3 / 1000.0,
+    absolute_theta_shift=0.001,"
         ;;
     *)
         echo "BCS must be steady or vasp, not $BCS" >&2

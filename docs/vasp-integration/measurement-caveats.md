@@ -3,7 +3,8 @@
 For now the goal is to swap turtleFSI for our solver, and nothing else. So we follow VaSP's definitions,
 also where we would define a quantity differently. This file lists those definitions: what VaSP
 computes, why that may not be what the name or the label suggests, and what it means for our runs. It is
-a list to come back to once the pipeline runs end to end. Nothing here is changed yet.
+a list to come back to once the pipeline runs end to end. Nothing here is changed yet, except where an
+item says that we deviate from VaSP.
 
 References are to VaSP v1.1 (`~/code/VaSP`, tag v1.1) and to turtleFSI as installed in the `vasp` conda
 environment.
@@ -156,3 +157,50 @@ VaSP's `docs/aneurysm.md`. [figures/pulsatile_bcs.png](figures/pulsatile_bcs.png
       inlet dof has r > R, so that does not matter here.
     - **What we do:** the Womersley inflow follows VaSP. Our steady parabolic inflow does rescale its flux
       to U_in A, and it still does.
+
+## Pre-deformation (`simulations/predeform.py`, `vasp-predeform-mesh`, sub-project 06)
+
+VaSP approximates the zero-pressure geometry in two steps, as described in its `docs/prestress.md`.
+First, `predeform.py` inflates the imaged mesh to a steady state under a mean load: a pseudo-transient
+FSI run with θ = 1, dt = 0.01, T = 1, a steady parabolic inflow ramped over [0, 0.2] s and a steady
+interface pressure `P_final` ramped over [0.2, 0.9] s. Then `vasp-predeform-mesh` subtracts the last
+displacement from the mesh coordinates.
+
+16. **The inflation uses a different solid from the main run.**
+    - **VaSP:** `predeform.py` uses a Mooney–Rivlin solid (C01 = 0.02 MPa, C10 = 0, C11 = 1.8 MPa) and a
+      Robin condition on the outer wall (k_s = 1e5, c_s = 10). `aneurysm.py` uses turtleFSI's default
+      St. Venant–Kirchhoff solid (E = 1 MPa, ν = 0.45) and no Robin condition.
+    - **Why that may not be the intent:** the pre-deformation only undoes the inflation if the main run
+      inflates the predeformed mesh the same way. With another material and another wall condition, the
+      main run's mean state is not the imaged geometry, even apart from item 19.
+    - **What we do:** we deviate from VaSP here. Our inflation uses the main run's St. Venant–Kirchhoff
+      solid, E = 1 MPa, ν = 0.45, and its wall conditions: clamped outside the FSI sphere, no Robin
+      condition.
+17. **The loads of the inflation are not those of the main run.**
+    - **VaSP:** `predeform.py` defaults to `P_final` = 10000 Pa, documented as "your cycle-averaged gage
+      pressure", and to a centreline velocity `v_max_final` = 0.75 m/s, with ρ_f = 1025 kg/m³ and the
+      FSI sphere of its cylinder example. `aneurysm.py` has ρ_f = 1000 kg/m³ and its own sphere.
+    - **Why that may not be the intent:** these are the defaults of the cylinder example, to be set per
+      case. For the aneurysm case:
+      - the time mean of the main run's interface pressure is 1.0109 × 11200 ≈ 11320 Pa, because of the
+        modulus in item 13, not `P_mean` and not 10000 Pa;
+      - the cycle-averaged centreline velocity of a parabolic profile with flux `Q_mean` is
+        2 Q_mean / A, 0.25 m/s on the 100k inlet.
+    - **What we do:** take every load and parameter of the inflation from the main run: `P_final` is the
+      time mean of the `BCS=vasp` pressure, the inflow is parabolic with the flux `Q_mean`, and the fluid,
+      the solid and the FSI sphere are those of `BCS=vasp`.
+18. **Nothing checks that the inflation is steady.**
+    - **VaSP:** takes the displacement at T = 1, after a hold of 0.1 s at full load.
+    - **Why that may not be the intent:** the pseudo-transient run is meant to end at the steady state,
+      but T = 1 is fixed and nothing tests that the displacement has stopped changing. A steady inflow
+      need not give a steady flow in the aneurysm. The wall is loaded mostly by the 11 kPa pressure, not
+      by the fluid traction of a few hundred Pa, so the displacement should still settle.
+    - **What we do:** the same run, and we log the change of the displacement over the last steps.
+19. **The pre-deformation is a first-order inverse.**
+    - **VaSP:** subtracts the forward displacement once, from the imaged coordinates.
+    - **Why that may not be the intent:** inflating the predeformed mesh does not give back the imaged
+      geometry exactly: the deformation is not linear, and the load acts on another configuration.
+      Iterating the correction (a fixed-point iteration) would get closer to the zero-pressure geometry.
+      VaSP does one step and does not report the error.
+    - **What we do:** one step, as VaSP, and 06 measures the error by inflating the predeformed mesh again
+      and comparing with the imaged mesh.

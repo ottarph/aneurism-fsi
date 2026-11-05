@@ -63,10 +63,11 @@ vasp-predeform-mesh                                                  │ VTX (BP
 | 03 | [Run VaSP post-processing on our runs](03-postprocessing-run.md) | new job scripts and docs, no solver code | 02 |
 | 04 | [VaSP-compatible run log](04-log-format.md) | `aneurismFSI.py` (time loop, Newton monitor) | 01 (same file) |
 | 05 | [Pulsatile boundary conditions as in VaSP](05-pulsatile-bcs.md) | `aneurismFSI.py` (BCs), new BC module | 01, 04 (same file) |
+| 06 | [Pre-deformation with our solver](06-predeformation.md) | `aneurismFSI.py` (θ, ramps), `vasp_export.py` (`save_deg=1`), `jobs/aneurismFSI.sh` | 01–05 |
 
 There are two tracks that can run in parallel:
 
-- **Track A (solver input and physics):** 01, then 04, then 05. These all edit `aneurismFSI.py`, so do them
+- **Track A (solver input and physics):** 01, then 04, then 05, then 06. These all edit `aneurismFSI.py`, so do them
   one at a time, each on a branch made from the previous one, or merge each into
   `vasp-pipeline-integration` before starting the next.
 - **Track B (output and post-processing):** 02, then 03. These touch no solver code.

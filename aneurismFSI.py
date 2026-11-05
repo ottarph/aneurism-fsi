@@ -296,8 +296,9 @@ def solve(
       ``pressure_coefficients_path`` (``FC_Pressure``), ramped up by the cosine ramp over ``t_ramp_p``
       (VaSP: 0.2 s), in place of ``p_in_max``.
 
-    VaSP's aneurysm problem also has ``rho_f=1000`` and ``nu_f=3.5e-6``. jobs/aneurismFSI.sh sets all of
-    these with ``BCS=vasp``. The defaults are the steady set-up.
+    VaSP's aneurysm problem also has ``rho_f=1000``, ``nu_f=3.5e-6`` and a fixed theta = 0.501, which is
+    ``absolute_theta_shift=0.001``. jobs/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
+    the steady set-up.
     """
     if inflow not in ("parabolic", "womersley"):
         raise ValueError(f"inflow must be 'parabolic' or 'womersley', not {inflow!r}")

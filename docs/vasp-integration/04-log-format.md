@@ -81,16 +81,21 @@ Checked against VaSP v1.1, `src/vasp/postprocessing/log_plotter.py`.
     05 will set the real cycle.
 - **Implementation.** `vasp_log.py`, switched by `solve(vasp_log=True, vasp_log_every=1)` and
   `VASP_LOG`/`VASP_LOG_EVERY` in `jobs/aneurismFSI.sh`.
-  - **Newton lines:** a second SNES monitor next to `NewtonLog`. It prints the residual norm that SNES
-    already passes to its monitors, relative to that of the initial guess, so nothing is computed twice.
-  - **Flow statistics:** over the fluid cells, from |v| at the cell midpoints.
-    - CFL is \(|v| \Delta t / h\) and the cell Reynolds number \(|v| h / \nu\), with h the cell diameter,
-      as this brief asks. VaSP prints other definitions under the same labels: the CFL number with the
-      smallest h of the mesh times the velocity degree, and the vessel Reynolds number
-      \(\rho |v| D / \mu\) with D the inlet diameter.
-    - `Minimum jacobian` is min det(I + grad u_f) of the fluid mesh motion.
-  - **Inlet and load:** `Flow Rate at Inlet` is the measured flux. `ramp_factor = ... m^3/s` is the
-    prescribed inflow, and the interface line prints `p_in`.
+  - **Definitions: VaSP's, not this brief's.** The log prints what VaSP's turtleFSI problems print, so the
+    logs of the two solvers compare. [measurement-caveats.md](measurement-caveats.md) lists where these
+    measure something other than their labels.
+  - **Newton lines:** a second SNES monitor next to `NewtonLog`. As in turtleFSI, line k holds |F(x_k)|
+    and the norm of the Newton increment from x_k, which SNES holds when it calls the monitor at k + 1. So
+    the last iterate has no line, and nothing is computed twice.
+  - **Flow statistics:** over all cells of the mesh, fluid and solid, of the cell averages of |v|:
+    - CFL is |v| dt / h_min times the velocity degree, with h_min the smallest cell diameter of the mesh;
+    - the Reynolds number is |v| D / ν, with D the diameter of a disc of the inlet area;
+    - the flow rate is |∫ v·n| over the inlet;
+    - the mean is over all cells, where VaSP takes the mean of the means of the ranks.
+  - **`Minimum jacobian`:** the smallest cell average of det(I + ∇u) over the mesh, with u the displacement
+    of both fluid and solid.
+  - **Load:** `ramp_factor = ... m^3/s` is the dimensionless ramp of the interface pressure, p_in / p_in_max,
+    with VaSP's label. The interface line prints `p_in`.
 - **Probes.** `make_tagged_mesh.py` reads `<mesh>_probe_point.json` and `<mesh>_solid_probe.json` and
   writes them in metres to `_tags.json`. `solve()` takes them from there, or from `probe_points` and
   `solid_probe_points`.
@@ -108,7 +113,8 @@ Checked against VaSP v1.1, `src/vasp/postprocessing/log_plotter.py`.
   | 100k | 3.4 ms | 3.1 s | 0.1% |
   | trifurcation (54k cells, 31 fluid and 50 solid probes) | 2.7–4.4 ms | 1.6 s | 0.3% |
 
-  So it is on by default.
+  With VaSP's definitions, the cell averages over the whole mesh and the gather of the displacement for the
+  Jacobian raise this to 16.5 ms per step on the trifurcation (1%). It is still on by default.
 - **Checks.**
   - The QoI file, the Newton log and the checkpoints are unchanged: the 100k QoIs agree with the run
     before 04 within the run-to-run noise (2e-11 relative).

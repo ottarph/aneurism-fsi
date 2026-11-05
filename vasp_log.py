@@ -11,32 +11,38 @@ The plotter matches each line from its start, and plots every per-step series ag
 literal, which ``format_parameters`` writes. The lines are
 
     {'T': ..., 'dt': ..., 'cardiac_cycle': ..., ...}                       once, at start-up
-    Newton iteration <k>: r (atol) = <|F|> (tol = <atol>), r (rel) = <|F| / |F_0|> (tol = <rtol>)
+    Newton iteration <k>: r (atol) = <|F|> (tol = <atol>), r (rel) = <|dx|> (tol = <rtol>)
     Probe Point <i>: Velocity: (<vx>, <vy>, <vz>) | Pressure: <p>
     Probe Point <i>: Displacement: (<ux>, <uy>, <uz>)
       Flow Rate at Inlet: <Q>
       Velocity (mean, min, max): ...
       CFL (mean, min, max): ...
       Reynolds Numbers (mean, min, max): ...
-    Minimum jacobian: <min det F of the fluid mesh motion>
+    Minimum jacobian: <min det F of the displacement>
     Instantaneous normal stress prescribed at the FSI interface <p> Pa
-    ramp_factor = <prescribed inflow> m^3/s
+    ramp_factor = <ramp factor of the interface pressure> m^3/s
     Solved for timestep <n>, t = <t> in <wall time of the step> s
 
-The flow statistics are over the fluid cells, of |v| at the cell midpoints, with h the cell diameter
-(longest edge): the CFL number |v| dt / h and the cell Reynolds number |v| h / nu. VaSP's turtleFSI problems
-print other definitions under the same labels: the CFL number with the smallest h of the mesh times the
-velocity degree, and the Reynolds number of the vessel, rho |v| D / mu with D the inlet diameter. The
-minimum Jacobian is that of the fluid mesh motion, det(I + grad u_f) at the cell midpoints.
+The quantities are those that VaSP's turtleFSI problems print (``simulation_common.py`` and turtleFSI's
+``newtonsolver.py``), so that the logs of the two solvers compare:
+
+- Newton line k: the residual norm |F(x_k)| and the norm of the Newton increment x_{k+1} - x_k (an absolute
+  norm, despite its label), printed when the increment is known. The tolerances are those of our SNES.
+- Flow statistics: over all cells of the mesh, fluid and solid, of the cell averages of |v|. The CFL number
+  is |v| dt / h_min times the velocity degree, with h_min the smallest cell diameter (longest edge) of the
+  mesh, and the Reynolds number |v| D / nu, with D = sqrt(4 A / pi) of the inlet area A. The flow rate is
+  |integral of v . n over the inlet|.
+- Minimum jacobian: the smallest cell average of det(I + grad u) over the mesh, with u the displacement,
+  the fluid mesh motion and the solid displacement.
+- ``ramp_factor``: the dimensionless ramp of the interface pressure, with VaSP's label ``m^3/s``.
+
+docs/vasp-integration/measurement-caveats.md lists where these measure something other than their label.
 """
 
 import dolfinx
 import numpy as np
 import ufl
 from mpi4py import MPI
-
-# The midpoint of the reference tetrahedron
-_MIDPOINT = np.array([[0.25, 0.25, 0.25]])
 
 
 def format_parameters(parameters):
@@ -68,24 +74,42 @@ def cell_diameters(mesh, cells):
 
 
 class NewtonPrinter:
-    """A SNES monitor that prints one Newton line per iterate, on rank 0, from the residual norm that SNES
-    passes to its monitors, relative to that of the initial guess, with the SNES tolerances."""
+    """A SNES monitor that prints turtleFSI's Newton lines on rank 0: line k holds the residual norm of the
+    iterate k, which SNES passes to its monitors, and the norm of the Newton update from it, which SNES holds
+    when it calls the monitor at the iterate k + 1. So the line of the last iterate, whose update is never
+    computed, is not printed, as in turtleFSI. The tolerances are those of the SNES."""
 
     def __init__(self, comm):
         self.comm = comm
-        self.initial = None
+        self.residual = None
 
     def __call__(self, snes, it, fnorm):
-        if it == 0:
-            self.initial = fnorm
-        rtol, atol, _, _ = snes.getTolerances()
-        relative = fnorm / self.initial if self.initial else 0.0
-        if self.comm.rank == 0:
-            print(
-                f"Newton iteration {it}: r (atol) = {fnorm:.6e} (tol = {atol:.3e}), "
-                f"r (rel) = {relative:.6e} (tol = {rtol:.3e})",
-                flush=True,
-            )
+        if it > 0:
+            increment = snes.getSolutionUpdate().norm()
+            rtol, atol, _, _ = snes.getTolerances()
+            if self.comm.rank == 0:
+                print(
+                    f"Newton iteration {it - 1}: r (atol) = {self.residual:.6e} (tol = {atol:.3e}), "
+                    f"r (rel) = {increment:.6e} (tol = {rtol:.3e})",
+                    flush=True,
+                )
+        self.residual = fnorm
+
+
+class CellAverages:
+    """The averages of the scalar ``expression`` over the owned cells of ``mesh``, the L2 projection onto
+    DG0, as VaSP's ``local_project`` onto DG0 computes them. Collective."""
+
+    def __init__(self, expression, mesh):
+        w = ufl.TestFunction(dolfinx.fem.functionspace(mesh, ("DG", 0)))
+        dx = ufl.dx(domain=mesh)
+        self.form = dolfinx.fem.form(expression * w * dx)
+        self.n_owned = mesh.topology.index_map(mesh.topology.dim).size_local
+        self.volume = dolfinx.fem.assemble_vector(dolfinx.fem.form(w * dx)).array[: self.n_owned].copy()
+
+    def __call__(self):
+        # Every cell integral is assembled on the rank that owns the cell, so the owned entries are whole
+        return dolfinx.fem.assemble_vector(self.form).array[: self.n_owned] / self.volume
 
 
 class PointEvaluator:
@@ -150,56 +174,52 @@ class PointEvaluator:
 class VaspLog:
     """The per-step lines of the VaSP log of aneurismFSI.solve.
 
-    ``v`` is the velocity on the parent mesh, ``p`` the pressure on ``fluid_mesh``, ``u_f`` the fluid
-    displacement on ``fluid_mesh`` and ``u_s`` the solid one on ``solid_mesh``. ``fluid_cells`` are the
-    fluid cells of the parent mesh, ``inlet_flux`` a form of the inflow through the inlet, and
-    ``probe_points`` and ``solid_probe_points`` arrays of points, or ``None``. Collective.
+    ``v`` is the velocity and ``u`` the displacement on the parent mesh, ``p`` the pressure on the fluid
+    mesh and ``u_s`` the solid displacement on the solid mesh. ``inlet_flux`` is a form of the integral of
+    v . n over the inlet, ``inlet_area`` its area, and ``probe_points`` and ``solid_probe_points`` arrays of
+    points, or ``None``. ``u`` must hold the current displacement when ``print_step`` is called. Collective.
     """
 
-    def __init__(self, v, p, u_f, u_s, fluid_cells, inlet_flux, dt, nu, probe_points=None,
+    def __init__(self, v, p, u, u_s, inlet_flux, inlet_area, dt, nu, probe_points=None,
                  solid_probe_points=None):
         mesh = v.function_space.mesh
-        fluid_mesh = p.function_space.mesh
         self.comm = mesh.comm
         tdim = mesh.topology.dim
-        self.v, self.p, self.u_f, self.u_s = v, p, u_f, u_s
+        self.v, self.p, self.u_s = v, p, u_s
         self.inlet_flux = inlet_flux
-        self.dt, self.nu = dt, nu
+        self.nu = nu
+        self.inlet_diameter = np.sqrt(4.0 * inlet_area / np.pi)
 
-        n_owned = mesh.topology.index_map(tdim).size_local
-        self.cells = np.asarray(fluid_cells, dtype=np.int32)
-        self.cells = self.cells[self.cells < n_owned]
-        self.h = cell_diameters(mesh, self.cells)
-        self.speed = dolfinx.fem.Expression(ufl.sqrt(ufl.dot(v, v)), _MIDPOINT)
-        self.n_cells = self.comm.allreduce(len(self.cells), op=MPI.SUM)
-
-        self.fluid_owned = np.arange(fluid_mesh.topology.index_map(tdim).size_local, dtype=np.int32)
-        identity = ufl.Identity(fluid_mesh.geometry.dim)
-        self.jacobian = dolfinx.fem.Expression(ufl.det(identity + ufl.grad(u_f)), _MIDPOINT)
+        owned = np.arange(mesh.topology.index_map(tdim).size_local, dtype=np.int32)
+        h_min = self.comm.allreduce(cell_diameters(mesh, owned).min(initial=np.inf), op=MPI.MIN)
+        self.cfl_factor = dt / h_min * v.function_space.element.basix_element.degree
+        self.n_cells = mesh.topology.index_map(tdim).size_global
+        self.speed = CellAverages(ufl.sqrt(ufl.dot(v, v)), mesh)
+        self.jacobian = CellAverages(ufl.det(ufl.Identity(mesh.geometry.dim) + ufl.grad(u)), mesh)
 
         self.velocity_probes = PointEvaluator(mesh, probe_points)
-        self.pressure_probes = PointEvaluator(fluid_mesh, probe_points)
+        self.pressure_probes = PointEvaluator(p.function_space.mesh, probe_points)
         self.solid_probes = PointEvaluator(u_s.function_space.mesh, solid_probe_points)
         missing = (~self.velocity_probes.found).sum() + (~self.solid_probes.found).sum()
         if missing and self.comm.rank == 0:
             print(f"VaSP log: {missing} probe points are outside the mesh and print as nan")
 
     def _stats(self, local):
-        """Global (mean, min, max) of the cell values ``local``."""
+        """Global (mean, min, max) of the cell values ``local``. VaSP takes the mean of the means of the
+        ranks, which depends on the partition; this is the mean over the cells, the same on one rank."""
         total = self.comm.allreduce(local.sum(), op=MPI.SUM)
         low = self.comm.allreduce(local.min(initial=np.inf), op=MPI.MIN)
         high = self.comm.allreduce(local.max(initial=-np.inf), op=MPI.MAX)
-        return total / self.n_cells, low, high
+        return np.array([total / self.n_cells, low, high])
 
-    def print_step(self, step, t, step_time, interface_pressure, prescribed_inflow):
-        """Print the lines of the time step ``step`` at time ``t``, which took ``step_time`` seconds. Collective."""
-        speed = self.speed.eval(self.v.function_space.mesh, self.cells).ravel()
-        velocity = self._stats(speed)
-        cfl = self._stats(speed * self.dt / self.h)
-        reynolds = self._stats(speed * self.h / self.nu)
-        jacobian = self.jacobian.eval(self.u_f.function_space.mesh, self.fluid_owned).ravel()
-        min_jacobian = self.comm.allreduce(jacobian.min(initial=np.inf), op=MPI.MIN)
-        flow_rate = self.comm.allreduce(dolfinx.fem.assemble_scalar(self.inlet_flux), op=MPI.SUM)
+    def print_step(self, step, t, step_time, interface_pressure, ramp_factor):
+        """Print the lines of the time step ``step`` at time ``t``, which took ``step_time`` seconds, with the
+        interface pressure ``interface_pressure`` and its ramp factor ``ramp_factor``. Collective."""
+        velocity = self._stats(self.speed())
+        cfl = velocity * self.cfl_factor
+        reynolds = velocity * self.inlet_diameter / self.nu
+        min_jacobian = self.comm.allreduce(self.jacobian().min(initial=np.inf), op=MPI.MIN)
+        flow_rate = abs(self.comm.allreduce(dolfinx.fem.assemble_scalar(self.inlet_flux), op=MPI.SUM))
         velocities = self.velocity_probes(self.v)
         pressures = self.pressure_probes(self.p)
         displacements = self.solid_probes(self.u_s)
@@ -219,9 +239,10 @@ class VaspLog:
             "  Velocity (mean, min, max): {:.6e}, {:.6e}, {:.6e}".format(*velocity),
             "  CFL (mean, min, max): {:.6e}, {:.6e}, {:.6e}".format(*cfl),
             "  Reynolds Numbers (mean, min, max): {:.6e}, {:.6e}, {:.6e}".format(*reynolds),
+            # VaSP prints "Minimum Jacobian", which its plotter's pattern "Minimum jacobian" does not match
             f"Minimum jacobian: {min_jacobian:.6e}",
             f"Instantaneous normal stress prescribed at the FSI interface {interface_pressure:.6e} Pa",
-            f"ramp_factor = {prescribed_inflow:.6e} m^3/s",
+            f"ramp_factor = {ramp_factor:.6e} m^3/s",
             f"Solved for timestep {step}, t = {t:.6f} in {step_time:.4f} s",
         ]
         print("\n".join(lines), flush=True)

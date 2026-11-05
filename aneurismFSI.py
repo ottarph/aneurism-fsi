@@ -268,7 +268,8 @@ def solve(
 
     With ``vasp_log``, the default, the run log has the lines that VaSP's ``vasp-log-plotter`` parses (see
     vasp_log.py): a parameter dict at start-up, a line per Newton iterate, and every ``vasp_log_every`` steps
-    the flow statistics, the probe values, the interface pressure and the step time. The plotter plots the
+    the flow statistics, the probe values, the interface pressure and the step time, with the definitions of
+    VaSP's turtleFSI problems (see docs/vasp-integration/measurement-caveats.md). The plotter plots the
     per-step lines against the steps that have them. The fluid probes ``probe_points`` (v and p) and the
     solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
     make_tagged_mesh.py found next to the VaSP mesh, if any.
@@ -978,9 +979,9 @@ def solve(
         if comm.rank == 0:
             print(format_parameters(parameters), flush=True)
         solver.setMonitor(NewtonPrinter(comm))
-        inlet_flux_form = dolfinx.fem.form(-ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
+        inlet_flux_form = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
         vasp_logger = VaspLog(
-            v, p, u_f, u_s, cell_tags.find(CellTag.FLUID), inlet_flux_form, dt_val, float(nu_f.value),
+            v, p, u, u_s, inlet_flux_form, inlet_area, dt_val, float(nu_f.value),
             probe_points=tag_info.probe_points if probe_points is None else probe_points,
             solid_probe_points=tag_info.solid_probe_points if solid_probe_points is None else solid_probe_points,
         )
@@ -1035,8 +1036,9 @@ def solve(
         step += 1
         if vasp_log and step % vasp_log_every == 0:
             vasp_log_start = timer()
-            ramp_u = 1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0)
-            vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_u * U_in * inlet_area)
+            displacement.gather()  # u, for the minimum Jacobian
+            ramp_p = float(p_in.value) / p_in_max if p_in_max else 0.0
+            vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
             vasp_log_time += timer() - vasp_log_start
         write_output(t, step)
 

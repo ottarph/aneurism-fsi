@@ -27,7 +27,7 @@
 #
 # With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
 # (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
-# interface pressure and the step time, at about 0.1% of the time of a step on 100k. Plot them in the
+# interface pressure and the step time, at about 1% of the time of a step. Plot them in the
 # VaSP environment with
 #   vasp-log-plotter <job log> --plot-all --save --output-directory <dir>
 #

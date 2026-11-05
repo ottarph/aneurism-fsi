@@ -20,7 +20,7 @@ import pytest
 import ufl
 from mpi4py import MPI
 
-from vasp_log import NewtonPrinter, PointEvaluator, VaspLog, cell_diameters, format_parameters
+from vasp_log import CellAverages, NewtonPrinter, PointEvaluator, VaspLog, cell_diameters, format_parameters
 
 comm = MPI.COMM_WORLD
 
@@ -63,14 +63,24 @@ def test_format_parameters():
                       "flag": None}
 
 
+def fake_snes(updates):
+    """A SNES with the tolerances (rtol, atol) = (1e-12, 1e-7) whose Newton updates have the norms
+    ``updates``, in turn."""
+    norms = iter(updates)
+    return SimpleNamespace(getTolerances=lambda: (1e-12, 1e-7, 0.0, 50),
+                           getSolutionUpdate=lambda: SimpleNamespace(norm=lambda: next(norms)))
+
+
 def test_newton_printer(capsys):
-    snes = SimpleNamespace(getTolerances=lambda: (1e-12, 1e-7, 0.0, 50))
+    """As turtleFSI: line k has the residual of the iterate k and the norm of the update from it, so the
+    last iterate has no line."""
+    snes = fake_snes([0.5, 2e-4])
     printer = NewtonPrinter(comm)
-    printer(snes, 0, 2.0)
-    printer(snes, 1, 1e-3)
+    for it, residual in enumerate((2.0, 1e-3, 1e-9)):
+        printer(snes, it, residual)
     lines = capsys.readouterr().out.splitlines()
     if comm.rank == 0:
-        assert parse(lines)["newton"] == [[0, 2.0, 1.0], [1, 1e-3, 5e-4]]
+        assert parse(lines)["newton"] == [[0, 2.0, 0.5], [1, 1e-3, 2e-4]]
     else:
         assert lines == []
 
@@ -78,7 +88,8 @@ def test_newton_printer(capsys):
 @pytest.fixture(scope="module")
 def cube():
     """The unit cube, fluid for x < 1/2 and solid for x > 1/2, with the inlet at x = 0, and the fields: a
-    constant velocity, the pressure p = x, no fluid displacement and the solid displacement u_s = (0, 0, y)."""
+    constant velocity, the pressure p = x, the displacement u = (-0.3 x, 0, 0), so det F = 0.7, and the solid
+    displacement u_s = (0, 0, y)."""
     mesh = dolfinx.mesh.create_unit_cube(comm, 6, 6, 6, ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
     tdim = mesh.topology.dim
     n_cells = mesh.topology.index_map(tdim).size_local + mesh.topology.index_map(tdim).num_ghosts
@@ -97,28 +108,35 @@ def cube():
     v.interpolate(lambda x: np.tile(velocity[:, None], (1, x.shape[1])))
     p = dolfinx.fem.Function(dolfinx.fem.functionspace(fluid_mesh, ("P", 1)))
     p.interpolate(lambda x: x[0])
-    u_f = dolfinx.fem.Function(dolfinx.fem.functionspace(fluid_mesh, ("P", 2, (3,))))
+    u = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("P", 2, (3,))))
+    u.interpolate(lambda x: np.vstack([-0.3 * x[0], 0 * x[0], 0 * x[0]]))
     u_s = dolfinx.fem.Function(dolfinx.fem.functionspace(solid_mesh, ("P", 2, (3,))))
     u_s.interpolate(lambda x: np.vstack([0 * x[0], 0 * x[0], x[1]]))
-    flux = dolfinx.fem.form(-ufl.dot(v, ufl.FacetNormal(mesh)) * ds(1))
-    return SimpleNamespace(mesh=mesh, fluid_cells=fluid_cells, v=v, p=p, u_f=u_f, u_s=u_s, flux=flux,
-                           velocity=velocity)
+    flux = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(1))
+    return SimpleNamespace(mesh=mesh, v=v, p=p, u=u, u_s=u_s, flux=flux, velocity=velocity)
+
+
+def test_cell_averages(cube):
+    """The cell averages of x are the x of the cell midpoints."""
+    x = ufl.SpatialCoordinate(cube.mesh)
+    averages = CellAverages(x[0], cube.mesh)()
+    owned = np.arange(cube.mesh.topology.index_map(3).size_local, dtype=np.int32)
+    midpoints = dolfinx.mesh.compute_midpoints(cube.mesh, 3, owned)[:, 0]
+    np.testing.assert_allclose(np.sort(averages), np.sort(midpoints), rtol=1e-12)
 
 
 def test_print_step(cube, capsys):
-    dt, nu = 1e-3, 3e-6
+    dt, nu, inlet_area = 1e-3, 3e-6, 0.5
     probes = [[0.25, 0.5, 0.5], [-1e-6, 0.3, 0.6], [5.0, 5.0, 5.0]]  # inside, just outside, far outside
     solid_probes = [[0.75, 0.2, 0.9]]
-    log = VaspLog(cube.v, cube.p, cube.u_f, cube.u_s, cube.fluid_cells, cube.flux, dt, nu, probes, solid_probes)
+    log = VaspLog(cube.v, cube.p, cube.u, cube.u_s, cube.flux, inlet_area, dt, nu, probes, solid_probes)
     capsys.readouterr()
-    log.print_step(7, 0.0123, 1.5, 4321.0, 2.5e-6)
+    log.print_step(7, 0.0123, 1.5, 4321.0, 0.25)
     lines = capsys.readouterr().out.splitlines()
 
-    # The diameters of the fluid cells, for the expected CFL and cell Reynolds numbers
-    n_owned = cube.mesh.topology.index_map(3).size_local
-    h = cell_diameters(cube.mesh, cube.fluid_cells[cube.fluid_cells < n_owned])
-    h_min = comm.allreduce(h.min(initial=np.inf), op=MPI.MIN)
-    h_max = comm.allreduce(h.max(initial=0.0), op=MPI.MAX)
+    # The smallest cell diameter of the mesh, for VaSP's CFL number
+    owned = np.arange(cube.mesh.topology.index_map(3).size_local, dtype=np.int32)
+    h_min = comm.allreduce(cell_diameters(cube.mesh, owned).min(initial=np.inf), op=MPI.MIN)
     if comm.rank != 0:
         assert lines == []
         return
@@ -128,13 +146,14 @@ def test_print_step(cube, capsys):
     found = parse(lines)
     speed = np.linalg.norm(cube.velocity)
     assert found["step"] == [[7, 0.0123, 1.5]]
-    assert found["ramp"] == [[2.5e-6]]
+    assert found["ramp"] == [[0.25]]
     assert found["pressure"] == [[4321.0]]
-    np.testing.assert_allclose(found["flow_rate"], [[cube.velocity[0]]], rtol=1e-6)
+    np.testing.assert_allclose(found["flow_rate"], [[cube.velocity[0]]], rtol=1e-6)  # |integral of v . n|
     np.testing.assert_allclose(found["velocity"], [[speed] * 3], rtol=1e-6)
-    np.testing.assert_allclose(found["cfl"][0][1:], [speed * dt / h_max, speed * dt / h_min], rtol=1e-6)
-    np.testing.assert_allclose(found["reynolds"][0][1:], [speed * h_min / nu, speed * h_max / nu], rtol=1e-6)
-    np.testing.assert_allclose(found["min_jacobian"], [[1.0]], rtol=1e-12)
+    np.testing.assert_allclose(found["cfl"], [[speed * dt / h_min * 2] * 3], rtol=1e-6)  # P2 velocity
+    diameter = np.sqrt(4 * inlet_area / np.pi)
+    np.testing.assert_allclose(found["reynolds"], [[speed * diameter / nu] * 3], rtol=1e-6)
+    np.testing.assert_allclose(found["min_jacobian"], [[0.7]], rtol=1e-12)
 
     probe = np.array(found["probe"])
     np.testing.assert_array_equal(probe[:, 0], [0, 1, 2])
@@ -161,12 +180,12 @@ def test_vasp_log_plotter_parses(cube, capsys, tmp_path):
     if comm.size > 1:
         pytest.skip("runs the plotter's parser once, in serial")
     print(format_parameters({"T": 2e-3, "dt": 1e-3, "cardiac_cycle": 2e-3, "mesh_path": "m.xdmf"}))
-    log = VaspLog(cube.v, cube.p, cube.u_f, cube.u_s, cube.fluid_cells, cube.flux, 1e-3, 3e-6,
-                  [[0.25, 0.5, 0.5]], [[0.75, 0.2, 0.9]])
-    snes = SimpleNamespace(getTolerances=lambda: (1e-12, 1e-7, 0.0, 50))
-    newton = NewtonPrinter(comm)
+    log = VaspLog(cube.v, cube.p, cube.u, cube.u_s, cube.flux, 1.0, 1e-3, 3e-6, [[0.25, 0.5, 0.5]],
+                  [[0.75, 0.2, 0.9]])
     for step in (1, 2):
-        for it, residual in enumerate((1.0, 1e-4, 1e-9)):
+        snes = fake_snes([0.1, 1e-5, 1e-10])
+        newton = NewtonPrinter(comm)
+        for it, residual in enumerate((1.0, 1e-4, 1e-9, 1e-14)):
             newton(snes, it, residual)
         log.print_step(step, step * 1e-3, 0.5, 100.0 * step, 1e-6 * step)
     path = tmp_path / "run.log"

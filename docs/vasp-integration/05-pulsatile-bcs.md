@@ -103,7 +103,7 @@ centre, radius and normal from `compute_boundary_geometry_acrn`. Both are legacy
 - **Deliberately not changed:**
   - The mesh motion stays ours.
 - **VaSP's definitions, followed although they look wrong,** are in
-  [measurement-caveats.md](measurement-caveats.md), items 13–16:
+  [measurement-caveats.md](measurement-caveats.md), items 12–15:
   - the Womersley numbers from μ instead of ν;
   - the modulus of the pressure series;
   - the dead-load pressure, where VaSP's docs describe a follower load;
@@ -125,7 +125,7 @@ centre, radius and normal from `compute_boundary_geometry_acrn`. Both are legacy
   - **Trifurcation, T = 3 dt on 4 ranks:**
     - with VaSP's ramps, and without them so that the boundary data are at full amplitude;
     - the logged interface pressure matches the formula to rounding;
-    - the inlet flux is 0.9966 Q(t) (item 16);
+    - the inlet flux is 0.9966 Q(t) (item 15);
     - Newton converges in 1 iteration per step with the ramp and 4 without it.
   - **100k, T = 3 dt on 4 ranks, the same two runs:**
     - Both finish, and their QoIs are finite.

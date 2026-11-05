@@ -107,13 +107,7 @@ Found in the post-processing of the 100k, 600k and 800k windows
     - **VaSP:** TAWSS is the time mean of |WSS|, stored per node in DG1.
     - **Why that may not be the intent:** |·| does not commute with the interpolation. So the area mean
       of TAWSS is a few percent above the time mean of the per-step area mean of |WSS|.
-11. **Cycle-averaged indices without a cycle.**
-    - **VaSP:** OSI, RRT and ECAP compare the mean WSS vector with the mean WSS magnitude over the
-      averaging window.
-    - **Why that may not be the intent:** they are meant for one cardiac cycle. With our steady inflow
-      they measure how much the flow fluctuations turn the WSS within the window. That is not comparable
-      with the OSI of the literature until 05 brings pulsatile inflow.
-12. **Sampling rate of the spectral tools.**
+11. **Sampling rate of the spectral tools.**
     - **VaSP:** fs = (number of samples) / (t1 − t0), and its tools use 98 of the 101 steps of a 0.1 s
       window.
     - **Effect:**
@@ -125,7 +119,7 @@ Found in the post-processing of the 100k, 600k and 800k windows
 From VaSP v1.1's `aneurysm.py`, `InterfacePressure` in `simulation_common.py`, VaMPy's `Womersley.py`, and
 VaSP's `docs/aneurysm.md`. [figures/pulsatile_bcs.png](figures/pulsatile_bcs.png) shows one cycle of each.
 
-13. **Womersley numbers from the dynamic viscosity.**
+12. **Womersley numbers from the dynamic viscosity.**
     - **VaSP:** passes `mu_f` = 3.5e-3 Pa s to `make_womersley_bcs` as its `nu`. Its own docs say that
       α_n = R √(nω/ν) uses the kinematic viscosity, which is 3.5e-6 m²/s.
     - **Effect:** the Womersley numbers are √1000 ≈ 32 times too small. On the 100k inlet (R = 1.79 mm),
@@ -135,19 +129,19 @@ VaSP's `docs/aneurysm.md`. [figures/pulsatile_bcs.png](figures/pulsatile_bcs.png
         the kinematic viscosity.
       - The flow rate is the same either way.
     - **What we do:** `womersley_nu` defaults to VaSP's 3.5e-3.
-14. **Interface pressure from the modulus of the series.**
+13. **Interface pressure from the modulus of the series.**
     - **VaSP:** P(t) = P_mean |Σ C_n e^{inωt}|. For a real waveform with coefficients (A_n, B_n), one
       would expect the real part, Σ (A_n cos nωt + B_n sin nωt).
     - **Effect:** with `FC_Pressure`, the modulus is up to 5.2 mmHg above the real part, at t ≈ 0.03 s in
       the cycle. Its time mean is 1.011 P_mean, not P_mean. Its range, 69.8–108.9 mmHg, is close to
       the "70–110 mmHg" of VaSP's docs. The real part gives 68.7–108.0 mmHg.
     - **What we do:** take the modulus, as VaSP does.
-15. **Interface pressure as a dead load.**
+14. **Interface pressure as a dead load.**
     - **VaSP's docs** apply the pressure with the deformed normal, J F⁻ᵀ n (Nanson's formula).
     - **The v1.1 code** applies it with the reference normal, `inner(n('+'), psi('+'))`, so as a dead load.
     - **What we do:** follow the code. Our residual has `p_in * inner(n, dv)` with the reference normal, for
       the steady pressure and the pulsatile one alike.
-16. **The flux of the inflow profile is not corrected.**
+15. **The flux of the inflow profile is not corrected.**
     - **VaSP:** sets the analytic profile of the circle of the inlet area at the inlet dofs. Then the
       solid's boundary condition sets the dofs on the edge of the inlet to 0. Nothing rescales the result
       to Q(t).

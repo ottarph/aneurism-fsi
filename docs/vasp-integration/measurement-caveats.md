@@ -203,4 +203,25 @@ displacement from the mesh coordinates.
       Iterating the correction (a fixed-point iteration) would get closer to the zero-pressure geometry.
       VaSP does one step and does not report the error.
     - **What we do:** one step, as VaSP, and 06 measures the error by inflating the predeformed mesh again
-      and comparing with the imaged mesh.
+      and comparing with the imaged mesh. On 100k the error is not small. Over the FSI wall, the inflated
+      predeformed mesh is up to 0.25 mm from the imaged one, 34% of the 0.72 mm of the first inflation, and
+      75 µm (10%) in the mean. The predeformed sac inflates only about half as far in its middle and
+      further elsewhere (see 06-predeformation.md, Outcome).
+20. **The ramps of the inflation are 1 at their start time.**
+    - **VaSP:** `VelInPara.update` and `InnerP.update` in `predeform.py` take the ramp factor 0 for
+      t < t_start, the cosine for t_start < t < t_end, and 1 otherwise. So at t = t_start exactly, the
+      factor is 1, not 0: the full load for one step.
+    - **Effect:** none in VaSP's runs. turtleFSI adds dt to t in every step, so with dt = 0.01 its t is
+      0.20000000000000004 at the start of the pressure ramp, not 0.2, and the inflow ramp starts at 0,
+      before the first step.
+    - **What we do:** `pulsatile_bcs.cosine_ramp` is 0 at t_start. Our t is t0 + n dt, which is exactly 0.2
+      in step 20, so VaSP's rule would give us the full pressure there.
+21. **The FSI region of the predeformed mesh is not that of the inflation.**
+    - **VaSP:** `aneurysm.py` and `predeform.py` split the wall at the FSI sphere by the midpoints of the
+      facets of the mesh they read, so the main run splits the predeformed mesh, whose wall has moved
+      inwards. A facet near the sphere can change sides.
+    - **Effect:** the main run clamps or frees a slightly different wall from the one that was inflated.
+      On 100k, one interface facet of 1490, 0.3 µm inside the sphere, moved 3.8 µm out of it and became
+      no-slip, while the outer facets next to it stayed free.
+    - **What we do:** the same: make_tagged_mesh.py splits the predeformed mesh by its own midpoints. The
+      inflation of the predeformed mesh in 06 (item 19) runs on that split, as the main run does.

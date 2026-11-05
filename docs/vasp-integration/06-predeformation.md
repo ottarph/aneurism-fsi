@@ -101,4 +101,140 @@ rest.
 
 ## Outcome
 
-To be written when the work is done.
+- **`BCS=predeform`** in `jobs/aneurismFSI.sh` runs the inflation. It takes `VASP_FC_DIR`, `Q_MEAN`, `P_MEAN`
+  and `T_CYCLE` from the block it shares with `BCS=vasp`, and the fluid (ρ_f = 1000 kg/m³,
+  ν = 3.5e-6 m²/s) and the solid and wall conditions are those of `BCS=vasp`. Its defaults are `DT=0.01`,
+  `T=1`, VTX every 10 steps and checkpoints every 50. The header describes it, the steps after it, and
+  the main run on the predeformed mesh. The steady set-up and `BCS=vasp` pass the same values to
+  `solve()` as before, plus `t_start_p=0.0`, `ramp_shape="linear"` and `log_steady_state=False`, which
+  are the defaults.
+- **`solve()`** has new arguments; their defaults keep the steady set-up unchanged:
+  - `ramp_shape="linear" | "cosine"` for the steady inflow and pressure, and `t_start_p` for a pressure
+    ramp that starts later. `pulsatile_bcs.linear_ramp` with `t_start=0` is `min(t / t_end, 1)` to the
+    last bit (tested), so the steady path is unchanged.
+  - `U_in=None`: a parabolic inflow of the flux `Q_mean`.
+  - `interface_pressure="fourier_mean"`: a steady pressure, the cycle mean of the `BCS=vasp` pressure,
+    `FourierPressure.cycle_mean()`, computed from `FC_Pressure` and `P_mean`: **11322.2 Pa** (1.0109
+    `P_mean`).
+  - θ = 1 is `absolute_theta_shift=0.5`: `theta_value` returns 0.5 + 0.5 = 1.0 exactly, and the
+    (1 − θ) terms vanish.
+  - `log_steady_state`: max |u_s| and max |u_s − u_s_old| over the solid nodes per step, and the change
+    over the last `steady_state_window` (10) steps at the end.
+- **The inflow,** as the brief says, is rescaled to the flux `Q_mean` (item 15). On 100k its peak is
+  0.2488 m/s against VaSP's unscaled 2 Q_mean / A = 0.2486 m/s, 0.1% more. The logged inlet flux at full
+  inflow is 1.250000e-6 m³/s. VaSP's `VelInPara` measures r as the 3d distance to the inlet centroid, not
+  in the inlet plane. The 100k inlet is planar to 12 µm (R = 1.79 mm), so r²/R² differs by less than
+  5e-5.
+- **`vasp_export.py --save-deg 1`** writes v and u on the vertices of the legacy mesh, in the order of its
+  `mesh/coordinates`, and `save_deg: 1` in `default_variables.json`. `test_save_deg_1_predeform_mesh`, on 1
+  and 2 ranks, applies `vasp-predeform-mesh`'s formula with h5py to all three coordinate datasets of a
+  copy of the mesh. It checks that every fluid and every solid vertex moves by −u.
+- **`predeform_check.py`** (tested in `test_predeform_check.py`) does the checks below with h5py only:
+  `quality` compares the meshes cell by cell, and `inverse` gives the error of the one-step inverse.
+
+### 100k on the workstation
+
+Three runs, all with `BCS=predeform` through the job script, with `srun` replaced by `mpirun`. Run
+directories are in `output/runs/` of the worktree (gitignored):
+
+| Run | Ranks | Solver | Wall time | Newton its | Jacobian assemblies | min Jacobian |
+|---|---|---|---|---|---|---|
+| imaged mesh | 16 | direct | 972 s | 263 | 38 | 0.907 |
+| imaged mesh | 14 | mumps_on_solid | 290 s | 292 (6.7 FGMRES per solve, max 18) | 47 | 0.907 |
+| predeformed mesh | 16 | direct | 1367 s* | 270 | 52 | 0.922 |
+
+\* It ran alongside the `mumps_on_solid` run.
+
+- **Solver behaviour:**
+  - Newton converges in every step, with no line search or damping (VaSP's `predeform.py` damps its
+    Newton steps by 0.5).
+  - In the direct runs, Newton often stalls at a few 1e-7, just above `snes_atol` = 1e-7. The second
+    chord iteration gains less than the factor 1/`gamma_reassemble`, so the Jacobian is refactorized
+    (about 22 s each): 38 assemblies in 100 steps.
+  - `mumps_on_solid` copes with dt = 0.01, where the fluid block is no longer dominated by its mass. It
+    gives the final displacement of direct to 1.0e-9 m, 1.4e-6 of max |u|, in a third of the time.
+- **The full load:** max fluid speed 0.40 m/s, inlet flux Q_mean, interface pressure 11322 Pa from
+  t = 0.9 s. A smoke test of the first version, with half of P_final in one step (cosine ramp over
+  [0, 0.02] s), diverged in step 1. With VaSP's ramp the largest increment is about 250 Pa per step.
+
+**Steady-state check (item 18).** The displacement settles well before T = 1:
+
+| Run | max \|u_s\| at T = 1 | max \|u_s(1.0) − u_s(0.9)\| | relative |
+|---|---|---|---|
+| imaged mesh | 0.7214 mm | 7.2e-8 m | 9.9e-5 |
+| predeformed mesh | 0.8100 mm | 5.2e-8 m | 6.4e-5 |
+
+- In the last three steps the initial residual is already below `snes_atol`, so Newton takes no
+  iteration, and u_s creeps by dt × the leftover velocity, 7.7e-10 m per step.
+- turtleFSI's loop (`while t <= T + dt / 10: t += dt`) takes a 101st step to t = 1.01 and saves it, so
+  VaSP subtracts the displacement at t = 1.01. One more step at full load changes nothing measurable.
+
+**Pre-deformed mesh.** Our export, then `vasp-predeform-mesh --folder output/vasp/predeform_100k
+--mesh-path meshes/final_mesh_100k.h5` in the `vasp` env, then `make_tagged_mesh.py`:
+`meshes/final_mesh_100k_predeformed.h5` and `new_meshes/final_mesh_100k_predeformed_tagged.{xdmf,h5}`
+with `_tags.json`. The files are gitignored; copies are in the main checkout's `meshes/` and `new_meshes/`.
+
+- **Vertices:** 11066 of 15503 move, at most 0.721 mm. The fluid vertices move with the mesh motion of u_f.
+- **Cells (`predeform_check.py quality`):** no inverted or degenerate cell.
+
+  | | V_pre / V | min \|V\| | min mean-ratio quality | q_pre / q |
+  |---|---|---|---|---|
+  | fluid | 0.345–1.190 | 1.32e-12 → 0.99e-12 m³ | 0.206 → 0.193 | 0.467–1.160 |
+  | solid | 0.866–1.207 | 1.67e-12 → 1.66e-12 m³ | 0.208 → 0.208 | 0.886–1.263 |
+
+  The fluid cells next to the wall take the largest change, since the mesh motion squeezes them as the
+  wall moves in.
+- **Tags:** the inlet (101 facets, the same area 1.0058e-5 m²), both outlets, RIGID (3132) and OUTER_FREE
+  (1479) are found unchanged. One interface facet changed sides: FSI 1490 → 1489, NO_SLIP 2965 → 2966. Its
+  midpoint was 0.3 µm inside the sphere and moved 3.8 µm out of it (new item 21). VaSP does the same.
+
+**Error of the one-step inverse (item 19).** The predeformed mesh was inflated again under the same load,
+on its own tagged mesh, as the main run would see it. Compared with the imaged mesh by
+`predeform_check.py inverse`, vertex by vertex:
+
+| Vertices | max \|x_pre + u_2 − x\| | mean | mean \|u_1\| there |
+|---|---|---|---|
+| FSI wall (773) | 0.247 mm (0.34 max \|u_1\|) | 75 µm (0.10) | 313 µm |
+| moving outer wall (768) | 0.248 mm (0.34) | 73 µm (0.10) | 303 µm |
+| all solid (6738) | 0.248 mm (0.34) | 25 µm (0.035) | 106 µm |
+
+Here max |u_1| = 0.721 mm is the first inflation, which is also the error of not predeforming at all.
+
+- **Not just a scale error.** The predeformed mesh does not inflate by the same field:
+  - In the middle of the sac, 4–5 mm inside the FSI sphere near the dome, it moves only about half as
+    far, |u_2| ≈ 0.5 |u_1|. There the inflated sac ends up to 0.25 mm short of the imaged one.
+  - Elsewhere it overshoots: max |u_2| = 0.81 mm against 0.72 mm.
+  - Split into components normal and tangential to the imaged wall: the normal (shape) error is at most
+    0.246 mm and 41 µm in the mean, with a mean signed value of −19 µm (inward). The tangential sliding
+    is 56 µm in the mean.
+  - Where |u_1| > 0.5 max |u_1|, the wall falls short by 6% of u_1 in the median.
+  - Pointwise, the error is 25% of |u_1| in the median over the FSI vertices with |u_1| above 10% of
+    its max.
+- **So one step leaves a third of the inflation as error at the worst point, and a tenth on average over
+  the FSI wall.** It is a first-order correction for displacements that are not small: 0.72 mm on a sac
+  of radius about 4 mm, with the wall softer where it is predeformed inwards. As the brief says, the
+  correction is not iterated. A fixed-point iteration, x_pre ← x − u(x_pre), would be the next step if
+  this error matters for the comparison.
+
+### 200k on eX3 (not submitted)
+
+`mumps_on_solid`, as measured above on 100k. xeonmaxq n022 ran 200k `MUMPS_ON_SOLID` at about 2.5 s per
+step at dt = 1e-4 with 32 ranks, so 100 steps should take well under an hour with the refactorizations. The
+eX3 checkout has to be on this code first. Once the PR is merged into `vasp-pipeline-integration`, push it
+from the workstation with `git push ex3-login1:code/aneurism-fsi vasp-pipeline-integration:refs/heads/incoming-vpi`,
+then run `git merge --ff-only incoming-vpi` in the checkout there. Then:
+
+```bash
+sbatch -p xeonmaxq --exclusive --export=ALL,BCS=predeform,SOLVER=mumps_on_solid,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_NAME=predeform_200k -t 0-02:00:00 jobs/aneurismFSI.sh
+```
+
+(or `-p defq` if n022 is still busy with the `BCS=vasp` runs). After it, copy
+`~/aneurismFSI/runs/predeform_200k/pv` to the workstation and run the export, `vasp-predeform-mesh`,
+`make_tagged_mesh.py` and `predeform_check.py quality` as in the job script's header. Then copy
+`final_mesh_200k_predeformed.h5` and the tagged mesh back to eX3. make_tagged_mesh.py takes the probes
+of the predeformed mesh from `final_mesh_200k_probe_point.json` and `_solid_probe.json` next to the legacy
+mesh. Check that its `_tags.json` has the same probes as `new_meshes/final_mesh_200k_tagged_tags.json`,
+whose probes were made by hand.
+
+**New caveats:** items 20 (VaSP's ramps are 1 at their start time; harmless in VaSP) and 21 (the FSI
+region of the predeformed mesh is split again). Item 19 now has the measured error.

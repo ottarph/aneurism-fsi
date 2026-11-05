@@ -32,22 +32,25 @@
 # BCS=predeform runs VaSP's pre-deformation (predeform.py, sub-project 06) with our solid and the mean loads
 # of BCS=vasp (see BCS below): a pseudo-transient inflation of the imaged mesh to the steady state, by
 # default with DT=0.01 to T=1, VTX every 10 steps and checkpoints every 50. Each step prints max |u_s| and
-# its change, and the end the change over the last 10 steps. Then subtract the last displacement from the
-# mesh with VaSP's vasp-predeform-mesh, which reads it in turtleFSI's save_deg=1 layout, and tag the result:
-#   sbatch --export=ALL,BCS=predeform,SOLVER=mumps_on_solid,MESH=$REPO/new_meshes/final_mesh_200k_tagged.xdmf,\
-#       RUN_NAME=predeform_200k -t 0-02:00:00 jobs/aneurismFSI.sh
-#   python vasp_export.py ~/aneurismFSI/runs/predeform_200k meshes/final_mesh_200k.h5 <vasp_dir> --p none \
-#       --save-deg 1
+# its change, and the end the change over the last 10 steps. On 100k, SOLVER=mumps_on_solid took 6.7 FGMRES
+# iterations per solve at this DT and agreed with direct to 1e-9 m, in a third of its time. Then subtract the
+# last displacement from the mesh with VaSP's vasp-predeform-mesh, which reads it in turtleFSI's save_deg=1
+# layout, and tag the result, e.g. for 200k:
+#   sbatch -p xeonmaxq --exclusive --export=ALL,BCS=predeform,SOLVER=mumps_on_solid,\
+#       MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
+#       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_NAME=predeform_200k -t 0-02:00:00 jobs/aneurismFSI.sh
+#   python vasp_export.py <runs>/predeform_200k meshes/final_mesh_200k.h5 <vasp_dir> --save-deg 1
 #   vasp-predeform-mesh --folder <vasp_dir> --mesh-path meshes/final_mesh_200k.h5   # VaSP env, workstation
 #   python make_tagged_mesh.py meshes/final_mesh_200k_predeformed.h5 new_meshes/final_mesh_200k_predeformed_tagged.xdmf
 #   python predeform_check.py quality meshes/final_mesh_200k.h5 meshes/final_mesh_200k_predeformed.h5
-# vasp-predeform-mesh writes <mesh>_predeformed.h5 next to the mesh; make_tagged_mesh.py reads the VaSP
-# files (info, probes) of the original mesh for it. The main run then starts from the predeformed mesh,
-# whose mean load inflates it back to about the imaged geometry:
-#   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=$REPO/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
+# vasp-predeform-mesh writes <mesh>_predeformed.h5 next to the mesh, and make_tagged_mesh.py reads the VaSP
+# files (info, probes) of the original mesh for it. vasp-predeform-mesh is not installed on eX3: copy the
+# run's pv/ to the workstation, and the predeformed mesh h5 and its tagged mesh (.xdmf, .h5, _tags.json)
+# back. The main run then starts from the predeformed mesh, which the mean load inflates back to about the
+# imaged geometry, only roughly: on 100k to within 34% of the inflation at worst and 10% in the mean over
+# the FSI wall (docs/vasp-integration/06-predeformation.md):
+#   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
 #       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
-# vasp-predeform-mesh is not installed on eX3: copy the export to the workstation, and the predeformed
-# mesh h5 and its tagged mesh (.xdmf, .h5, _tags.json) back.
 #
 # With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
 # (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the

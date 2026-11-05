@@ -281,4 +281,8 @@ status=0
 srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
 
 python -u -c "$PLOT"
+# A login shell (bash -l) runs ~/.bash_logout at `exit`. On eX3 that runs clear_console when SHLVL is 1,
+# as in jobs submitted over a non-interactive ssh, and it fails without a terminal: under set -e that
+# made the job exit with 1 after a successful run.
+set +e
 exit $status

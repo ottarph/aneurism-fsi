@@ -23,7 +23,9 @@ the real part has the time mean 1, and VaSP scales it by a mean value:
   docs/vasp-integration/measurement-caveats.md.
 
 **Ramps.** VaSP multiplies the inflow by 1/2 - cos(pi t / 0.25) / 2 for t < 0.25 s, and the pressure by the
-same ramp over [0, 0.2] s.
+same ramp over [0, 0.2] s. Its pre-deformation (``predeform.py``) has the same ramps over [0, 0.2] s for a steady
+inflow and over [0.2, 0.9] s for a steady pressure, the time mean of P(t) over a cycle
+(``FourierPressure.cycle_mean``).
 
 **Womersley profile.** Fully developed pulsatile flow in a straight circular pipe of radius R, for a flow
 rate Q(t) = Re sum_n Q_n exp(i n omega t), has the axial velocity
@@ -74,6 +76,17 @@ def cosine_ramp(t, t_end, t_start=0.0):
     return 0.5 - 0.5 * np.cos(np.pi * (t - t_start) / (t_end - t_start))
 
 
+def linear_ramp(t, t_end, t_start=0.0):
+    """The linear ramp of the steady set-up: 0 before ``t_start``, (t - t_start) / (t_end - t_start) up to
+    ``t_end``, and 1 after. With ``t_start=0`` it is min(t / t_end, 1) for t >= 0, to the last bit. With
+    ``t_end=None``, no ramp: 1."""
+    if t_end is None or t >= t_end:
+        return 1.0
+    if t < t_start:
+        return 0.0
+    return (t - t_start) / (t_end - t_start)
+
+
 class FourierPressure:
     """VaSP's interface pressure P(t) = ramp(t) P_mean |sum_n C_n exp(i n omega t)|, with its cosine ramp
     over [0, ``t_ramp``]."""
@@ -87,6 +100,14 @@ class FourierPressure:
 
     def __call__(self, t):
         return self.ramp(t) * self.P_mean * float(np.abs(fourier_series(self.coefficients, self.period, t)))
+
+    def cycle_mean(self, num_samples=4096):
+        """The time mean over one cycle of P_mean |sum_n C_n exp(i n omega t)|, without the ramp: the steady
+        pressure of VaSP's pre-deformation (``P_final`` of ``predeform.py``). The rule of ``num_samples``
+        equally spaced points is exact for a trigonometric polynomial of degree below ``num_samples``, and
+        converges as fast as the Fourier coefficients of the modulus decay."""
+        t = np.arange(num_samples) * (self.period / num_samples)
+        return self.P_mean * float(np.abs(fourier_series(self.coefficients, self.period, t)).mean())
 
 
 class WomersleyProfile:

@@ -41,7 +41,7 @@ from aneurysm_qoi import (
     append_row,
 )
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
-from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, read_fourier_coefficients
+from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
 DEFAULT_SOLVER_OPTIONS = {
@@ -216,6 +216,8 @@ def solve(
     t_ramp_u=0.05,
     p_in_max=5333.0,  # (40 mmHg)
     t_ramp_p=0.05,
+    t_start_p=0.0,
+    ramp_shape="linear",
     absolute_theta_shift=None,
     relative_theta_shift=None,
     checkpoint_dir=None,
@@ -243,6 +245,8 @@ def solve(
     P_mean=11200.0,
     T_cycle=0.951,
     womersley_nu=3.5e-3,  # VaSP's value: its dynamic viscosity mu_f, see pulsatile_bcs.py
+    log_steady_state=False,
+    steady_state_window=10,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -299,15 +303,43 @@ def solve(
     VaSP's aneurysm problem also has ``rho_f=1000``, ``nu_f=3.5e-6`` and a fixed theta = 0.501, which is
     ``absolute_theta_shift=0.001``. jobs/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
     the steady set-up.
+
+    VaSP's pre-deformation (VaSP v1.1, ``src/vasp/simulations/predeform.py``, sub-project 06) inflates the
+    imaged mesh to the steady state of a mean load, whose last displacement ``vasp-predeform-mesh`` then
+    subtracts from the mesh. Its loads are steady ones with other ramps, and, in place of its own defaults,
+    the means of the pulsatile data above:
+
+    - ``ramp_shape="cosine"``: the steady inflow and pressure are ramped by VaSP's cosine ramp, the inflow over
+      [0, ``t_ramp_u``] and the pressure over [``t_start_p``, ``t_ramp_p``] (VaSP: [0, 0.2] s and
+      [0.2, 0.9] s), in place of the linear ramps of the default ``ramp_shape="linear"``, which also start
+      at ``t_start_p`` for the pressure, by default 0.
+    - ``U_in=None``: the parabolic inflow carries the flux ``Q_mean``, U_in = Q_mean / A for the inlet area A.
+    - ``interface_pressure="fourier_mean"``: a steady interface pressure, the time mean over a cycle of that of
+      ``interface_pressure="fourier"`` (``FourierPressure.cycle_mean``, about 1.011 ``P_mean``), in place
+      of ``p_in_max``.
+    - theta = 1, backward Euler, is ``absolute_theta_shift=0.5``.
+
+    With ``log_steady_state``, every step prints max |u_s| and max |u_s - u_s_old| over the solid nodes, and
+    the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
+    jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
     """
     if inflow not in ("parabolic", "womersley"):
         raise ValueError(f"inflow must be 'parabolic' or 'womersley', not {inflow!r}")
-    if interface_pressure not in ("constant", "fourier"):
-        raise ValueError(f"interface_pressure must be 'constant' or 'fourier', not {interface_pressure!r}")
+    if interface_pressure not in ("constant", "fourier", "fourier_mean"):
+        raise ValueError(
+            f"interface_pressure must be 'constant', 'fourier' or 'fourier_mean', not {interface_pressure!r}"
+        )
+    if ramp_shape not in ("linear", "cosine"):
+        raise ValueError(f"ramp_shape must be 'linear' or 'cosine', not {ramp_shape!r}")
     if inflow == "womersley" and flow_coefficients_path is None:
         raise ValueError("inflow='womersley' needs flow_coefficients_path, VaSP's FC_MCA_10")
-    if interface_pressure == "fourier" and pressure_coefficients_path is None:
-        raise ValueError("interface_pressure='fourier' needs pressure_coefficients_path, VaSP's FC_Pressure")
+    if interface_pressure in ("fourier", "fourier_mean") and pressure_coefficients_path is None:
+        raise ValueError(
+            f"interface_pressure={interface_pressure!r} needs pressure_coefficients_path, VaSP's FC_Pressure"
+        )
+    if interface_pressure == "fourier" and t_start_p != 0.0:
+        raise ValueError("interface_pressure='fourier' ramps from t = 0, so t_start_p must be 0")
+    steady_ramp = cosine_ramp if ramp_shape == "cosine" else linear_ramp
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
     if max_quadrature_degree is None:
@@ -586,6 +618,8 @@ def solve(
         return -n_bar[:, None] * np.maximum(1.0 - r_squared / inlet_radius**2, 0.0)
 
     if inflow == "parabolic":
+        if U_in is None:
+            U_in = Q_mean / inlet_area
         # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
         # to 0 by the no-slip condition, is U_in times the inlet area.
         inflow_profile = dolfinx.fem.Function(V)
@@ -619,6 +653,14 @@ def solve(
             read_fourier_coefficients(pressure_coefficients_path), T_cycle, P_mean, t_ramp_p
         )
         PETSc.Sys.Print(f"Fourier interface pressure: mean coefficient P_mean = {P_mean} Pa, ramp over {t_ramp_p} s")
+    elif interface_pressure == "fourier_mean":
+        # Only the time mean of the series over a cycle is used, so its period does not matter
+        pressure_coefficients = read_fourier_coefficients(pressure_coefficients_path)
+        p_in_max = FourierPressure(pressure_coefficients, T_cycle, P_mean, None).cycle_mean()
+        PETSc.Sys.Print(
+            f"Steady interface pressure {p_in_max:.6g} Pa, the cycle mean of that of P_mean = {P_mean} Pa and "
+            f"{pressure_coefficients_path}"
+        )
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -1028,7 +1070,8 @@ def solve(
             "T": T, "dt": dt_val, "cardiac_cycle": T_cycle if pulsatile else T, "mesh_path": mesh_path,
             "rho_f": float(rho_f.value), "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value),
             "mu_s": float(mu_s.value), "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u,
-            "p_in_max": p_in_max, "t_ramp_p": t_ramp_p, "theta": theta_val, "inlet_area": inlet_area,
+            "p_in_max": p_in_max, "t_ramp_p": t_ramp_p, "t_start_p": t_start_p, "ramp_shape": ramp_shape,
+            "theta": theta_val, "inlet_area": inlet_area,
             "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius], "outlet_tags": outlet_tags,
             "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
             "num_ranks": comm.size, "inflow": inflow, "interface_pressure": interface_pressure,
@@ -1039,6 +1082,10 @@ def solve(
                 "flow_coefficients_path": flow_coefficients_path,
                 "pressure_coefficients_path": pressure_coefficients_path,
             })
+        elif interface_pressure == "fourier_mean":
+            parameters.update(
+                {"Q_mean": Q_mean, "P_mean": P_mean, "pressure_coefficients_path": pressure_coefficients_path}
+            )
         if comm.rank == 0:
             print(format_parameters(parameters), flush=True)
         solver.setMonitor(NewtonPrinter(comm))
@@ -1056,6 +1103,17 @@ def solve(
     PETSc.Sys.Print()
     mesh.comm.barrier()
 
+    # The steady state of the solid (log_steady_state): max |u_s| over its owned nodes, and u_s at
+    # steady_state_window steps before the end, to compare the last step with
+    num_owned_u_s = U_s.dofmap.index_map.size_local * block_size_u
+
+    def max_solid_node_norm(values):
+        local = np.linalg.norm(values[:num_owned_u_s].reshape(-1, block_size_u), axis=1).max(initial=0.0)
+        return comm.allreduce(local, op=MPI.MAX)
+
+    window_start_step = num_steps - steady_state_window
+    u_s_window_start = u_s.x.array.copy() if log_steady_state and step == window_start_step else None
+
     # Decimals of t in the step print: those of dt, so that every step shows a different time
     t_decimals = len(np.format_float_positional(dt_val, trim="-").partition(".")[2])
 
@@ -1069,15 +1127,13 @@ def solve(
         t = t0 + (step + 1) * dt_val
 
         if inflow == "parabolic":
-            inflow_bc_func.x.array[:] = inflow_profile.x.array * (
-                1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0)
-            )
+            inflow_bc_func.x.array[:] = inflow_profile.x.array * steady_ramp(t, t_ramp_u)
         else:
             inflow_bc_func.x.array.reshape(-1, V.dofmap.index_map_bs)[inflow_bc_dofs] = cosine_ramp(
                 t, t_ramp_u
             ) * womersley.velocity(womersley_modes, t)
-        if interface_pressure == "constant":
-            ramp_p = 1.0 if t_ramp_p is None else min(t / t_ramp_p, 1.0)
+        if interface_pressure in ("constant", "fourier_mean"):
+            ramp_p = steady_ramp(t, t_ramp_p, t_start_p)
             p_in.value = p_in_max * ramp_p
         else:
             ramp_p = fourier_pressure.ramp(t)
@@ -1109,6 +1165,15 @@ def solve(
             sys.stdout.flush()
 
         step += 1
+        if log_steady_state:
+            max_u_s = max_solid_node_norm(u_s.x.array)
+            max_change = max_solid_node_norm(u_s.x.array - u_s_old.x.array)
+            PETSc.Sys.Print(
+                f"  steady state: max |u_s| = {max_u_s:.6e} m, max |u_s - u_s_old| = {max_change:.6e} m "
+                f"({max_change / max_u_s if max_u_s > 0 else np.nan:.3e} of max |u_s|)"
+            )
+            if step == window_start_step:
+                u_s_window_start = u_s.x.array.copy()
         if vasp_log and step % vasp_log_every == 0:
             vasp_log_start = timer()
             displacement.gather()  # u, for the minimum Jacobian
@@ -1121,6 +1186,21 @@ def solve(
             checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
+    if log_steady_state:
+        if u_s_window_start is None:
+            PETSc.Sys.Print(
+                f"\nSteady state: no change over the last {steady_state_window} steps, which this run (from step "
+                f"{first_step} to {num_steps}) does not cover"
+            )
+        else:
+            max_u_s = max_solid_node_norm(u_s.x.array)
+            change = max_solid_node_norm(u_s.x.array - u_s_window_start)
+            t_window = t0 + window_start_step * dt_val
+            PETSc.Sys.Print(
+                f"\nSteady state: max |u_s(t = {t:.{t_decimals}f}) - u_s(t = {t_window:.{t_decimals}f})| = "
+                f"{change:.6e} m over the last {steady_state_window} steps, "
+                f"{change / max_u_s if max_u_s > 0 else np.nan:.3e} of max |u_s| = {max_u_s:.6e} m"
+            )
     if gamma_reassemble is None:
         reuse_description = "none, reassembled in every Newton iteration"
     else:

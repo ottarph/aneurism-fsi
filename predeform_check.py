@@ -29,6 +29,15 @@ prints the distance between the inflated predeformed mesh, x_pre + u_2, and the 
 vertices of the FSI wall (the legacy interface, 22, inside the FSI sphere, as boundary_tags.py splits it),
 the moving outer wall, and all solid vertices: its maximum and mean, also relative to max |u_1| of the first
 inflation, which is the error of not predeforming at all.
+
+**Volume between the imaged and the predeformed wall** (sub-project 08):
+
+    python predeform_check.py volume meshes/final_mesh_200k.h5 <predeformed>.h5 [--fsi-region x y z r]
+
+prints the integral of (x_pre - x) . N over the FSI wall of the imaged mesh, with N out of the fluid, to first
+order as the QoI ``dV`` of aneurysm_qoi.py integrates u_f . N. Added to ``dV`` of a run on the predeformed mesh,
+it gives the volume change of the sac relative to the imaged mesh, which a run on the imaged mesh measures
+directly.
 """
 
 import argparse
@@ -132,6 +141,40 @@ def inverse(original_path, predeformed_path, second, first, fsi_region):
         )
 
 
+def fsi_facets_out_of_fluid(x, cells, domains, facets, values, fsi_region):
+    """The FSI facets of a legacy mesh (interface facets with the midpoint in the sphere), each ordered so that
+    its normal (b - a) x (c - a) points out of the fluid cell next to it."""
+    center, radius = np.asarray(fsi_region[:3]), fsi_region[3]
+    fsi = facets[(values == INTERFACE_ID) & (np.linalg.norm(x[facets].mean(axis=1) - center, axis=1) <= radius)]
+    fluid = cells[domains == FLUID_ID]
+    # Every face of a fluid cell, with the vertex opposite to it
+    faces = np.concatenate([fluid[:, [1, 2, 3]], fluid[:, [0, 2, 3]], fluid[:, [0, 1, 3]], fluid[:, [0, 1, 2]]])
+    opposite = np.concatenate([fluid[:, 0], fluid[:, 1], fluid[:, 2], fluid[:, 3]])
+    keys = {tuple(face): k for k, face in enumerate(np.sort(faces, axis=1))}
+    try:
+        rows = np.array([keys[tuple(facet)] for facet in np.sort(fsi, axis=1)])
+    except KeyError as missing:
+        raise ValueError(f"FSI facet {missing} has no fluid cell next to it") from None
+    a, b, c = (x[fsi[:, i]] for i in range(3))
+    outward = np.einsum("ij,ij->i", np.cross(b - a, c - a), a - x[opposite[rows]]) > 0
+    return np.where(outward[:, None], fsi, fsi[:, [0, 2, 1]])
+
+
+def volume_shift(original_path, predeformed_path, fsi_region):
+    """The integral of (x_pre - x) . N over the FSI wall of the imaged mesh, N out of the fluid: the vertex
+    shift is linear on each facet, so its integral is the area times the mean of the three vertices."""
+    x, cells, domains = read_mesh(original_path)
+    x_pre, _, _ = read_mesh(predeformed_path)
+    with h5py.File(original_path, "r") as f:
+        facets = f["boundaries/topology"][:].astype(np.int64)
+        values = f["boundaries/values"][:]
+    fsi = fsi_facets_out_of_fluid(x, cells, domains, facets, values, fsi_region)
+    a, b, c = (x[fsi[:, i]] for i in range(3))
+    area_normal = 0.5 * np.cross(b - a, c - a)  # area times the unit normal
+    shift = (x_pre - x)[fsi].mean(axis=1)
+    return float(np.einsum("ij,ij->", shift, area_normal)), float(np.linalg.norm(area_normal, axis=1).sum())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -145,7 +188,15 @@ def main():
     i.add_argument("--first", required=True, help="save_deg=1 export of the inflation of the imaged mesh")
     i.add_argument("--fsi-region", type=float, nargs=4, metavar=("X", "Y", "Z", "R"))
     i.add_argument("--tagged-mesh", help="tagged XDMF mesh whose _tags.json gives the FSI sphere")
+    v = sub.add_parser("volume", help="volume between the FSI walls of the imaged and the predeformed mesh")
+    v.add_argument("original")
+    v.add_argument("predeformed")
+    v.add_argument("--fsi-region", type=float, nargs=4, metavar=("X", "Y", "Z", "R"))
     args = parser.parse_args()
+    if args.command == "volume":
+        shift, area = volume_shift(args.original, args.predeformed, args.fsi_region or FSI_REGION)
+        print(f"FSI wall of {area * 1e6:.4f} mm^2: integral of (x_pre - x) . N = {shift:.6e} m^3")
+        return
     if args.command == "quality":
         sys.exit(0 if quality(args.original, args.predeformed) else 1)
     fsi_region = args.fsi_region

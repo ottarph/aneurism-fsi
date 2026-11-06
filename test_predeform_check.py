@@ -10,7 +10,15 @@ import h5py
 import numpy as np
 import pytest
 
-from predeform_check import INTERFACE_ID, inverse, mean_ratio_quality, quality, signed_volumes, wall_vertices
+from predeform_check import (
+    INTERFACE_ID,
+    inverse,
+    mean_ratio_quality,
+    quality,
+    signed_volumes,
+    volume_shift,
+    wall_vertices,
+)
 from test_vasp_export import write_legacy_mesh
 
 
@@ -97,3 +105,26 @@ def test_inverse(tmp_path, mesh, capsys):
     line = next(s for s in capsys.readouterr().out.splitlines() if s.startswith("solid"))
     max_u = np.linalg.norm(u_1, axis=1).max()
     assert f"max {0.1 * max_u:.4e} m" in line
+
+
+def test_volume_shift(tmp_path):
+    """The unit cube with n = 2: fluid for x < 1/2, and the plane x = 1/2 as the FSI wall (area 1, N = +x).
+    Moving every vertex by (e, 0, 0) shifts the wall by e out of the fluid; a shear along the wall does not."""
+    path = tmp_path / "mesh.h5"
+    write_legacy_mesh(path, n=2)
+    with h5py.File(path, "r+") as f:
+        cells, x = f["mesh/topology"][:], f["mesh/coordinates"][:]
+        faces = np.concatenate([cells[:, [0, 1, 2]], cells[:, [0, 1, 3]], cells[:, [0, 2, 3]], cells[:, [1, 2, 3]]])
+        faces = np.unique(np.sort(faces, axis=1), axis=0)
+        on_plane = np.all(np.isclose(x[faces, 0], 0.5), axis=1)
+        f["boundaries/topology"] = faces
+        f["boundaries/values"] = np.where(on_plane, INTERFACE_ID, 0).astype(np.uint64)
+    region = (0.5, 0.5, 0.5, 2.0)
+    shifted = tmp_path / "shifted_predeformed.h5"
+    moved_copy(path, shifted, lambda x: np.column_stack([np.full(len(x), -0.01), 0 * x[:, 1], 0 * x[:, 2]]))
+    shift, area = volume_shift(path, shifted, region)
+    assert area == pytest.approx(1.0)
+    assert shift == pytest.approx(-0.01)
+    sheared = tmp_path / "sheared_predeformed.h5"
+    moved_copy(path, sheared, lambda x: np.column_stack([0 * x[:, 0], 0.05 * x[:, 2], 0.02 * x[:, 1]]))
+    assert volume_shift(path, sheared, region)[0] == pytest.approx(0.0, abs=1e-15)

@@ -5,7 +5,8 @@
 import numpy as np
 import pytest
 
-from qoi_compare import compare, newton_stats, read_qoi
+from aneurysm_qoi import DOME_NORMAL, DOME_POINT
+from qoi_compare import compare, dome_offset, newton_stats, read_qoi
 
 NAMES = ("t", "F_x", "F_y", "F_z", "p_mean", "wss_mean", "wss_max", "u_x", "u_y", "u_z", "u_n", "dV")
 
@@ -51,3 +52,10 @@ def test_newton_stats(tmp_path):
     path = tmp_path / "run_newton.txt"
     np.savetxt(path, np.array(rows, dtype=float), header="t it assembled")
     assert newton_stats(path, (0.1, 0.2)) == (2, 1.5, 2, 1)
+
+
+def test_dome_offset():
+    assert dome_offset(DOME_POINT) == 0.0
+    assert dome_offset(DOME_POINT + 1e-4 * DOME_NORMAL) == pytest.approx(1e-4)
+    tangent = np.cross(DOME_NORMAL, [1.0, 0.0, 0.0])
+    assert dome_offset(DOME_POINT + 1e-4 * tangent) == pytest.approx(0.0, abs=1e-15)

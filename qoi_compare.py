@@ -15,6 +15,13 @@ window, and against the reference run:
   are interpolated linearly in time onto them);
 - ``mean diff``: (mean q - mean q_ref) / mean |q_ref|, the difference of the time means.
 
+Runs on different reference meshes (the imaged mesh and a predeformed one) measure the displacements from
+different configurations. ``--dome-node LABEL=X,Y,Z`` adds (node - DOME_POINT) . DOME_NORMAL (aneurysm_qoi.py) to
+``u_n`` of that run, with the dome node its log prints, so that ``u_n`` becomes the normal position of the dome
+relative to the dome point. ``--shift LABEL:QOI=VALUE`` adds a constant to a QoI, e.g. to ``dV`` the volume
+between the imaged and the predeformed wall from ``predeform_check.py volume``, so that ``dV`` becomes the volume
+change relative to the imaged mesh.
+
 With ``--newton``, also the Newton iterations per step and the Jacobian assemblies over the window, from
 ``<qoi>_newton.txt`` next to each QoI file. With ``--plot``, the QoIs of every run over the window in one figure.
 """
@@ -65,6 +72,13 @@ def compare(runs, reference, window, qois=QOIS):
     return result
 
 
+def dome_offset(node):
+    """(node - DOME_POINT) . DOME_NORMAL: the normal position of a dome node relative to the dome point."""
+    from aneurysm_qoi import DOME_NORMAL, DOME_POINT
+
+    return float((np.asarray(node) - DOME_POINT) @ DOME_NORMAL)
+
+
 def newton_stats(path, window):
     """Newton iterations per step, the largest, and the Jacobian assemblies, of the steps in the window."""
     # Columns t, it, assembled (1 if the Jacobian of the step to this iterate was assembled anew), ...
@@ -82,9 +96,18 @@ def main():
     parser.add_argument("--reference", help="label of the reference run (default: the first)")
     parser.add_argument("--plot", help="write a figure of the QoIs over the window to this file")
     parser.add_argument("--newton", action="store_true", help="also the Newton statistics")
+    parser.add_argument("--dome-node", action="append", default=[], metavar="LABEL=X,Y,Z")
+    parser.add_argument("--shift", action="append", default=[], metavar="LABEL:QOI=VALUE")
     args = parser.parse_args()
     paths = dict(run.split("=", 1) for run in args.runs)
     runs = {label: read_qoi(path) for label, path in paths.items()}
+    for item in args.dome_node:
+        label, node = item.split("=", 1)
+        runs[label]["u_n"] = runs[label]["u_n"] + dome_offset([float(c) for c in node.split(",")])
+    for item in args.shift:
+        target, value = item.split("=", 1)
+        label, q = target.split(":", 1)
+        runs[label][q] = runs[label][q] + float(value)
     reference = args.reference or next(iter(runs))
     result = compare(runs, reference, args.window)
     print(f"Window [{args.window[0]}, {args.window[1]}], reference {reference}")

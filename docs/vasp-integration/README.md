@@ -64,6 +64,7 @@ vasp-predeform-mesh                                                  │ VTX (BP
 | 04 | [VaSP-compatible run log](04-log-format.md) | `aneurismFSI.py` (time loop, Newton monitor) | 01 (same file) |
 | 05 | [Pulsatile boundary conditions as in VaSP](05-pulsatile-bcs.md) | `aneurismFSI.py` (BCs), new BC module | 01, 04 (same file) |
 | 06 | [Pre-deformation with our solver](06-predeformation.md) | `aneurismFSI.py` (θ, ramps), `vasp_export.py` (`save_deg=1`), `jobs/aneurismFSI.sh` | 01–05 |
+| 07 | [Iterated pre-deformation](07-iterative-predeformation.md) | new `predeform_iterate.py`, `jobs/predeform_iterate.sh`, a new test file | 06 |
 
 There are two tracks that can run in parallel:
 

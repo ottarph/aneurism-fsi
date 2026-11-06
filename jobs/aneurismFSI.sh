@@ -48,7 +48,10 @@
 # run's pv/ to the workstation, and the predeformed mesh h5 and its tagged mesh (.xdmf, .h5, _tags.json)
 # back. The main run then starts from the predeformed mesh, which the mean load inflates back to about the
 # imaged geometry, only roughly: on 100k to within 34% of the inflation at worst and 10% in the mean over
-# the FSI wall (docs/vasp-integration/06-predeformation.md):
+# the FSI wall (docs/vasp-integration/06-predeformation.md). A second step, from the inflation of that mesh,
+# gets to 28% and 7.5% (jobs/predeform_iterate.sh, docs/vasp-integration/07-iterative-predeformation.md).
+# That loop writes X_2 and its tagged mesh to $RUNS/<RUN_PREFIX>_iterations/it2/, not to new_meshes/; set
+# MESH to the tagged mesh there, or copy it to new_meshes/ as below:
 #   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
 #       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
 #

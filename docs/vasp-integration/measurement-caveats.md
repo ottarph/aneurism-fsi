@@ -207,6 +207,7 @@ displacement from the mesh coordinates.
       predeformed mesh is up to 0.25 mm from the imaged one, 34% of the 0.72 mm of the first inflation, and
       75 µm (10%) in the mean. The predeformed sac inflates only about half as far in its middle and
       further elsewhere (see 06-predeformation.md, Outcome).
+      07 iterates the correction; see item 22.
 20. **The ramps of the inflation are 1 at their start time.**
     - **VaSP:** `VelInPara.update` and `InnerP.update` in `predeform.py` take the ramp factor 0 for
       t < t_start, the cosine for t_start < t < t_end, and 1 otherwise. So at t = t_start exactly, the
@@ -225,3 +226,17 @@ displacement from the mesh coordinates.
       no-slip, while the outer facets next to it stayed free.
     - **What we do:** the same: make_tagged_mesh.py splits the predeformed mesh by its own midpoints. The
       inflation of the predeformed mesh in 06 (item 19) runs on that split, as the main run does.
+      Iterating the pre-deformation (item 22) makes the same facet flip sides with period 2: when it is
+      no-slip, its vertices are clamped in that inflation, so the next update puts them back inside.
+22. **Iterating the pre-deformation helps once, then stalls (sub-project 07).**
+    - **VaSP:** one step, X_1 = x − u(x) (item 19).
+    - **Why that may not be the intent:** the zero-pressure geometry is the fixed point X + u(X) = x. The
+      backward-displacement iteration X_{k+1} = x − u(X_k), whose first step is VaSP's, should approach it.
+    - **Effect, on 100k:** the second step, X_2, lowers the error of X_1 over the FSI wall from 0.342 to 0.283
+      max |u_0| at the worst point, and from 0.105 to 0.075 in the mean, with better fluid cells. After that
+      the iteration stalls: 0.277 and 0.069 for X_3, then 0.315 and 0.066 for X_4. Near the dome the
+      inflated position hardly depends on the reference, so X_k drifts inward by about 0.2 mm per step there
+      and the fluid cells degrade. Under-relaxation (ω = 0.5) slows the drift but gains nothing.
+    - **What we do:** recommend X_2, two steps, for the main run (07-iterative-predeformation.md). That is a
+      deviation from VaSP's single step: the main run then starts from a different geometry than VaSP's
+      pipeline gives it, closer to the zero-pressure geometry but still not at it.

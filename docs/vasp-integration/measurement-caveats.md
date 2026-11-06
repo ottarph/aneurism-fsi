@@ -259,3 +259,40 @@ displacement from the mesh coordinates.
         and coefficient file are named after.
     - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
       generator's value, as the scale VaSP's pipeline itself computes for this geometry.
+
+## Mesh generation (`vasp-generate-mesh`, `vasp-generate-solid-probe`, sub-project 08)
+
+24. **"No smoothing" still smooths the whole surface.**
+    - **VaSP:** with flow extensions (the default), `run_pre_processing` passes the extended surface through
+      `vmtk_smooth_surface(surface_extended, "laplace", iterations=200)` (morphman's default relaxation of
+      0.01). It does so for every `--smoothing-method`, `no_smooth` included. The smoothing acts on the whole
+      surface, not only on the extensions.
+    - **Why that may not be the intent:** `no_smooth` is documented as leaving the surface as it is, and
+      the extensions are the only new geometry. Laplacian smoothing shrinks a curved surface.
+    - **Effect on our surface** (`mesh_check.py`, FSI wall inside the sphere): the lumen of all three 08
+      meshes lies 37–38 µm inside the segmented surface in the mean (median 41 µm, 5th percentile 79 µm
+      inside), up to 0.10 mm away. It is the same at every resolution, so it comes from the smoothing, not
+      from the remeshing. The colleague's meshes (`final_mesh_*`) lie 5–9 µm from the same surface in the
+      mean. The sac is about 3% smaller in area inside the sphere (220–222 mm² against 227–228 mm²).
+    - **What we do:** keep VaSP's meshes as they are.
+25. **The solid probes are drawn from a box, not from the FSI region.**
+    - **VaSP:** `vasp-generate-solid-probe --fsi-region x_min x_max y_min y_max z_min z_max` takes 50 solid
+      vertices at random from the box, with no seed. `aneurysm.py`'s FSI region is a sphere, so we pass its
+      bounding box.
+    - **Why that may not be the intent:** the probes are meant to watch the moving wall. The corners of the
+      box hold clamped wall outside the sphere, and the draw changes from one call to the next.
+    - **Effect:** 20, 29 and 14 of the 50 probes of the 200k, 400k and 800k meshes lie outside the sphere,
+      where the wall is clamped and the displacement is 0. The probes differ between the meshes.
+    - **What we do:** the same call, with numpy's seed 0 so that it can be repeated
+      (`jobs/vasp_generate_meshes.sh`).
+26. **The mean flow rate uses the area of the surface, not of the mesh.**
+    - **VaSP:** `mean_flow_rate` = 0.31 m/s × `inlet_area` (item 23), where `inlet_area` is measured on the
+      cap of the surface before meshing, in its units (mm², so `mean_flow_rate` is in units of 1e-6 m³/s).
+      `--scale-factor-h5` scales only the mesh, not `_info.json` or the fluid probes. After meshing,
+      `check_flatten_boundary` moves the nodes of each opening into a plane.
+    - **Effect:** the discrete inlet is 1.7%, 0.7% and 0.1% smaller than `inlet_area` on the 200k, 400k
+      and 800k meshes (11.34, 11.45 and 11.52 mm² against 11.53 mm²). The order of the outlet ids also
+      changes between the meshes (VMTK's order), so `OUTLET_1` is the MCA on 200k and the ACA on 400k and
+      800k. No QoI depends on it.
+    - **What we do:** the generator's scale `qg` is VaSP's own number, 0.31 × 11.533e-6 = 3.5753e-6 m³/s,
+      for all three meshes.

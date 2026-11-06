@@ -247,6 +247,7 @@ def solve(
     womersley_nu=3.5e-3,  # VaSP's value: its dynamic viscosity mu_f, see pulsatile_bcs.py
     log_steady_state=False,
     steady_state_window=10,
+    interface_load="dead",
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -322,7 +323,14 @@ def solve(
     With ``log_steady_state``, every step prints max |u_s| and max |u_s - u_s_old| over the solid nodes, and
     the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
     jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
+
+    The interface pressure is a dead load, ``interface_load="dead"``, the default: the force p N dA on the
+    reference area, as in VaSP's code (measurement-caveats.md, item 14). ``interface_load="follower"`` puts it
+    on the deformed area instead, p J F^-T N dA with F = I + grad u_s, as a fluid pressure acts (sub-project 09,
+    inverse_predeform.py).
     """
+    if interface_load not in ("dead", "follower"):
+        raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
     if inflow not in ("parabolic", "womersley"):
         raise ValueError(f"inflow must be 'parabolic' or 'womersley', not {inflow!r}")
     if interface_pressure not in ("constant", "fourier", "fourier_mean"):
@@ -774,8 +782,13 @@ def solve(
     residual += theta * A_E_solid(u_s_condensed)
     residual += (1.0 - theta) * A_E_solid(u_s_old)
 
-    # Pressure load driving solid
-    residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    # Pressure load driving solid: on the reference normal (a dead load, the default), or on the deformed one
+    PETSc.Sys.Print(f"Interface pressure as a {interface_load} load")
+    if interface_load == "dead":
+        residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    else:
+        F_s = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_s_condensed)
+        residual += p_in * ufl.inner(ufl.det(F_s) * ufl.inv(F_s).T * ufl.FacetNormal(mesh), dv) * ds_fsi_solid
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -1076,6 +1089,8 @@ def solve(
             "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
             "num_ranks": comm.size, "inflow": inflow, "interface_pressure": interface_pressure,
         }
+        if interface_load != "dead":
+            parameters["interface_load"] = interface_load
         if pulsatile:
             parameters.update({
                 "T_cycle": T_cycle, "Q_mean": Q_mean, "P_mean": P_mean, "womersley_nu": womersley_nu,

@@ -201,6 +201,9 @@ $VASP_ARGS
         ;;
 esac
 RESTART=${RESTART:-False}
+# The interface pressure on the reference area (dead, as VaSP's code) or on the deformed one (follower,
+# sub-project 09)
+INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
 VASP_LOG=${VASP_LOG:-True}
 VASP_LOG_EVERY=${VASP_LOG_EVERY:-1}
 # A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
@@ -293,6 +296,7 @@ $BCS_ARGS
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
     vasp_log=$VASP_LOG,
     vasp_log_every=$VASP_LOG_EVERY,
+    interface_load="$INTERFACE_LOAD",
 )
 EOF
 )

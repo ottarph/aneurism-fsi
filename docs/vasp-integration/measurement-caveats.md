@@ -240,3 +240,22 @@ displacement from the mesh coordinates.
     - **What we do:** recommend X_2, two steps, for the main run (07-iterative-predeformation.md). That is a
       deviation from VaSP's single step: the main run then starts from a different geometry than VaSP's
       pipeline gives it, closer to the zero-pressure geometry but still not at it.
+
+## Flow scale (`aneurysm.py`, `vasp-generate-mesh`, sub-project 08)
+
+23. **The mean flow rate is a fixed number, not the one the mesh generator computes.**
+    - **VaSP:** `aneurysm.py` scales the waveform by `Q_mean = 1.25e-6` m³/s for any mesh
+      (`offset_stenosis.py` uses 2.5e-6). Neither the code nor the docs give a source for the value. The
+      docs say the waveform comes from the internal carotid arteries of older adults (Hoi et al. 2010),
+      although its file is named `FC_MCA_10`.
+    - **The mesh generator** writes its own value to `<mesh>_info.json`: `mean_flow_rate` = flow-rate
+      factor × inlet area, with VaSP's default factor of 0.31 m/s (VaMPy's default is 0.27). The reader in
+      `simulation_common.load_mesh_info` exists, but no simulation problem in v1.1 calls it, so the value
+      is never used. The docs give no source for the factor either.
+    - **Effect on our ICA inlet** (A ≈ 1.03e-5 m², diameter 3.6 mm):
+      - `Q_mean` = 1.25e-6 m³/s is a mean velocity of 0.12 m/s, and a mean Reynolds number of about 125.
+      - The generator's 0.31 m/s × A ≈ 3.2e-6 m³/s is 2.6 times that, a mean Reynolds number of about 320.
+      - 1.25e-6 m³/s looks like a value meant for a smaller vessel, such as the MCA that VaSP's example
+        and coefficient file are named after.
+    - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
+      generator's value, as the scale VaSP's pipeline itself computes for this geometry.

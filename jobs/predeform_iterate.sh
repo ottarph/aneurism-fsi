@@ -102,8 +102,14 @@ for ((k = START; k < START + N_ITER; k++)); do
     run=${RUN_PREFIX}_it$k
     # A finished inflation is not run again; an unfinished one stops the loop, since its run directory exists
     if ! grep -q "Steady state" "$dir/inflation.txt" 2>/dev/null; then
-        BCS=predeform MESH=$tagged RUN_NAME=$run REPO=$REPO RUNS=$RUNS \
-            bash "$REPO/jobs/aneurismFSI.sh" > "$dir/inflation.txt" 2>&1
+        if ! BCS=predeform MESH=$tagged RUN_NAME=$run REPO=$REPO RUNS=$RUNS \
+            bash "$REPO/jobs/aneurismFSI.sh" > "$dir/inflation.txt" 2>&1; then
+            # On 100k, the Jacobian reuse failed once at t = 0.85 (iteration 4 with OMEGA=0.5), with either
+            # solver; rerun with GAMMA_REASSEMBLE=None, or from a checkpoint with INITIAL_STATE_RUN, worked
+            echo "The inflation of X_$k failed; see $dir/inflation.txt:" >&2
+            grep -m 1 "RuntimeError\|exists; set" "$dir/inflation.txt" >&2 || tail -3 "$dir/inflation.txt" >&2
+            exit 1
+        fi
     fi
     grep "Steady state\|Elapsed time\|Jacobian assemblies" "$dir/inflation.txt" || true
     python -u vasp_export.py "$RUNS/$run" "$mesh" "$dir/vasp" --save-deg 1

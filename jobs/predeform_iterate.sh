@@ -14,11 +14,15 @@
 # mesh (_info.json and the probes), so that make_tagged_mesh.py and VaSP read them for it as for the
 # output of vasp-predeform-mesh. Its residual is printed in iteration k, after the inflation of X_k.
 #
-#   sbatch -p xeonmaxq --exclusive --export=ALL,SOLVER=mumps_on_solid,N_ITER=3,\
+#   SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' sbatch -p xeonmaxq --exclusive \
+#       --export=ALL,SOLVER=mumps_on_solid,N_ITER=3,\
 #       IMAGED=/home/hellanottar/code/aneurism-fsi/meshes/final_mesh_200k.h5,\
 #       IMAGED_TAGGED=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
 #       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_PREFIX=predeform_200k \
-#       -t 0-06:00:00 jobs/predeform_iterate.sh
+#       -t 0-02:00:00 jobs/predeform_iterate.sh
+#
+# (SOLVER_OPTIONS_UPDATE is set outside --export, which --export=ALL passes on, so that its JSON needs no
+# quoting inside the comma-separated list.) One inflation of the imaged 200k mesh took 202 s there (06).
 #
 # To continue an iteration, or to start from 06's one-step mesh, set START=k and START_MESH to the legacy mesh
 # of X_k, and FIRST to the export of the inflation of x (for max |u_0|; without it, the residuals are relative

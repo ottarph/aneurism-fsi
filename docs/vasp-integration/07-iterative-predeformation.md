@@ -177,14 +177,15 @@ facets of the imaged mesh would remove it, but VaSP's main run splits its own me
   `SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}'`). The third inflation measures the error of X_2. Keep X_3
   instead only if its residual is clearly lower. On 100k the difference was 2% at the worst point and 8%
   in the mean, against worse fluid cells.
-  - Each inflation on 200k is estimated at well under an hour on xeonmaxq (06), so the loop needs
-    about 3 h.
+  - The inflation of the imaged 200k mesh took 202 s on xeonmaxq with 32 ranks (job 1483625, 06, with
+    `snes_atol` = 1e-7), so the loop, with its exports and tagging, should take well under an hour.
   - If an inflation fails as one did here, rerun it with `GAMMA_REASSEMBLE=None`: rename its run
     directory and its `inflation.txt`, and set `START` to that iteration. `SOLVER=direct` does not help;
     on 100k it failed at the same step.
-- **An error of about 0.28 max |u_0| at the worst point and 0.07 in the mean remains.** The fixed point
-  does not seem to exist near the dome, or the iteration cannot reach it, so more iterations are not the
-  way to remove it. Better remedies change the problem itself: a Newton-type inverse, or the inverse
+- **An error of about 0.28 max |u_0| at the worst point and 0.07 in the mean remains.** Near the dome the
+  iteration map has a mode with an eigenvalue of about 1 or more, so the plain fixed-point iteration cannot
+  reach the fixed point there, whether or not one exists, and more iterations are not the way to remove
+  the error. Better remedies change the problem itself: a Newton-type inverse, or the inverse
   (Govindjee–Mihalic) formulation solved directly on x.
 - **This deviates from VaSP,** which takes one step (item 19, new item 22). With X_2, the main run starts
   from another geometry than VaSP's pipeline would give it.

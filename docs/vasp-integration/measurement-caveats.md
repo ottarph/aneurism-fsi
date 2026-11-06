@@ -310,3 +310,8 @@ displacement from the mesh coordinates.
       [0, 0.2] and [0.2, 0.9] s. The steady-state line of the log covers its last 10 steps, which is now
       0.025 s; the change over the last 0.1 s comes from the export, which keeps the saves every 0.1 s.
       The inflations at VaSP's scale keep dt = 0.01.
+    - **The main runs at the generator's scale** (dt = 1e-3) also needed a stronger fluid preconditioner:
+      `mumps_on_solid` with ILU(1) instead of ILU(0) in the block Jacobi of the fluid velocity block
+      (`fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels` = 1). With ILU(0), the 800k run failed at
+      t = 0.204, near peak inflow, with FGMRES at its 200 iterations. This changes only the linear solver,
+      not the discrete problem. See jobs/vasp08_submit.sh and the Outcome of 08.

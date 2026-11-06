@@ -42,6 +42,17 @@
 # after X_1 was written and tagged): its main run was resubmitted by hand without a dependency (1484335), and
 # that of 800k qg was changed to afterany on its inflation (scontrol update job=<id> dependency=afterany:<id>).
 #
+# The qg main runs need ILU(1) instead of ILU(0) in the block Jacobi of the fluid velocity block of
+# MUMPS_ON_SOLID. The 800k qg run (1484136, on defq) failed at t = 0.204, near peak inflow, with FGMRES at
+# its 200 iterations. Restarted from its t = 0.2 checkpoint to t = 0.26, block Jacobi + ILU(0) and ASM(1) +
+# ILU(0) failed the same way; block Jacobi + ILU(1) (FGMRES 22 per solve in the mean, 54 at most) and ASM(2) +
+# ILU(1) passed; GAMG, BoomerAMG and AIR failed at the first solve; MUMPS LU on v_f took about 12. So the qg
+# main runs were (re)submitted by hand with
+#   SOLVER_OPTIONS_UPDATE="{'fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels': 1}"
+# (exported before sbatch, with --export=ALL): 800k qg continued from its checkpoint with RESTART=True (1484728,
+# defq, 56 ranks; VTX output to t = 0.203 in <run>.bp and from t = 0.2 in <run>_from_t0.2000.bp), and 200k
+# qg (1484729), 400k qg (1484730) and 200k qg at dt = 1e-4 (1484731, after the other xeonmaxq runs) anew.
+#
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail
 module load slurm

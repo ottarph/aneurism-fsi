@@ -24,6 +24,15 @@
 # in 129 s). Checkpoints every 0.025 s (25 or 250 steps), VTX every step at dt = 1e-3 and every 10 steps at
 # dt = 1e-4, as in jobs 1482638 and 1482639 on final_mesh_200k. The dt = 1e-4 run, the longest, waits for the other main runs, so that they come first.
 # SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' is passed to the inflations only (07).
+#
+# At the generator's scale, the inflations reassemble the Jacobian in every Newton iteration
+# (GAMMA_REASSEMBLE=None): with the default reuse, the inflation of vasp08_200k (job 1484079) failed at
+# t = 0.15, before the pressure ramp, with FGMRES at its 200 iterations (max CFL about 98, max Re about 940
+# at dt = 0.01), as one inflation of 07 did. The qg chain was then resubmitted alone, after the qv chain:
+#
+#   ssh ex3-login1 'SCALES=qg AFTER=<the 800k qv main run> bash -l -s' < jobs/vasp08_submit.sh
+#
+# SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail
 module load slurm
 
@@ -31,6 +40,8 @@ REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 RUNS=${RUNS:-/home/hellanottar/aneurismFSI/runs}
 VASP_FC_DIR=${VASP_FC_DIR:-/home/hellanottar/aneurismFSI/vasp_fc}
 DRY_RUN=${DRY_RUN:-0}
+SCALES=${SCALES:-qv qg}
+AFTER=${AFTER:-}
 cd "$REPO"
 
 Q_GEN=$(python3 -c "import json; print(f\"{0.31 * json.load(open('meshes/vasp08/vasp08_800k/vasp08_800k_info.json'))['inlet_area'] * 1e-6:.5e}\")")
@@ -50,14 +61,15 @@ declare -A PD_RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=64)
 declare -A PD_TIME=([vasp08_200k]=0-02:00:00 [vasp08_400k]=0-03:00:00 [vasp08_800k]=0-06:00:00)
 declare -A RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=56)
 declare -A TIME=([vasp08_200k]=0-08:00:00 [vasp08_400k]=0-16:00:00 [vasp08_800k]=1-12:00:00)
+declare -A PD_GAMMA=([qv]=0.2 [qg]=None)
 declare -A PD MAIN
-for scale in qv qg; do
+for scale in $SCALES; do
     for name in vasp08_200k vasp08_400k vasp08_800k; do
         prefix=predeform_${name}_$scale
         n=${PD_RANKS[$name]}
         PD[$name.$scale]=$(SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' submit -p defq --exclusive \
             --ntasks="$n" --ntasks-per-socket=$((n / 2)) -t "${PD_TIME[$name]}" -J "pd08-${name#vasp08_}-$scale" \
-            --export=ALL,SOLVER=mumps_on_solid,N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
+            --export=ALL,SOLVER=mumps_on_solid,GAMMA_REASSEMBLE="${PD_GAMMA[$scale]}",N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
             jobs/predeform_iterate.sh)
         echo "$prefix: ${PD[$name.$scale]}"
     done
@@ -76,13 +88,19 @@ main_run() {  # name scale dt vtx_save_every checkpoint_every extra sbatch argum
     echo "$id"
 }
 
-for scale in qv qg; do
+for scale in $SCALES; do
     for name in vasp08_200k vasp08_400k vasp08_800k; do
         MAIN[$name.$scale]=$(main_run "$name" "$scale" 1e-3 1 25 -t "${TIME[$name]}" \
             --dependency=afterok:"${PD[$name.$scale]}")
     done
 done
-main_run vasp08_200k qg 1e-4 10 250 -t 2-00:00:00 \
-    --dependency=afterok:"${PD[vasp08_200k.qg]}",afterany:"${MAIN[vasp08_800k.qv]}":"${MAIN[vasp08_800k.qg]}" > /dev/null
+if [[ -n ${PD[vasp08_200k.qg]:-} ]]; then
+    after=$AFTER
+    for scale in $SCALES; do
+        after+=${after:+:}${MAIN[vasp08_800k.$scale]}
+    done
+    main_run vasp08_200k qg 1e-4 10 250 -t 2-00:00:00 \
+        --dependency=afterok:"${PD[vasp08_200k.qg]}",afterany:"$after" > /dev/null
+fi
 
 squeue -u "$USER" -o "%.10i %.9P %.22j %.8T %.10l %.20R" 2>/dev/null || true

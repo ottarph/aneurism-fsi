@@ -37,6 +37,11 @@
 #
 #   ssh ex3-login1 'SCALES=qg AFTER=<the 800k qv main run> bash -l -s' < jobs/vasp08_submit.sh
 #
+# The inflation of X_1 only measures its residual, but a failure there fails the whole job and so blocks its
+# main run (afterok). That happened for 400k qg (job 1484132, FGMRES at t = 0.2525 of the inflation of X_1,
+# after X_1 was written and tagged): its main run was resubmitted by hand without a dependency (1484335), and
+# that of 800k qg was changed to afterany on its inflation (scontrol update job=<id> dependency=afterany:<id>).
+#
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail
 module load slurm

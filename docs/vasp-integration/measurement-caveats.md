@@ -259,3 +259,20 @@ displacement from the mesh coordinates.
         and coefficient file are named after.
     - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
       generator's value, as the scale VaSP's pipeline itself computes for this geometry.
+24. **No exact pre-deformation exists for this wall and load (sub-project 09).**
+    - **VaSP:** one backward-displacement step (item 19). It does not say whether a geometry exists that
+      the mean load inflates exactly to the imaged one.
+    - **Effect, on 100k:**
+      - Inverse elastostatics, which solves for that geometry directly on the imaged mesh, has a fold at
+        0.277 of the mean pressure with VaSP's dead load, and at 0.606 with a follower load. The Jacobian
+        becomes singular there.
+      - The singular mode is on the piece of parent artery that the FSI sphere cuts out, below the neck.
+        That is where 07's iteration drifted (item 22).
+      - Below the fold the method works: inflated at 0.277 of the pressure, the inverse geometry lands on
+        the imaged wall to 40 µm (4.4 µm in the mean). VaSP's step at that load leaves 96 µm (28 µm).
+      - So 07's stall at about 0.28 is not a weakness of the iteration. No exact pre-image exists with
+        this St. Venant–Kirchhoff wall, its clamping at the sphere, and 11.3 kPa.
+    - **What we do:** keep VaSP's single step, or 07's X_2, for the main runs
+      (09-inverse-elastostatics.md). Any full-load pre-deformation of this model is an approximation. A
+      regularized least-squares fit, a prestress (MULF), or a smaller FSI region are the options, and
+      none is implemented.

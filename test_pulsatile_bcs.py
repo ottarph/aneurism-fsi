@@ -17,6 +17,7 @@ from pulsatile_bcs import (
     WomersleyProfile,
     cosine_ramp,
     fourier_series,
+    linear_ramp,
     read_fourier_coefficients,
 )
 
@@ -80,6 +81,21 @@ def test_cosine_ramp():
     assert cosine_ramp(3.0, None) == 1.0
 
 
+def test_delayed_ramps():
+    """The ramps of VaSP's pre-deformation, over [0.2, 0.9] s, and the linear ramp from 0 of the steady
+    set-up, bit for bit as min(t / t_end, 1)."""
+    assert cosine_ramp(0.1, 0.9, 0.2) == 0.0
+    assert cosine_ramp(0.2, 0.9, 0.2) == 0.0
+    assert cosine_ramp(0.55, 0.9, 0.2) == pytest.approx(0.5)
+    assert cosine_ramp(0.9, 0.9, 0.2) == 1.0
+    assert linear_ramp(0.1, 0.9, 0.2) == 0.0
+    assert linear_ramp(0.55, 0.9, 0.2) == pytest.approx(0.5)
+    assert linear_ramp(0.95, 0.9, 0.2) == 1.0
+    assert linear_ramp(3.0, None) == 1.0
+    for t in np.arange(1, 1000) * 1e-4:
+        assert linear_ramp(t, 0.05) == min(t / 0.05, 1.0)
+
+
 def test_fourier_pressure():
     """P_mean times the modulus of the series, after the ramp; the modulus of a series with a real
     positive part is at least that real part, so its mean is at least P_mean."""
@@ -103,6 +119,22 @@ def test_vasp_pressure_waveform():
     values = np.array([pressure(s) for s in t])
     assert fourier_series(coefficients, PERIOD, t).real.mean() == pytest.approx(1.0, rel=1e-12)
     assert values.mean() / 11200.0 == pytest.approx(1.0109, abs=1e-4)
+    # The steady pressure of the pre-deformation, from the same rule with fewer points
+    assert pressure.cycle_mean() == pytest.approx(values.mean(), rel=1e-12)
+    assert pressure.cycle_mean(256) == pytest.approx(pressure.cycle_mean(), rel=1e-9)
+
+
+def test_fourier_pressure_cycle_mean():
+    """A series that keeps its sign has the modulus |Re s| = Re s, whose mean is A_0; and the mean does not
+    depend on the period or on the ramp."""
+    coefficients = np.array([1.0, 0.3 - 0.2j])  # s = 1 + (0.3 - 0.2i) e^{i omega t}: |s| is not Re s
+    t = np.linspace(0.0, 1.0, 100000, endpoint=False)
+    expected = 11200.0 * np.abs(fourier_series(coefficients, 1.0, t)).mean()
+    for period in (1.0, PERIOD):
+        assert FourierPressure(coefficients, period, 11200.0, t_ramp=0.2).cycle_mean() == pytest.approx(
+            expected, rel=1e-12
+        )
+    assert FourierPressure(np.array([1.0, 0.0]), PERIOD, 11200.0, 0.2).cycle_mean() == pytest.approx(11200.0)
 
 
 @pytest.mark.parametrize("nu", [NU, 3.5e-3])

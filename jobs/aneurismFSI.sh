@@ -29,6 +29,29 @@
 # instead of the steady ones, e.g. two cycles of 0.951 s:
 #   sbatch --export=ALL,BCS=vasp,T=1.902,RUN_NAME=aneurismFSI_100k_vasp_bcs -t 1-00:00:00 jobs/aneurismFSI.sh
 #
+# BCS=predeform runs VaSP's pre-deformation (predeform.py, sub-project 06) with our solid and the mean loads
+# of BCS=vasp (see BCS below): a pseudo-transient inflation of the imaged mesh to the steady state, by
+# default with DT=0.01 to T=1, VTX every 10 steps and checkpoints every 50. Each step prints max |u_s| and
+# its change, and the end the change over the last 10 steps. On 100k, SOLVER=mumps_on_solid took 6.7 FGMRES
+# iterations per solve at this DT and agreed with direct to 1e-9 m, in a third of its time. Then subtract the
+# last displacement from the mesh with VaSP's vasp-predeform-mesh, which reads it in turtleFSI's save_deg=1
+# layout, and tag the result, e.g. for 200k:
+#   sbatch -p xeonmaxq --exclusive --export=ALL,BCS=predeform,SOLVER=mumps_on_solid,\
+#       MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
+#       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_NAME=predeform_200k -t 0-02:00:00 jobs/aneurismFSI.sh
+#   python vasp_export.py <runs>/predeform_200k meshes/final_mesh_200k.h5 <vasp_dir> --save-deg 1
+#   vasp-predeform-mesh --folder <vasp_dir> --mesh-path meshes/final_mesh_200k.h5   # VaSP env, workstation
+#   python make_tagged_mesh.py meshes/final_mesh_200k_predeformed.h5 new_meshes/final_mesh_200k_predeformed_tagged.xdmf
+#   python predeform_check.py quality meshes/final_mesh_200k.h5 meshes/final_mesh_200k_predeformed.h5
+# vasp-predeform-mesh writes <mesh>_predeformed.h5 next to the mesh, and make_tagged_mesh.py reads the VaSP
+# files (info, probes) of the original mesh for it. vasp-predeform-mesh is not installed on eX3: copy the
+# run's pv/ to the workstation, and the predeformed mesh h5 and its tagged mesh (.xdmf, .h5, _tags.json)
+# back. The main run then starts from the predeformed mesh, which the mean load inflates back to about the
+# imaged geometry, only roughly: on 100k to within 34% of the inflation at worst and 10% in the mean over
+# the FSI wall (docs/vasp-integration/06-predeformation.md):
+#   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
+#       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
+#
 # With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
 # (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
 # interface pressure and the step time, at about 1% of the time of a step. Plot them in the
@@ -84,12 +107,19 @@ RUN_NAME=${RUN_NAME:-aneurismFSI_final_mesh_100k}
 RUN_DIR=$RUNS/$RUN_NAME
 INITIAL_STATE_RUN=${INITIAL_STATE_RUN:-}
 
-# Arguments of solve()
+# Arguments of solve(). BCS (see below) sets the defaults of some of them.
+BCS=${BCS:-steady}
+if [[ $BCS == predeform ]]; then
+    # VaSP's predeform.py: dt = 0.01 to T = 1, VTX every 10 steps (its save_step), checkpoints every 50
+    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50
+else
+    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250
+fi
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
-DT=${DT:-0.0001}
-CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-250}
-VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-None}
+DT=${DT:-$DEFAULT_DT}
+CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
+VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-$DEFAULT_VTX_SAVE_EVERY}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
@@ -104,41 +134,66 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
 # theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
-BCS=${BCS:-steady}
+# BCS=predeform: VaSP's pre-deformation (predeform.py), the steady means of BCS=vasp, from the same
+# variables: a parabolic inflow of the flux Q_MEAN, cosine-ramped over [0, 0.2] s, and the interface
+# pressure of the cycle mean of that of BCS=vasp (FC_Pressure and P_MEAN; about 11320 Pa), cosine-ramped
+# over [T_START_P, T_RAMP_P] = [0.2, 0.9] s, with the fluid of BCS=vasp, theta = 1 (backward Euler), and
+# a line per step on the change of the solid displacement.
+# The coefficient files and the mean flow and pressure of BCS=vasp and BCS=predeform
+if [[ $BCS == vasp || $BCS == predeform ]]; then
+    VASP_FC_DIR=${VASP_FC_DIR:-$HOME/code/VaSP/src/vasp/simulations}
+    Q_MEAN=${Q_MEAN:-1.25e-6}
+    P_MEAN=${P_MEAN:-11200.0}
+    T_CYCLE=${T_CYCLE:-0.951}
+    for f in FC_MCA_10 FC_Pressure; do
+        if [[ ! -f $VASP_FC_DIR/$f ]]; then
+            echo "$VASP_FC_DIR/$f not found; set VASP_FC_DIR to VaSP's src/vasp/simulations" >&2
+            exit 1
+        fi
+    done
+    VASP_ARGS="    pressure_coefficients_path=\"$VASP_FC_DIR/FC_Pressure\",
+    Q_mean=$Q_MEAN,
+    P_mean=$P_MEAN,
+    T_cycle=$T_CYCLE,
+    rho_f=1000.0,
+    nu_f=3.5e-3 / 1000.0,"
+fi
+RAMP_SHAPE=linear
+LOG_STEADY_STATE=False
 case $BCS in
     steady)
         T_RAMP_U=${T_RAMP_U:-0.05}
         T_RAMP_P=${T_RAMP_P:-0.05}
+        T_START_P=${T_START_P:-0.0}
         BCS_ARGS="    U_in=$U_IN,
     p_in_max=$P_IN_MAX,"
         ;;
     vasp)
         T_RAMP_U=${T_RAMP_U:-0.25}
         T_RAMP_P=${T_RAMP_P:-0.2}
-        VASP_FC_DIR=${VASP_FC_DIR:-$HOME/code/VaSP/src/vasp/simulations}
-        Q_MEAN=${Q_MEAN:-1.25e-6}
-        P_MEAN=${P_MEAN:-11200.0}
-        T_CYCLE=${T_CYCLE:-0.951}
-        for f in FC_MCA_10 FC_Pressure; do
-            if [[ ! -f $VASP_FC_DIR/$f ]]; then
-                echo "$VASP_FC_DIR/$f not found; set VASP_FC_DIR to VaSP's src/vasp/simulations" >&2
-                exit 1
-            fi
-        done
+        T_START_P=0.0  # the Fourier pressure ramps from 0
         # womersley_nu stays at its default, VaSP's 3.5e-3 (see pulsatile_bcs.py)
         BCS_ARGS="    inflow=\"womersley\",
     interface_pressure=\"fourier\",
     flow_coefficients_path=\"$VASP_FC_DIR/FC_MCA_10\",
-    pressure_coefficients_path=\"$VASP_FC_DIR/FC_Pressure\",
-    Q_mean=$Q_MEAN,
-    P_mean=$P_MEAN,
-    T_cycle=$T_CYCLE,
-    rho_f=1000.0,
-    nu_f=3.5e-3 / 1000.0,
+$VASP_ARGS
     absolute_theta_shift=0.001,"
         ;;
+    predeform)
+        T_RAMP_U=${T_RAMP_U:-0.2}
+        T_START_P=${T_START_P:-0.2}
+        T_RAMP_P=${T_RAMP_P:-0.9}
+        RAMP_SHAPE=cosine
+        LOG_STEADY_STATE=True
+        # U_in=None: the flux Q_mean
+        BCS_ARGS="    inflow=\"parabolic\",
+    U_in=None,
+    interface_pressure=\"fourier_mean\",
+$VASP_ARGS
+    absolute_theta_shift=0.5,"
+        ;;
     *)
-        echo "BCS must be steady or vasp, not $BCS" >&2
+        echo "BCS must be steady, vasp or predeform, not $BCS" >&2
         exit 1
         ;;
 esac
@@ -221,6 +276,9 @@ $REQUIRES_V_SUB_IS_ARG
 $BCS_ARGS
     t_ramp_u=$T_RAMP_U,
     t_ramp_p=$T_RAMP_P,
+    t_start_p=$T_START_P,
+    ramp_shape="$RAMP_SHAPE",
+    log_steady_state=$LOG_STEADY_STATE,
     checkpoint_dir="$RUN_DIR/checkpoints",
     checkpoint_every=$CHECKPOINT_EVERY,
     vtx_save_every=$VTX_SAVE_EVERY,

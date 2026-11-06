@@ -25,10 +25,15 @@
 # dt = 1e-4, as in jobs 1482638 and 1482639 on final_mesh_200k. The dt = 1e-4 run, the longest, waits for the other main runs, so that they come first.
 # SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' is passed to the inflations only (07).
 #
-# At the generator's scale, the inflations reassemble the Jacobian in every Newton iteration
-# (GAMMA_REASSEMBLE=None): with the default reuse, the inflation of vasp08_200k (job 1484079) failed at
-# t = 0.15, before the pressure ramp, with FGMRES at its 200 iterations (max CFL about 98, max Re about 940
-# at dt = 0.01), as one inflation of 07 did. The qg chain was then resubmitted alone, after the qv chain:
+# At the generator's scale (qg), dt = 0.01 is too large for the inflation: max CFL about 124 and max Re about
+# 1200 at t = 0.24. With the Jacobian reused (default GAMMA_REASSEMBLE), job 1484079 failed at t = 0.15 with
+# FGMRES at its 200 iterations; with GAMMA_REASSEMBLE=None, job 1484111 failed at t = 0.24 the same way, on
+# a fresh Jacobian (FGMRES had grown from 5 to 130 iterations per solve). So the qg inflations run at
+# DT=0.0025 (400 steps, CFL about 31), with GAMMA_REASSEMBLE=None, VTX every 40 steps and checkpoints every
+# 200, at the times of dt = 0.01 (every 0.1 s and 0.5 s). The ramps are in seconds ([0, 0.2] and
+# [0.2, 0.9] s) and are unchanged. The steady-state line of the log covers its last 10 steps, 0.025 s;
+# the change over the last 0.1 s is in the export. The qv inflations keep VaSP's dt = 0.01. The qg chain
+# was resubmitted alone, after the qv chain:
 #
 #   ssh ex3-login1 'SCALES=qg AFTER=<the 800k qv main run> bash -l -s' < jobs/vasp08_submit.sh
 #
@@ -58,18 +63,20 @@ submit() {  # sbatch arguments; prints the job id
 }
 
 declare -A PD_RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=64)
-declare -A PD_TIME=([vasp08_200k]=0-02:00:00 [vasp08_400k]=0-03:00:00 [vasp08_800k]=0-06:00:00)
+declare -A PD_HOURS=([vasp08_200k]=2 [vasp08_400k]=3 [vasp08_800k]=6)
 declare -A RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=56)
 declare -A TIME=([vasp08_200k]=0-08:00:00 [vasp08_400k]=0-16:00:00 [vasp08_800k]=1-12:00:00)
-declare -A PD_GAMMA=([qv]=0.2 [qg]=None)
+declare -A PD_SETTINGS=([qv]=GAMMA_REASSEMBLE=0.2
+    [qg]=GAMMA_REASSEMBLE=None,DT=0.0025,VTX_SAVE_EVERY=40,CHECKPOINT_EVERY=200)
+declare -A PD_TIME_FACTOR=([qv]=1 [qg]=3)
 declare -A PD MAIN
 for scale in $SCALES; do
     for name in vasp08_200k vasp08_400k vasp08_800k; do
         prefix=predeform_${name}_$scale
         n=${PD_RANKS[$name]}
         PD[$name.$scale]=$(SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' submit -p defq --exclusive \
-            --ntasks="$n" --ntasks-per-socket=$((n / 2)) -t "${PD_TIME[$name]}" -J "pd08-${name#vasp08_}-$scale" \
-            --export=ALL,SOLVER=mumps_on_solid,GAMMA_REASSEMBLE="${PD_GAMMA[$scale]}",N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
+            --ntasks="$n" --ntasks-per-socket=$((n / 2)) -t "$((PD_HOURS[$name] * PD_TIME_FACTOR[$scale])):00:00" -J "pd08-${name#vasp08_}-$scale" \
+            --export=ALL,SOLVER=mumps_on_solid,"${PD_SETTINGS[$scale]}",N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
             jobs/predeform_iterate.sh)
         echo "$prefix: ${PD[$name.$scale]}"
     done

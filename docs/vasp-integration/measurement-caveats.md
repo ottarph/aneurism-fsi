@@ -296,3 +296,17 @@ displacement from the mesh coordinates.
       800k. No QoI depends on it.
     - **What we do:** the generator's scale `qg` is VaSP's own number, 0.31 × 11.533e-6 = 3.5753e-6 m³/s,
       for all three meshes.
+27. **The inflation's dt = 0.01 is too large at the generator's flow (we deviate).**
+    - **VaSP:** `predeform.py` runs its pseudo-transient inflation with dt = 0.01 to T = 1, for any flow.
+    - **Why that may not be the intent:** the time step only has to carry the run to the steady state, but
+      the flow during the inflation is resolved in time with θ = 1, and its CFL number scales with the flow.
+    - **Effect:** at the generator's scale (3.58e-6 m³/s, item 23) on `vasp08_200k`, max CFL reached about
+      124 and max Re about 1200 by t = 0.24 s. Our solver (`mumps_on_solid`) failed there: with the
+      Jacobian reused (t = 0.15) and with it reassembled in every Newton iteration (t = 0.24), FGMRES hit
+      its 200 iterations. At VaSP's scale (1.25e-6 m³/s), dt = 0.01 works on all three meshes. turtleFSI's
+      direct solver might not fail, but the step would be just as coarse.
+    - **What we do:** the generator-scale inflations run at dt = 0.0025 (400 steps, CFL about 31), with
+      the Jacobian reassembled in every Newton iteration. The ramps are in seconds, so they stay at
+      [0, 0.2] and [0.2, 0.9] s. The steady-state line of the log covers its last 10 steps, which is now
+      0.025 s; the change over the last 0.1 s comes from the export, which keeps the saves every 0.1 s.
+      The inflations at VaSP's scale keep dt = 0.01.

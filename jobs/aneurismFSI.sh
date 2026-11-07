@@ -26,7 +26,8 @@
 # Without SNAPSHOT_TIMES, a run keeps NUM_SNAPSHOTS (default 20) snapshots evenly spaced over (0, T],
 # at T/20, 2T/20, ..., T, each rounded to the nearest step of DT (times that round to the same step are
 # kept once). A restart with the same T and DT gets the same times. A run from INITIAL_STATE_RUN skips
-# those before its start. NUM_SNAPSHOTS=0 keeps none. At 800k a snapshot takes about 0.46 GB.
+# those before its start. NUM_SNAPSHOTS=0 keeps none, the default with BCS=predeform. At 800k a
+# snapshot takes about 0.46 GB.
 #
 # SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
@@ -126,21 +127,22 @@ RUN_DIR=$RUNS/$RUN_NAME
 INITIAL_STATE_RUN=${INITIAL_STATE_RUN:-}
 INITIAL_STATE_SNAPSHOT=${INITIAL_STATE_SNAPSHOT:-}
 SNAPSHOT_TIMES=${SNAPSHOT_TIMES:-}
-NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-20}
 
 # Arguments of solve(). BCS (see below) sets the defaults of some of them.
 BCS=${BCS:-steady}
 if [[ $BCS == predeform ]]; then
     # VaSP's predeform.py: dt = 0.01 to T = 1, VTX every 10 steps (its save_step), checkpoints every 50
-    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50
+    # and no snapshots: the inflation only needs its last state
+    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
 else
-    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250
+    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
 fi
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
 VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-$DEFAULT_VTX_SAVE_EVERY}
+NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-$DEFAULT_NUM_SNAPSHOTS}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}

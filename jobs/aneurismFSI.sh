@@ -23,6 +23,10 @@
 # A restart needs the same SNAPSHOT_TIMES to write the snapshots after its checkpoint. With
 # INITIAL_STATE_SNAPSHOT, e.g. t0.4000, a new run starts from that snapshot of INITIAL_STATE_RUN
 # instead of its latest checkpoint.
+# Without SNAPSHOT_TIMES, a run keeps NUM_SNAPSHOTS (default 20) snapshots evenly spaced over (0, T],
+# at T/20, 2T/20, ..., T, each rounded to the nearest step of DT (times that round to the same step are
+# kept once). A restart with the same T and DT gets the same times. A run from INITIAL_STATE_RUN skips
+# those before its start. NUM_SNAPSHOTS=0 keeps none. At 800k a snapshot takes about 0.46 GB.
 #
 # SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
@@ -122,6 +126,7 @@ RUN_DIR=$RUNS/$RUN_NAME
 INITIAL_STATE_RUN=${INITIAL_STATE_RUN:-}
 INITIAL_STATE_SNAPSHOT=${INITIAL_STATE_SNAPSHOT:-}
 SNAPSHOT_TIMES=${SNAPSHOT_TIMES:-}
+NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-20}
 
 # Arguments of solve(). BCS (see below) sets the defaults of some of them.
 BCS=${BCS:-steady}
@@ -269,6 +274,21 @@ elif [[ -n $INITIAL_STATE_SNAPSHOT ]]; then
     exit 1
 fi
 
+if [[ ! $NUM_SNAPSHOTS =~ ^[0-9]+$ ]]; then
+    echo "NUM_SNAPSHOTS must be a whole number, not \"$NUM_SNAPSHOTS\"" >&2
+    exit 1
+fi
+if [[ -z $SNAPSHOT_TIMES ]] && ((NUM_SNAPSHOTS > 0)); then
+    # k T / NUM_SNAPSHOTS for k = 1, ..., NUM_SNAPSHOTS, at the nearest step of DT, each step once
+    # (LC_ALL=C: a locale with a decimal comma would print 0,05)
+    SNAPSHOT_TIMES=$(LC_ALL=C awk -v T="$T" -v dt="$DT" -v n="$NUM_SNAPSHOTS" 'BEGIN {
+        last = 0
+        for (k = 1; k <= n; k++) {
+            s = int(k * T / n / dt + 0.5)
+            if (s > last) { printf "%s%.10g", (last > 0 ? " " : ""), s * dt; last = s }
+        }
+    }')
+fi
 SNAPSHOT_DIR=None
 SNAPSHOT_TIMES_TUPLE="()"
 if [[ -n $SNAPSHOT_TIMES ]]; then

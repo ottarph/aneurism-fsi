@@ -135,7 +135,8 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # BCS=vasp: the boundary data and fluid of VaSP's aneurysm problem: a Womersley inflow of the waveform
 # FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
 # T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
-# theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT). The coefficient
+# theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT; THETA_SHIFT changes the
+# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
 # BCS=predeform: VaSP's pre-deformation (predeform.py), the steady means of BCS=vasp, from the same
 # variables: a parabolic inflow of the flux Q_MEAN, cosine-ramped over [0, 0.2] s, and the interface
@@ -180,7 +181,7 @@ case $BCS in
     interface_pressure=\"fourier\",
     flow_coefficients_path=\"$VASP_FC_DIR/FC_MCA_10\",
 $VASP_ARGS
-    absolute_theta_shift=0.001,"
+    absolute_theta_shift=${THETA_SHIFT:-0.001},"
         ;;
     predeform)
         T_RAMP_U=${T_RAMP_U:-0.2}

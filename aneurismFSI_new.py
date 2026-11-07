@@ -117,12 +117,20 @@ DEFAULT_V_S_OPTIONS = {
     "pc_type": "lu",
     "pc_factor_mat_solver_type": "mumps",
 }
-# Jacobi on v_r. Outside the sphere, the wall is clamped on both faces, by RIGID on the outer surface and
-# NO_SLIP on the interface, so only the dofs inside the wall, at most a few cells from a clamped face, are
-# free. Their block has no soft modes and needs no coarse grid, nor an exact solve.
+# Block Jacobi on v_r, one block per rank, with ILU(0) on each block. Outside the sphere, the wall is
+# clamped on both faces, by RIGID on the outer surface and NO_SLIP on the interface, so only the dofs
+# inside the wall, at most a few cells from a clamped face, are free, and they couple to no dofs but
+# those of v_s (p lives on the fluid only). Their block has no soft modes and needs no coarse grid, but
+# one sweep of pointwise Jacobi, which leaves out the coupling of the three components of a node
+# (nu_s = 0.45), was too weak: at a margin of 1 mm it took about 45% more FGMRES iterations than MUMPS on
+# all of the solid. With ILU(0), or SOR, every solve took as many iterations as with MUMPS on all of the
+# solid, in 10% (100k) and 13% (200k) less time per step, on 16 ranks of eX3's rome16q, in 10 steps from
+# the t = 1 checkpoints (jobs/margin_test.sh). A separate MUMPS LU on v_r took as long as MUMPS on all of
+# the solid.
 DEFAULT_V_R_OPTIONS = {
     "ksp_type": "preonly",
-    "pc_type": "jacobi",
+    "pc_type": "bjacobi",
+    "sub_pc_type": "ilu",
 }
 # Block Jacobi on v_f, one block per rank, with ILU(0) on each block. The fluid rows are dominated by
 # the mass, rho_f / dt M, and couple only neighbouring dofs, so they need no coarse grid: on the medium
@@ -136,12 +144,14 @@ DEFAULT_V_F_OPTIONS = {
     "sub_pc_type": "ilu",
 }
 # The Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS, with the velocity block split again,
-# multiplicatively, into the solid dofs near the aneurysm sphere, solved exactly, the other solid dofs,
-# by Jacobi, and the fluid dofs, by block Jacobi with ILU(0). The solid rows near the sphere are
+# multiplicatively, into the solid dofs near the aneurysm sphere, solved exactly, and the other solid
+# dofs and the fluid dofs, each by block Jacobi with ILU(0). The solid rows near the sphere are
 # dominated by the stiffness of the free wall, where the SOR smoothing of GAMG, which is Jacobi between
 # ranks, depends on the partition; an exact solve does not. The fluid rows are dominated by the mass.
 # Needs requires_v_sub_IS=True in solve, which sets the inner ISes; mumps_sphere_margin there sets how
-# far past the sphere the exact solve reaches.
+# far past the sphere the exact solve reaches. With ILU(0) on v_r, 0.5 mm did as well as the default of
+# 1 mm on 100k and 200k, and 0 mm took 1 or 2 more FGMRES iterations in the first solve of each step,
+# where the free wall meets the clamped one.
 MUMPS_ON_SOLID = (
     DEFAULT_SOLVER_OPTIONS
     | {
@@ -230,8 +240,8 @@ def solve(
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
     ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
-    within ``mumps_sphere_margin`` (in metres) of the aneurysm sphere of boundary_tags.py, by MUMPS LU, the
-    dofs on the other solid cells, by Jacobi, and the fluid dofs, by block Jacobi with ILU(0). With the
+    within ``mumps_sphere_margin`` (in metres) of the aneurysm sphere of boundary_tags.py, by MUMPS LU, and
+    the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
     default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
     the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py. With ``vtx_save_every``, the
     cell tags are written once to ``output_path_cell_tags``, by default ``output_path`` with ``_cell_tags``
@@ -771,22 +781,27 @@ def solve(
                 "fieldsplit_v_0_fieldsplit_r_",
                 "fieldsplit_v_0_fieldsplit_f_",
             )
+
+            def local_pc_description(prefix):
+                pc_type = options[prefix + "pc_type"]
+                if pc_type == "bjacobi":
+                    return f"block Jacobi with {options[prefix + 'sub_pc_type'].upper()} on each rank"
+                if pc_type == "lu":
+                    return f"{options[prefix + 'pc_factor_mat_solver_type'].upper()} LU"
+                return pc_type
+
             if options[f_prefix + "pc_type"] == "gamg":
                 f_description = (
                     f"one V-cycle of GAMG\n      (translations as near-nullspace), {smoothing_description(f_prefix)}"
                 )
             else:
-                f_pc_name = {"bjacobi": "block Jacobi"}.get(
-                    options[f_prefix + "pc_type"], options[f_prefix + "pc_type"]
-                )
-                f_description = f"{f_pc_name} with {options[f_prefix + 'sub_pc_type'].upper()} on each rank"
+                f_description = local_pc_description(f_prefix)
             v_pc_description = (
                 f"a {options['fieldsplit_v_0_pc_fieldsplit_type']} fieldsplit of A into the velocity dofs on\n"
                 f"      solid cells (with the interface) within {mumps_sphere_margin * 1e3:g} mm of the aneurysm "
-                f"sphere, by {options[s_prefix + 'pc_factor_mat_solver_type'].upper()} "
-                f"{options[s_prefix + 'pc_type'].upper()},\n"
-                f"      the other solid dofs, by {options[r_prefix + 'pc_type']}, "
-                f"and the fluid dofs, by {f_description}"
+                f"sphere, by {local_pc_description(s_prefix)},\n"
+                f"      the other solid dofs, by {local_pc_description(r_prefix)},\n"
+                f"      and the fluid dofs, by {f_description}"
             )
         p_pc_description = options["fieldsplit_p_1_pc_type"]
         if p_pc_description == "hypre":

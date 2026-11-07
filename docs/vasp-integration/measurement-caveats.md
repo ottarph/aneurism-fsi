@@ -262,7 +262,7 @@ displacement from the mesh coordinates.
     - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
       generator's value, as the scale VaSP's pipeline itself computes for this geometry.
 
-## Mesh generation (`vasp-generate-mesh`, `vasp-generate-solid-probe`, sub-project 08)
+## Mesh generation and the full pipeline (`vasp-generate-mesh`, `vasp-generate-solid-probe`, sub-project 08)
 
 24. **"No smoothing" still smooths the whole surface.**
     - **VaSP:** with flow extensions (the default), `run_pre_processing` passes the extended surface through
@@ -317,21 +317,57 @@ displacement from the mesh coordinates.
       (`fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels` = 1). With ILU(0), the 800k run failed at
       t = 0.204, near peak inflow, with FGMRES at its 200 iterations. This changes only the linear solver,
       not the discrete problem. The 400k run still failed with ILU(1), at t = 1.036 in early systole of the
-      second cycle. See jobs/vasp08_submit.sh and the Outcome of 08.
-28. **At the generator's flow, dt = 1e-3 does not resolve an oscillation of about 130 Hz.**
-    - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, as the 200k runs of 07 did at VaSP's
-      scale.
-    - **Why that may not be enough:** at 2.86 times the flow (item 23), a mode of about 125–135 Hz appears in
-      the force on the sac and the dome displacement, from early diastole on. At dt = 1e-3 it has 8 steps
-      per period.
-    - **Effect,** second cycle of 200k at the generator's scale, from dt = 1e-3 to dt = 1e-4:
-      - the rms of F_x after removing the slow part drops 25 times (15 to 0.6 mN), and that of u_n 11 times
-        (27 to 2.4 µm);
-      - the time mean of |F| drops 27%, and wss_max differs by up to 32% at single times;
-      - the cycle means of dV, p_mean and wss_mean change by 0.2–2.6%.
+      second cycle, and again with ASM(2) + ILU(1), at t = 1.040: most likely the growing mode of item 28.
+      See jobs/vasp08_submit.sh and the Outcome of 08.
+28. **At the generator's flow, a numerical mode of about 125 Hz grows at dt = 1e-3.**
+    - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, with θ = 0.501, as the 200k runs of
+      07 did at VaSP's scale.
+    - **Why that may not be enough:** at 2.86 times the flow (item 23), a mode of about 125–135 Hz shows in
+      the force on the sac and the dome displacement. At dt = 1e-3 it has 8 steps per period, and it grows:
+      the runs are unstable in this sense, not only under-resolved.
+    - **Effect** (F_x rms after removing a 25 ms moving mean, in 0.1 s windows; Outcome of 08):
+      - **At dt = 1e-3:** about 2 mN through the first cycle on 200k, 400k and 800k. From t ≈ 1.0 it grows
+        about tenfold, to 16 mN on 200k and 23 mN on 800k.
+      - **At dt = 1e-4 (200k):** it stays at 1.3 mN or less and decays.
+      - **Second cycle of 200k, from dt = 1e-3 to dt = 1e-4:**
+        - the time mean of |F| drops 27%, and wss_max differs by up to 32% at single times;
+        - the cycle means of dV, p_mean and wss_mean change by 0.2–2.6%.
+      - **400k at dt = 1e-3** failed at t = 1.036 with block Jacobi + ILU(1) on the fluid velocity block. It
+        failed again at t = 1.040 with ASM(2) + ILU(1), after a Newton step whose residual went up and
+        down, so the failure is most likely this mode, not the preconditioner.
+      - **At VaSP's scale** there is no such mode at dt = 1e-3.
+    - **What we do:**
+      - Report the cycle means of dV, p_mean and wss_mean from the qg runs at dt = 1e-3.
+      - Treat their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of these, as not
+        converged in time.
+      - A resolution study at this scale, or a 400k qg result, would need dt ≈ 2.5e-4 or less.
+29. **The solid probes of the imaged mesh fall outside the solid of X_1.**
+    - **VaSP:** `vasp-generate-solid-probe` draws its probe points from vertices of the mesh it is given,
+      which is the imaged mesh, before the pre-deformation. `predeform_mesh.py` writes only
+      `<name>_predeformed.h5`. A main run on it reads `<name>_predeformed_solid_probe.json`
+      (`simulation_common.load_solid_probe_points`), which nothing writes. So the user either copies the
+      imaged mesh's file, which gives what we see here, or calls `vasp-generate-solid-probe` again on the
+      predeformed mesh, which draws new random vertices. Our runs on X_1 do the first: the it1 directory
+      links the imaged mesh's `_solid_probe.json`.
+    - **Why that may not be the intent:** X_1 moves the wall inward by up to about 0.7 mm, more than the
+      0.25 mm wall thickness, so a point on the imaged wall can end up in the fluid of X_1 or outside the
+      mesh.
+    - **Effect:** in every step of every run on X_1, some solid probes report `Displacement: (nan, nan, nan)`:
 
-      On 800k at dt = 1e-3 the oscillation is larger still (F_x rms 22 mN). At VaSP's scale there is no
-      such mode at dt = 1e-3.
-    - **What we do:** report the cycle means of dV, p_mean and wss_mean from the qg runs at dt = 1e-3. Treat
-      their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of these, as not
-      converged in time. A resolution study at this scale would need dt ≈ 2.5e-4 or less.
+      | Run | NaN probes, of 50 |
+      |---|---|
+      | 200k qv, 200k qg (both dt) | 14 |
+      | 400k qv, 400k qg | 10 |
+      | 800k qv | 18 |
+      | 800k qg | 20 |
+      | old 200k X_1 (1484096) | 22 |
+      | old 200k imaged (1482638) | 0 |
+
+      - A point-location test on the qv X_1 meshes puts 20, 14 and 25 of the 50 probes (200k, 400k, 800k)
+        outside the solid. All the NaN probes are among them; the others lie in the fluid or at a boundary.
+        On the imaged meshes all 50 lie in the solid.
+      - With the probes on the clamped wall (item 25), only about 12–19 of the 50 give a useful solid
+        displacement on the qv X_1 meshes.
+      - No QoI uses the probes.
+    - **The fix:** take the same solid vertices at their X_1 positions, so that the probes move with the
+      mesh.

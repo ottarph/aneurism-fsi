@@ -52,7 +52,14 @@
 # (exported before sbatch, with --export=ALL): 800k qg continued from its checkpoint with RESTART=True (1484728,
 # defq, 56 ranks; VTX output to t = 0.203 in <run>.bp and from t = 0.2 in <run>_from_t0.2000.bp), and 200k
 # qg (1484729), 400k qg (1484730) and 200k qg at dt = 1e-4 (1484731, after the other xeonmaxq runs) anew.
-# 400k qg failed even so, at t = 1.036 (FGMRES at 200 after a stalled Newton step); it was not restarted.
+# 400k qg failed even so, at t = 1.036 (FGMRES at 200 after a stalled Newton step). At the user's request it
+# was restarted once from its t = 1.025 checkpoint with ASM(2) + ILU(1) on v_f (job 1485071, xeonmaxq, 32
+# ranks, RESTART=True, otherwise the settings of main_run; ~/aneurismFSI/restart_400k_qg.sh on eX3):
+#   F=fieldsplit_v_0_fieldsplit_f_
+#   SOLVER_OPTIONS_UPDATE="{'${F}pc_type': 'asm', '${F}pc_asm_overlap': 2, '${F}sub_pc_type': 'ilu', '${F}sub_pc_factor_levels': 1}"
+# It failed at t = 1.040 the same way, after a 15-iteration Newton step at t = 1.039: the numerical mode
+# that grows at dt = 1e-3 at this flow (measurement-caveats.md, item 28), not the preconditioner. A 400k qg
+# result would need dt of about 2.5e-4. Nothing more was submitted.
 #
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail

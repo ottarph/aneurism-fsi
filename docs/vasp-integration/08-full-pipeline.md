@@ -178,10 +178,14 @@ and `<name>_<scale>_dt<dt>`, with `qv` for VaSP's scale and `qg` for the generat
   is consistent with the shorter flow extensions and the wider lumen of the old meshes.
 - **The generator's scale (2.86 times the flow):**
   - The inflation needs dt = 0.0025, and the main runs need ILU(1) on the fluid velocity block.
-  - 400k failed in the second cycle.
-  - dt = 1e-3 does not resolve a ~130 Hz oscillation (item 28). The cycle means of dV, p_mean and wss_mean
-    still hold to 3% against dt = 1e-4, but the instantaneous force, dome displacement and peak wall shear
-    stress do not.
+  - At dt = 1e-3 (θ = 0.501), a numerical mode of about 125 Hz grows about tenfold from the start of the
+    second cycle (item 28). The qg runs at dt = 1e-3 are unstable in this sense, not only under-resolved.
+    At dt = 1e-4 the mode stays small and decays.
+  - The cycle means of dV, p_mean and wss_mean still hold to 3% against dt = 1e-4, but the instantaneous
+    force, dome displacement and peak wall shear stress do not.
+  - 400k failed in the second cycle, most likely from this mode. With a stronger preconditioner it failed
+    four steps later. A 400k qg result would need a smaller dt, not a stronger preconditioner.
+- **Solid probes:** on X_1, 10–22 of the 50 return NaN, since they were placed on the imaged wall (item 29).
 
 ### Meshes
 
@@ -300,6 +304,7 @@ with the Jacobian assembled in every Newton iteration.
 | 800k qv | 1484084 | xeonmaxq, 56 | 1 h 49 min | 2.33 / 4 | 171 | 12.5 | 758 | 0.878 |
 | 200k qg | 1484729 | xeonmaxq, 32 | 1 h 53 min | 4.71 / 8 | 946 | 21.4 | 2069 | 0.885 |
 | 400k qg | 1484730 | xeonmaxq, 32 | failed at t = 1.036 after 1 h 56 min | | | 20.7 | 1598 | 0.882 |
+| 400k qg, ASM(2) restart | 1485071 | xeonmaxq, 32 | failed at t = 1.040 after 5 min (from t = 1.025) | | | | | |
 | 800k qg | 1484136, 1484728 | defq, 56 | 39 min to t = 0.204 (failed, ILU(0)), then 16 h 23 min from t = 0.2 | 5.29 / 9 | 1348 | 36.5 | 2213 | 0.856 |
 | 200k qg, dt = 1e-4 | 1484731 | xeonmaxq, 32 | 7 h 44 min | 2.66 / 5 | 252 (of 9511 steps) | 2.1 | 2064 | 0.885 |
 | old 200k X_1, qv | 1484096 | xeonmaxq, 32 | 47 min | 2.26 / 4 | 190 | 5.7 | 667 | 0.885 |
@@ -321,7 +326,8 @@ sac against the imaged mesh:
 | `vasp08_800k` | −54.16 mm³ | −57.62 mm³ |
 | `final_mesh_200k` | −55.87 mm³ | |
 
-u_n is left out of the tables. The dome node lies 270–620 µm from `DOME_POINT` (380 µm on 800k, 617 µm on
+The solid probes are not used: on X_1, 10–22 of the 50 return NaN in every step (item 29), and many of the
+rest lie on the clamped wall (item 25). No QoI uses the probes. u_n is left out of the tables. The dome node lies 270–620 µm from `DOME_POINT` (380 µm on 800k, 617 µm on
 200k), so u_n is measured at a different point on each mesh.
 
 **VaSP's scale, across resolutions** (`figures/vasp08_qv_resolutions.png`). Time means, and the difference
@@ -339,11 +345,12 @@ from 800k: of the means, and the largest pointwise difference relative to the la
   are resolved enough at VaSP's scale.
 - **The old meshes differ systematically:** p_mean and F are 20–24% lower on the old 200k mesh, imaged
   or predeformed, and wss_mean 6–9% lower.
-  - p_mean is the mean pressure on the sac relative to the zero pressure at the outlets. The new outlets lie
-    5–8 mm further downstream (the flow extensions), and Poiseuille gives about 20 Pa for the extra MCA
-    length alone.
-  - The lumen of the new meshes lies about 40 µm inside the surface (item 24), so the vessels are narrower
-    and the wall shear stress higher.
+  - p_mean is the mean pressure on the sac relative to the zero pressure at the outlets. The gap is 43 Pa
+    (178.5 against 134.8 Pa).
+  - The new outlets lie 5–8 mm further downstream (the flow extensions). Poiseuille gives about 20 Pa for the
+    extra MCA length alone, about half of the gap.
+  - The other plausible part is the lumen, about 40 µm narrower on the new meshes (item 24). The resistance
+    goes as 1/r⁴, and the narrower vessels also raise the wall shear stress.
   - Both are estimates of the size, not a check.
 - **The pre-deformation works on both mesh families:** on X_1, the mean sac volume ends 10–11 mm³ below the
   imaged geometry, on the new and on the old meshes. The run on the imaged mesh ends 56 mm³ above it.
@@ -365,8 +372,8 @@ the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its fi
 - **The resolution matters more than at VaSP's scale.** wss_max at peak systole is about twice as high on
   800k (300 Pa against 150–190 Pa), and wss_mean differs by 6–8%. dV differs by 6–7%, against 5% at
   VaSP's scale. p_mean and the mean force components agree within 2%.
-- **But dt = 1e-3 does not resolve an oscillation at this scale** (next paragraph), so these 800k numbers are
-  not converged in time. |F| is the most affected, since the oscillation is in F_x and F_z.
+- **But at dt = 1e-3 a numerical mode grows at this scale** (next paragraph), so these numbers are not
+  converged in time. |F| is the most affected, since the oscillation is in F_x and F_z.
 
 **The dt check, 200k qg** (`figures/vasp08_qg_dt.png`). Against dt = 1e-4:
 
@@ -379,17 +386,33 @@ the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its fi
 | \|F\| | 24.2 mN | +27% (58%) |
 
 - **The means of dV, p_mean and the wall shear stress hold to 3%** between the two time steps.
-- **dt = 1e-3 under-resolves a mode of about 125–135 Hz** (new caveat item 28):
-  - At dt = 1e-3 it has 8 steps per period. It grows from early diastole on and is largest in F_x, F_z and
-    u_n: F_x rms 15 mN on 200k and 22 mN on 800k, u_n rms 27 and 52 µm, after removing the slow part
-    over 1.4–1.9 s.
-  - At dt = 1e-4 the same mode (132 Hz in F_x) has an rms of 0.6 mN in F_x and 2.4 µm in u_n, 25 and 11
-    times less.
-  - It is absent at VaSP's scale: F_x rms 0.01 mN, with the largest peak of its spectrum at 4 Hz, a
-    harmonic of the cycle.
-  - So the instantaneous F, u_n and wss_max of the dt = 1e-3 qg runs carry a numerical oscillation. Their
-    cycle means of dV, p_mean and wss_mean are still good to about 3%.
-  - A resolution study at qg would need dt ≈ 2.5e-4 or less.
+- **At dt = 1e-3 a mode of about 125 Hz grows** (new caveat item 28). It is a numerical instability at this
+  flow, with θ = 0.501, not only an under-resolved oscillation.
+
+  F_x rms in mN, after removing a 25 ms moving mean, in 0.1 s windows from t = 0.1 to 1.8 s. The second
+  cycle starts with the window at t = 1.0 s:
+
+  | Run | First cycle | Second cycle |
+  |---|---|---|
+  | 200k qg, dt = 1e-3 | 0.0 0.7 1.3 1.5 1.6 1.8 1.9 1.9 1.8 | 2.9 5.5 9.7 11.5 13.6 14.8 16.3 16.4 15.8 |
+  | 400k qg, dt = 1e-3 | 0.0 0.6 1.6 1.9 2.0 2.2 2.4 2.2 2.0 | (fails at t = 1.036–1.040) |
+  | 800k qg, dt = 1e-3 | 0.0 0.6 1.6 2.1 2.3 2.3 2.4 2.6 2.6 | 4.0 7.3 13.3 17.4 22.7 23.2 22.2 23.0 23.6 |
+  | 200k qg, dt = 1e-4 | 0.0 0.5 0.9 0.7 0.6 0.4 0.4 0.3 0.2 | 0.3 1.0 1.3 1.0 1.0 0.6 0.5 0.4 0.3 |
+  | 800k qv, dt = 1e-3 | 0.0 throughout (below 0.05) | 0.0 throughout |
+
+  The parent session measured this independently (`~/aneurismFSI/osc.py` on eX3), and the numbers are
+  reproduced here from the QoI files.
+
+  - **First cycle:** at dt = 1e-3 the mode is flat at about 2 mN.
+  - **Second cycle:** it grows about tenfold from t ≈ 1.0 and saturates at 16 mN on 200k and 23 mN on
+    800k. At dt = 1e-3 it has 8 steps per period. u_n carries it too: rms 27 and 52 µm over 1.4–1.9 s.
+  - **At dt = 1e-4** the same mode (132 Hz in F_x) stays at 1.3 mN or less and decays. That is 25 times
+    less in F_x and 11 times less in u_n over 1.4–1.9 s.
+  - **At VaSP's scale** it is absent at dt = 1e-3.
+  - **Consequences:**
+    - The instantaneous F, u_n and wss_max of the dt = 1e-3 qg runs carry a growing numerical oscillation.
+    - Their cycle means of dV, p_mean and wss_mean are still good to about 3% on 200k.
+    - A resolution study at qg would need dt ≈ 2.5e-4 or less.
 
 **Solver notes.**
 
@@ -411,7 +434,20 @@ the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its fi
   - Up to t = 1.034, FGMRES took 12–13 iterations per solve.
   - At t = 1.035, Newton needed 9 iterations, with about 21 FGMRES iterations each.
   - At t = 1.036, the second solve hit FGMRES's 200-iteration limit.
-  - 800k qg passed the same time. The run was not restarted (it would be a run outside the matrix).
+  - 800k qg passed the same time.
+  - **Restarted with ASM(2) + ILU(1) on v_f** (user's request, via the parent session): job 1485071,
+    xeonmaxq, 32 ranks. It ran from the t = 1.025 checkpoint with `RESTART=True` and otherwise the
+    settings of `main_run`, using `~/aneurismFSI/restart_400k_qg.sh` on eX3.
+    - It passed t = 1.036, with FGMRES at 25–41 per step and about 9.5 s per step.
+    - At t = 1.039, Newton took 15 iterations, with the residual going up and down: 8e-2, 1.4e-4, 2.9e-6,
+      1.2e-4, …, 1.1e-7.
+    - At t = 1.040 Newton stalled, and FGMRES hit 200 in its fifth iteration. The job failed after
+      5 min 39 s.
+    - So the failure comes from the growing mode (item 28), not from the preconditioner. A 400k qg result
+      would need a smaller dt, about 2.5e-4, not a stronger preconditioner. Nothing more was submitted.
+    - The restart wrote `<run>_from_t1.0250.bp` (and `_p`, `_cell_tags`) next to the first output. It
+      continued the QoI and Newton files to t = 1.039 and 1.040, rewriting 1.026–1.036 without repeated
+      times, so `qoi_compare.py` reads them as before.
   - Over its first cycle, [0.1, 0.951] s, it lies between 200k and 800k. Its means of dV, wss_mean,
     p_mean and |F| are within 2% of 800k (200k: within 5.4%). Its wss_max is like that of 800k (+2.6%,
     against −24.5% on 200k).

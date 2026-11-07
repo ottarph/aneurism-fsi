@@ -16,7 +16,11 @@ import ufl
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
-from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
+from xfsi_solver.mesh_motion import (
+    biharmonic_c0ip_mesh_motion,
+    default_mesh_motion_solver_options,
+    harmonic_mesh_motion,
+)
 from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
@@ -169,14 +173,16 @@ def solve(
     },
     solver_options=None,
     mesh_motion_type=None,
-    rho_f=1.0e3,
-    nu_f=1.0e-3,
+    rho_f=1025.0,
+    nu_f=3.5e-3 / 1025.0,  # kinematic viscosity, mu_f / rho_f with mu_f = 3.5e-3 Pa s
     rho_s=1.0e3,
-    mu_s=2.0e6,
-    nu_s=None,
+    mu_s=1.0e6 / (2.0 * (1.0 + 0.45)),  # E = 1 MPa, nu_s = 0.45
+    nu_s=0.45,
     lambda_s=None,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
+    p_in_max=5333.0,  # (40 mmHg)
+    t_ramp_p=0.05,
     absolute_theta_shift=None,
     relative_theta_shift=None,
     checkpoint_dir=None,
@@ -195,96 +201,37 @@ def solve(
     newton_log_path=None,
     snes_converged_reason_on=True,
 ):
-    """Solve the 3d FSI benchmark of Failer & Richter (J. Sci. Comput. 82:28, 2020, Sect. 5.1.2), an
-    elastic beam attached to a cylinder in a channel of square cross section, with Newton's method on
-    the velocity and pressure only.
+    """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
+    turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
+    wall that deforms only around the aneurysm sac (``FacetTag.FSI``, ``FacetTag.OUTER_FREE``) and is clamped
+    elsewhere, driven by a parabolic inflow of mean velocity ``U_in`` along the averaged inlet normal and a
+    pressure load ``p_in_max`` on the solid side of the FSI interface, both ramped up linearly from rest over
+    ``t_ramp_u`` and ``t_ramp_p``. The outlets are traction free. The turtleFSI runs had a plug inflow
+    instead, of the same flux.
 
-    This is the 3d version of fsi2_simplified.py, with the benchmark set-up of threeDfsi_c0ip.py: the
-    physical constants, by default those of the 3d configuration in Table 1 of Failer & Richter (with
-    neither ``nu_s`` nor ``lambda_s`` given, ``lambda_s = 8.0e6``), the bi-parabolic inflow with mean
-    ``U_bar``, ramped up over 0 <= t < 1, and the QoIs: the drag and the lift on the cylinder and the
-    beam, and the displacement of the point B = (0.9, 0.2, 0.3) on the back face of the beam.
+    The solver is that of threeDfsi_simplified.py, Newton's method on the velocity and pressure only, with
+    the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
+    ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The (v, p) solve is set by ``solver_options``:
+    ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
+    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
+    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells,
+    by MUMPS LU, and the fluid dofs, by block Jacobi with ILU(0). The mesh at ``mesh_path`` is the XDMF file
+    from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those of
+    ``threeDfsi_simplified.solve``.
 
-    The solid stress is written in terms of v through the kinematic relation, and the Jacobian is that
-    of the momentum and continuity equations with respect to (v, p), solved as ``solver_options`` sets:
-    with ``DEFAULT_DIRECT_SOLVER_OPTIONS``, by MUMPS LU, or by FGMRES on a nest Jacobian, preconditioned
-    by the block upper triangular Schur complement factor, with one BoomerAMG V-cycle (strong threshold
-    0.5, as hypre recommends in 3d) on the selfp approximation of the Schur complement and, for the
-    velocity block,
+    As in threeDfsi_simplified, with ``predict_displacements=True``, the default, the displacements are
+    predicted from the velocity of the previous step, u_s = u_s_old + dt * v_old and the same on the FSI
+    interface for u_f, with its mesh motion, by an initial-guess hook before each Newton solve. With
+    ``gamma_reassemble=None``, the Jacobian is reassembled in every Newton iteration instead of reused,
+    and with ``newton_log_path``, every Newton iterate is recorded in that file by
+    ``xfsi_solver.tools.newton_log.NewtonLog``.
 
-    - by default, with ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, as in the K_c options of threeDfsi_c0ip, one
-      GAMG V-cycle (rigid body modes as near-nullspace, three under-relaxed SOR steps per level);
-    - with ``MUMPS_ON_SOLID`` and ``requires_v_sub_IS=True``, a multiplicative fieldsplit into the
-      velocity dofs on solid cells (with the interface), solved by MUMPS LU, and the fluid dofs, by
-      block Jacobi with ILU(0) on each rank. The solid rows are dominated by the solid stiffness, where
-      GAMG's SOR smoothing, Jacobi between ranks, depends on the partition; the exact solve does not.
-      The fluid rows are dominated by the mass, which needs no coarse grid.
-
-    ``requires_v_sub_IS=True`` builds the index sets of the inner split, and leaves the rigid body modes
-    off the velocity block; it is needed with, and only with, a fieldsplit of the velocity block.
-
-    The displacements are not unknowns of the Newton system: after each linear solve, a post-solve hook
-    of the KSP updates v to the next iterate and sets the displacements from the kinematic relation,
-    node by node: the solid displacement u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), and the
-    same at the interface dofs of the fluid displacement u_f, which the mesh motion
-    ``mesh_motion_type``, one of the functions of ``xfsi_solver.mesh_motion``, by default
-    ``biharmonic_c0ip_mesh_motion``, the mesh motion of threeDfsi_c0ip, extends into the fluid, before
-    SNES evaluates the residual there. The interface values come from v on the fluid cells, so no values
-    pass between the meshes. The mesh motion does not couple the x, y and z components, which have the
-    same matrix, so only the x component is factorized, by MUMPS once for the whole run, and the three
-    components are solved with that factorization at once, by one MatMatSolve: by Cholesky for the
-    symmetric positive definite C0IP matrix, as in threeDfsi_c0ip, and by LU for the other mesh motions.
-    ``mesh_motion_options``, the PETSc options of its KSP, replace that default. The quadrature degree
-    of the mesh motion forms is capped at ``mesh_motion_max_quadrature_degree``, by default 8, as
-    threeDfsi_c0ip caps its C0IP forms: UFL estimates degree 12 on the facets for P2 on the P2
-    tetrahedral mesh, and the mesh motion residual is assembled in every Newton iteration. This cap is
-    required too, and None raises ``ValueError``.
-
-    As in fsi2_simplified, with ``predict_displacements=True``, the default, the displacements are also
-    set before each Newton solve, by an initial-guess hook of the SNES, as after a linear solve but from
-    the velocity of the previous step: u_s = u_s_old + dt * v_old, the same on the interface for u_f,
-    and its mesh motion. Without it, u_f in the initial guess is still the fluid displacement of the
-    previous step, so the mesh velocity (u_f - u_f_old) / dt in its residual vanishes, and the first
-    Newton step, whose Jacobian has no derivative through the mesh motion, is followed by a mesh update
-    by the displacement of a whole time step. In fsi2_simplified on mesh_sec, the prediction cut the
-    first-iteration contraction from 0.16 to 3e-3, and the time per step by 11% with the default
-    Jacobian reuse and by 27% without (notes/newton-convergence/report.md).
-
-    The Jacobian is reassembled when the residual norm decreased by less than a factor
-    ``gamma_reassemble`` in the last Newton iteration, and otherwise reused, also across time steps;
-    with ``gamma_reassemble=None``, it is reassembled in every Newton iteration.
-
-    With ``newton_log_path``, every Newton iterate is recorded in that file by
-    ``xfsi_solver.tools.newton_log.NewtonLog``, with the norms on the blocks v and p, as in
-    fsi2_simplified.
-
-    Checkpoints store the displacement as one function u on the parent mesh, with v and p, as the 3d
-    solvers do, so runs can restart from or start from each other's states. They hold no field of the
-    mesh motion, which each solve computes again, so a run can also start from the state of a run with
-    another mesh motion.
-
-    With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is
-    also kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, from which a run
-    starts with ``initial_state_dir``, by ``xfsi_solver.tools.checkpoint.SnapshotWriter``: a time
-    after ``T`` raises ``ValueError``, and a new run removes the snapshots of an earlier run in
-    ``snapshot_dir``, while a restart keeps those up to the step it resumes from.
-
-    The quadrature degree of the residual, and so of its Jacobian, and of the drag and lift is capped
-    at ``max_quadrature_degree``, by default 8, as in threeDfsi_c0ip: integrals for which UFL estimates
-    a higher degree are integrated inexactly at that degree, and the others keep their estimate. The
-    cap is required, and ``max_quadrature_degree=None`` raises ``ValueError``. The other arguments are
-    those of ``threeDfsi_c0ip.solve``.
-
-    Returns the statistics of the time steps of this run: the wall time of the time loop,
-    ``elapsed_time``, ``num_steps``, ``num_newton_iterations``, ``num_linear_iterations``,
-    ``num_assemblies`` of the Jacobian, and per step, ``iterations_per_step``, ``assemblies_per_step``,
-    ``linear_iterations_per_step`` and the wall time ``step_times``. The counts are the same on every
-    rank; the wall times are those of each rank.
-
-    With ``snes_converged_reason_on=False``, the SNES does not print why each Newton solve stopped.
-    Printing it makes PETSc keep a stdout viewer for the communicator of the mesh, in a table of
-    fixed size, until PetscFinalize, so a process that creates a few hundred meshes, such as the
-    test suite, which turns it off in tests/conftest.py, overflows the table and crashes.
+    With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is also
+    kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, by
+    ``xfsi_solver.tools.checkpoint.SnapshotWriter``, from which a run starts with ``initial_state_dir``.
+    A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
+    to the step it resumes from. ``solve`` returns the Newton statistics of the run, as
+    ``threeDfsi_simplified.solve`` does.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     if max_quadrature_degree is None:
@@ -298,14 +245,12 @@ def solve(
             "be None: its residual is assembled in every Newton iteration"
         )
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
-    if nu_s is None and lambda_s is None:
-        lambda_s = 8.0e6
     lambda_s_val = lame_lambda(mu_s, nu_s, lambda_s)
 
     if solver_options is None:
         solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     if mesh_motion_type is None:
-        mesh_motion_type = biharmonic_c0ip_mesh_motion
+        mesh_motion_type = harmonic_mesh_motion
 
     # load mesh and meshtags
 
@@ -407,6 +352,7 @@ def solve(
     rho_s = dolfinx.fem.Constant(mesh, rho_s)
     mu_s = dolfinx.fem.Constant(mesh, mu_s)
     lambda_s = dolfinx.fem.Constant(mesh, lambda_s_val)
+    p_in = dolfinx.fem.Constant(mesh, 0.0)
 
     t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
     dt = dolfinx.fem.Constant(mesh, dt_val)
@@ -685,6 +631,9 @@ def solve(
     u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
     residual += theta * A_E_solid(u_s_condensed)
     residual += (1.0 - theta) * A_E_solid(u_s_old)
+
+    # Pressure load driving solid
+    residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -967,6 +916,7 @@ def solve(
         t = t0 + (step + 1) * dt_val
 
         inflow_bc_func.x.array[:] = inflow_profile.x.array * (1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0))
+        p_in.value = p_in_max if t_ramp_p is None else p_in_max * min(t / t_ramp_p, 1.0)
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]

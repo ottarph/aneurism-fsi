@@ -87,6 +87,7 @@ DEFAULT_ITERATIVE_SOLVER_OPTIONS = (
     DEFAULT_SOLVER_OPTIONS
     | {
         "ksp_converged_reason": None,
+        # "ksp_monitor": None,
         "ksp_type": "fgmres",
         # On the medium mesh, rtol 1e-4 kept the Newton iterations of 1e-5 with a fifth fewer FGMRES
         # iterations (notes/fsi3d/implementation-log.md).
@@ -428,9 +429,14 @@ def solve(
         restart=restart,
     )
 
+    # The mesh does not move (the displacement is the field u), so it is written once and not in every
+    # snapshot, where it took about two thirds of the space. BP4, which the ParaView in use reads.
     writers = []
     if vtx_save_every is not None:
-        writers = [dolfinx.io.VTXWriter(comm, output_path, [u, v]), dolfinx.io.VTXWriter(comm, output_path_p, [p])]
+        writers = [
+            dolfinx.io.VTXWriter(comm, path, functions, engine="BP4", mesh_policy=dolfinx.io.VTXMeshPolicy.reuse)
+            for path, functions in [(output_path, [u, v]), (output_path_p, [p])]
+        ]
 
     # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
     measure_qois = aneurysm_qois(
@@ -905,6 +911,9 @@ def solve(
     PETSc.Sys.Print()
     mesh.comm.barrier()
 
+    # Decimals of t in the step print: those of dt, so that every step shows a different time
+    t_decimals = len(np.format_float_positional(dt_val, trim="-").partition(".")[2])
+
     first_step = step
     num_newton_iterations = 0
     num_linear_iterations = 0
@@ -922,7 +931,7 @@ def solve(
         u_s_old.x.array[:] = u_s.x.array[:]
         u_f_old.x.array[:] = u_f.x.array[:]
 
-        PETSc.Sys.Print(f"\n{t = :.3f}")
+        PETSc.Sys.Print(f"\nt = {t:.{t_decimals}f}")
 
         if newton_log_path is not None:
             newton_log.start_step(t)
@@ -1025,10 +1034,11 @@ def main():
     )
     args = parser.parse_args()
 
-    mesh_path = "data/meshes/fsi3d/mesh_sec_medium.xdmf"
-    run_name = "threeDfsi_simplified_medium"
-    dt_val = 0.004
-    T = 10.0 + 8 * dt_val
+    mesh_path = "new_meshes/final_mesh_100k_tagged.xdmf"
+    run_name = "aneurismFSI_final_mesh_100k"
+    dt_val = 0.0001
+    T = 1.0 + 4 * dt_val
+    T = 0.0 + 4 * dt_val
     output_path = f"output/pv/{run_name}.bp"
     output_path_p = f"output/pv/{run_name}_p.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
@@ -1044,13 +1054,10 @@ def main():
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
-    # requires_v_sub_IS = False
-    solver_options = MUMPS_ON_SOLID
-    requires_v_sub_IS = True
-    restart = args.restart
-    initial_state_dir = args.initial_state_dir
-    if not initial_state_dir:
-        initial_state_dir = "output/checkpoints/threeDfsi_mixed_medium"
+    # solver_options = MUMPS_ON_SOLID
+    # requires_v_sub_IS = True
+    solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
+    requires_v_sub_IS = False
     solve(
         mesh_path=mesh_path,
         T=T,
@@ -1069,8 +1076,8 @@ def main():
         mesh_motion_max_quadrature_degree=mesh_motion_max_quadrature_degree,
         solver_options=solver_options,
         requires_v_sub_IS=requires_v_sub_IS,
-        restart=restart,
-        initial_state_dir=initial_state_dir,
+        restart=args.restart,
+        initial_state_dir=args.initial_state_dir,
     )
 
     if MPI.COMM_WORLD.rank == 0:

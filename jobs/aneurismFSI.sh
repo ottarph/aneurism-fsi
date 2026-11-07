@@ -15,6 +15,15 @@
 # its own DT, and only reads from the earlier run's directory. Such a run that stopped is resumed
 # with RESTART=True, without INITIAL_STATE_RUN.
 #
+# SNAPSHOT_TIMES keeps the state at the time steps closest to these times, each in
+# RUN_DIR/snapshots/t<t>, named by the time reached (see xfsi_solver.tools.checkpoint.SnapshotWriter),
+# besides the restart checkpoints every CHECKPOINT_EVERY steps, which overwrite each other. Separate
+# the times by spaces, since sbatch ends a variable of --export at a comma:
+#   sbatch --export=ALL,SNAPSHOT_TIMES="0.2 0.4 0.6" jobs/aneurismFSI.sh
+# A restart needs the same SNAPSHOT_TIMES to write the snapshots after its checkpoint. With
+# INITIAL_STATE_SNAPSHOT, e.g. t0.4000, a new run starts from that snapshot of INITIAL_STATE_RUN
+# instead of its latest checkpoint.
+#
 # SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
 # mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs
@@ -23,11 +32,13 @@
 #
 # PREDICT_DISPLACEMENTS sets the displacements from dt * v_old before each Newton solve, the default
 # upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
-# GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration.
+# GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration. Its default here stays
+# 0.2, as in upstream's job script, although solve() now defaults to 0.1, the best of upstream's
+# runs of threeDfsi_simplified.
 #
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
-# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, VTX output, QoI
-# figures and a record of the code version and arguments. The job log goes to
+# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots, VTX
+# output, QoI figures and a record of the code version and arguments. The job log goes to
 # ~/aneurismFSI/logs, which Slurm does not create: make it before the first submission,
 #   mkdir -p ~/aneurismFSI/logs
 #
@@ -71,6 +82,8 @@ RUNS=${RUNS:-/home/hellanottar/aneurismFSI/runs}
 RUN_NAME=${RUN_NAME:-aneurismFSI_final_mesh_100k}
 RUN_DIR=$RUNS/$RUN_NAME
 INITIAL_STATE_RUN=${INITIAL_STATE_RUN:-}
+INITIAL_STATE_SNAPSHOT=${INITIAL_STATE_SNAPSHOT:-}
+SNAPSHOT_TIMES=${SNAPSHOT_TIMES:-}
 
 # Arguments of solve()
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
@@ -127,11 +140,32 @@ fi
 
 INITIAL_STATE_DIR=None
 if [[ -n $INITIAL_STATE_RUN ]]; then
-    if [[ ! -d $RUNS/$INITIAL_STATE_RUN/checkpoints ]]; then
-        echo "No checkpoints in $RUNS/$INITIAL_STATE_RUN to start from" >&2
+    initial_state_path=$RUNS/$INITIAL_STATE_RUN/checkpoints
+    if [[ -n $INITIAL_STATE_SNAPSHOT ]]; then
+        initial_state_path=$RUNS/$INITIAL_STATE_RUN/snapshots/$INITIAL_STATE_SNAPSHOT
+    fi
+    if [[ ! -d $initial_state_path ]]; then
+        echo "No checkpoints in $initial_state_path to start from" >&2
         exit 1
     fi
-    INITIAL_STATE_DIR="\"$RUNS/$INITIAL_STATE_RUN/checkpoints\""
+    INITIAL_STATE_DIR="\"$initial_state_path\""
+elif [[ -n $INITIAL_STATE_SNAPSHOT ]]; then
+    echo "INITIAL_STATE_SNAPSHOT needs INITIAL_STATE_RUN, the run whose snapshot to start from" >&2
+    exit 1
+fi
+
+SNAPSHOT_DIR=None
+SNAPSHOT_TIMES_TUPLE="()"
+if [[ -n $SNAPSHOT_TIMES ]]; then
+    for time in $SNAPSHOT_TIMES; do
+        if [[ ! $time =~ ^[0-9.eE+-]+$ ]]; then
+            echo "SNAPSHOT_TIMES must be numbers separated by spaces, not \"$SNAPSHOT_TIMES\"" >&2
+            exit 1
+        fi
+    done
+    SNAPSHOT_DIR="\"$RUN_DIR/snapshots\""
+    # "0.2 0.4" -> (0.2,0.4,)
+    SNAPSHOT_TIMES_TUPLE="($(echo $SNAPSHOT_TIMES | tr ' ' ','),)"
 fi
 
 # A fresh run must not overwrite an earlier one; a restart needs its checkpoints.
@@ -171,6 +205,8 @@ $REQUIRES_V_SUB_IS_ARG
     vtx_save_every=$VTX_SAVE_EVERY,
     restart=$RESTART,
     initial_state_dir=$INITIAL_STATE_DIR,
+    snapshot_dir=$SNAPSHOT_DIR,
+    snapshot_times=$SNAPSHOT_TIMES_TUPLE,
     gamma_reassemble=$GAMMA_REASSEMBLE,
     predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,

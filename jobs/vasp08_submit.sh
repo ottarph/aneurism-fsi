@@ -52,6 +52,7 @@
 # (exported before sbatch, with --export=ALL): 800k qg continued from its checkpoint with RESTART=True (1484728,
 # defq, 56 ranks; VTX output to t = 0.203 in <run>.bp and from t = 0.2 in <run>_from_t0.2000.bp), and 200k
 # qg (1484729), 400k qg (1484730) and 200k qg at dt = 1e-4 (1484731, after the other xeonmaxq runs) anew.
+# 400k qg failed even so, at t = 1.036 (FGMRES at 200 after a stalled Newton step); it was not restarted.
 #
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail

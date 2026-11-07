@@ -160,4 +160,264 @@ Rough cost:
 
 ## Outcome
 
-To be written when the work is done.
+Code: `jobs/vasp_generate_meshes.sh` (meshing, solid probes, tagging), `mesh_check.py` (mesh checks),
+`jobs/vasp08_submit.sh` (the run matrix on eX3, with the changes made on the way in its header),
+`predeform_check.py volume` and `qoi_compare.py` (the comparison), each with tests. Meshes and runs are not in
+git: the meshes are in `meshes/vasp08/<name>/` and `new_meshes/<name>_tagged.*` on the workstation (this
+worktree) and in the eX3 checkout; the runs are in `~/aneurismFSI/runs/` on eX3: `predeform_<name>_<scale>_*`
+and `<name>_<scale>_dt<dt>`, with `qv` for VaSP's scale and `qg` for the generator's.
+
+**In short:**
+
+- **Meshes:** the three meshes (174k, 357k, 743k cells) are VaSP's own, with a 0.25 mm wall, and their lumen
+  lies about 40 µm inside the surface (item 24).
+- **Pre-deformation:** X_1 has the same residual at every resolution and both scales, about a third of the
+  inflation at the worst point.
+- **VaSP's scale:** the main runs converge across resolutions within 1–5%.
+- **The old meshes** give 20–24% lower pressure and force on the sac, and 6–9% lower wall shear stress. This
+  is consistent with the shorter flow extensions and the wider lumen of the old meshes.
+- **The generator's scale (2.86 times the flow):**
+  - The inflation needs dt = 0.0025, and the main runs need ILU(1) on the fluid velocity block.
+  - 400k failed in the second cycle.
+  - dt = 1e-3 does not resolve a ~130 Hz oscillation (item 28). The cycle means of dV, p_mean and wss_mean
+    still hold to 3% against dt = 1e-4, but the instantaneous force, dome displacement and peak wall shear
+    stress do not.
+
+### Meshes
+
+`vasp-generate-mesh -i <name>.vtp -viz False -st constant -stp 0.25 -sch5 0.001 -c <c>`, VaSP's defaults
+otherwise (the diameter method, no smoothing, flow extensions of 5, 2 sublayers in fluid and solid). Each took
+1–2 min on the workstation, with no segmentation fault at exit this time.
+
+- **Units:** `-sch5 0.001` scales only the coordinates of the `.h5`. `_info.json` (areas, opening points,
+  `mean_flow_rate`) and the fluid probes stay in the surface's mm; make_tagged_mesh.py scales the probes by
+  1e-3 (it detects the unit) and prints the length unit against `_info.json` (0.999). `--scale-factor`
+  would scale everything, but also the thickness and the resampling step, and is not combined with `-sch5`.
+- **Coarsening factor:** the cell count goes as about c^-2.6 (817,386 cells at c = 1.0).
+
+| Name | c | Cells: fluid + solid = total | Off target | FSI facets | Mean FSI edge | Min mean-ratio q, fluid / solid |
+|---|---|---|---|---|---|---|
+| `vasp08_200k` | 1.84 | 122,062 + 52,110 = 174,172 | +2.5% | 1,258 | 0.60 mm | 0.178 / 0.203 |
+| `vasp08_400k` | 1.37 | 264,859 + 92,424 = 357,283 | −2.0% | 2,216 | 0.45 mm | 0.201 / 0.280 |
+| `vasp08_800k` | 1.04 | 579,788 + 163,374 = 743,162 | +0.1% | 3,883 | 0.34 mm | 0.149 / 0.304 |
+| `final_mesh_200k` | | 123,815 + 46,134 = 169,949 | | 2,404 | 0.46 mm | 0.205 / 0.252 |
+| `final_mesh_400k` | | 280,400 + 84,084 = 364,484 | | 4,306 | 0.35 mm | 0.214 / 0.294 |
+| `final_mesh_800k` | | 598,101 + 144,564 = 742,665 | | 8,021 | 0.25 mm | 0.202 / 0.248 |
+
+- **The split:** the solid takes 30%, 26% and 22% of the cells, against 27%, 23% and 19% on the old meshes.
+- **The sac is coarser.** The diameter method sizes the cells by the distance to the centreline, so the wide
+  sac gets large cells and the thin ACA small ones. At the same total, the new meshes have about half the FSI
+  facets of the old ones: on the sac, `vasp08_800k` is like `final_mesh_400k` (0.34 mm edges) and
+  `vasp08_400k` like `final_mesh_200k`.
+
+**Checks** (`mesh_check.py`, inside the FSI sphere):
+
+- **Wall thickness:** 0.249 mm in the mean from the outer wall to the interface and 0.250 mm at most, on all
+  three (minimum 0.20–0.22 mm, at a few vertices near the edge of the sphere, where the outer wall turns).
+- **Lumen against the surface:** the interface vertices lie 43 µm from the surface in the mean, up to 0.10 mm,
+  the same at all three resolutions, and 37–38 µm inside it in the signed mean. The old meshes lie 5–9 µm
+  from it. The cause is VaSP's Laplacian smoothing of the whole surface after the flow extensions, which
+  `no_smooth` does not turn off (new caveat item 24). So the sac has 220–222 mm² of FSI wall, against
+  227–228 mm² on the old meshes.
+- **The FSI sphere** sits on the sac as on the old meshes (the same wall area, less the 3% of the smoothing).
+- **Openings,** from the mesh and `_info.json` (VaSP flattens each into a plane after meshing):
+
+  | Opening | Area (surface) | Area, 200k / 400k / 800k | Centroid | Moved from `final_mesh_200k` |
+  |---|---|---|---|---|
+  | inlet (ICA) | 11.53 mm² | 11.34 / 11.45 / 11.52 mm² | (23.88, −7.17, 11.44) mm | 7.7 mm upstream |
+  | MCA | 5.51 mm² | 5.39 / 5.42 / 5.47 mm² | (40.75, 24.25, 20.38) mm | 7.6 mm downstream |
+  | ACA | 2.01 mm² | 1.94 / 1.96 / 1.96 mm² | (16.01, 24.97, 23.77) mm | 5.4 mm downstream |
+
+  The ids differ between the meshes (VMTK's order): the inlet is 2, 3, 2 and `OUTLET_1` is the MCA on 200k
+  and the ACA on 400k and 800k. make_tagged_mesh.py reads them from `_info.json`, so the inlet is right on
+  all three; no QoI depends on the outlet order (item 26).
+- **Probes:** 25 fluid probes from the generator, two of them in the sac; 50 solid probes from
+  `vasp-generate-solid-probe` with the bounding box of the sphere (its region is a box) and numpy's seed 0,
+  of which 20, 29 and 14 lie outside the sphere, on the clamped wall (item 25).
+- **Warnings:** `vtkvmtkDolfinWriter: Found boundary cells not on boundary!` on every mesh; the tags are
+  complete (every legacy facet id is found, the tagged meshes have all FacetTags).
+
+### Flow scales
+
+- **qv,** VaSP's: `Q_MEAN` = 1.25e-6 m³/s.
+- **qg,** the generator's: `mean_flow_rate` in `_info.json` is 0.31 × `inlet_area` in units of the surface,
+  0.31 × 11.533 = 3.5753 (m/s × mm²), so **Q = 3.5753e-6 m³/s**, the same in all three files, since the area
+  is measured on the surface before meshing. The discrete inlet of `vasp08_800k` (11.520 mm²) would give 0.1%
+  less. This is 2.86 times VaSP's scale, not the brief's estimate of about 3.2e-6 (2.6 times), because the
+  new inlet, cut further upstream in the flow extension, is 11.5 mm² against 10.3 mm² on the old meshes.
+  At this flow the mean inlet velocity is 0.31 m/s and the mean Reynolds number about 340.
+
+### Pre-deformation (X_1)
+
+`jobs/predeform_iterate.sh`, `N_ITER=2`, `mumps_on_solid`, `snes_atol` = 1e-6, 32 ranks (64 for 800k) on
+defq. Residual of X_1, |X_1 + u_1 − x| over the FSI wall, relative to max |u_0| of the inflation of the imaged
+mesh:
+
+| Mesh | Scale | Job | Wall time | max \|u_0\| | Residual of X_1: max / mean | Fluid V_1 / V (min) | FSI facets on X_1 |
+|---|---|---|---|---|---|---|---|
+| `vasp08_200k` | qv | 1484076 | 13 min | 0.707 mm | **0.337 / 0.086** | 0.52 | 1257 of 1258 |
+| `vasp08_400k` | qv | 1484077 | 22 min | 0.707 mm | **0.353 / 0.088** | 0.39 | 2216 of 2216 |
+| `vasp08_800k` | qv | 1484078 | 31 min | 0.711 mm | **0.359 / 0.090** | 0.40 | 3881 of 3883 |
+| `vasp08_200k` | qg | 1484131 | 80 min | 0.735 mm | **0.338 / 0.087** | 0.49 | 1257 of 1258 |
+| `vasp08_400k` | qg | 1484132 | 79 min* | 0.737 mm | missing* | 0.36 | 2216 of 2216 |
+| `vasp08_800k` | qg | 1484133 | 3 h 7 min | 0.740 mm | **0.360 / 0.091** | 0.36 | 3881 of 3883 |
+| `final_mesh_100k` (07) | qv | | | 0.721 mm | 0.342 / 0.105 | 0.35 | 1489 of 1490 |
+| `final_mesh_200k` (07) | qv | 1483907 | 12.5 min† | 0.724 mm | 0.342 / 0.099 | | |
+
+\* The inflation of X_1 of 400k qg failed at t = 0.2525 (FGMRES at 200 iterations), after X_1 had been
+written, checked and tagged, so its residual is missing; the main run used X_1. It was not rerun. † Three inflations, on xeonmaxq.
+
+The wall clock times are on defq (64 cores per node), except as marked; the qg inflations took 400 steps
+with the Jacobian assembled in every Newton iteration.
+
+- **The residual is the same at every resolution and both scales:** about a third of the inflation at the
+  worst point and 9% in the mean, a little less in the mean than on the old meshes. No cell is inverted, and
+  one or two FSI facets change sides at the sphere on 200k and 800k (item 21).
+- **The generator's scale needed dt = 0.0025 for the inflation** (new caveat item 27). At dt = 0.01, max CFL
+  reached about 124 (VaSP's log definition) and Re about 1200 at t = 0.15–0.24, and FGMRES failed, with the
+  Jacobian reused (job 1484079) and with it reassembled in every Newton iteration (job 1484111). So the qg
+  inflations ran at dt = 0.0025 (400 steps) with `GAMMA_REASSEMBLE=None`, VTX every 40 steps; the ramps are in
+  seconds and stay at [0, 0.2] and [0.2, 0.9] s.
+- **Steady state (item 18).** At qv, max |u_s(1.0) − u_s(0.9)| is 8.9e-8 m (1.3e-4 of max |u_s|) on 200k and
+  400k, as on the old meshes. At qg the flow in the sac does not settle: the log's 10-step window (now
+  0.025 s) shows 8.3e-7 m (1.1e-3) on 200k and 2.4e-6 m (3.2e-3) on 800k, and over 0.9–1.0 s, from the
+  export, 7.8e-7 m on 200k and 1.2e-7 m on 400k. max |u_s| wanders by about ±2 µm during the hold. That is
+  under 1% of the 0.24–0.27 mm residual of X_1, so it does not matter for the pre-deformation.
+
+### Main runs
+
+`BCS=vasp`, `T=1.902` (two cycles), `DT=0.001`, `mumps_on_solid`, VTX every step and checkpoints every
+0.025 s, on X_1 of each mesh and scale. The qg runs use ILU(1) on the fluid velocity block (below). Also:
+
+- the 200k qg run at dt = 1e-4 (VTX every 10 steps);
+- an extra run on X_1 of the old 200k mesh (it1 of 1483907), approved during the sub-project, set up as job
+  1482638 of 07 on the imaged mesh.
+
+| Run | Job | Partition, ranks | Wall time | Newton its per step, mean / max | Jacobian assemblies | VaSP max CFL | Max Re | Min Jacobian |
+|---|---|---|---|---|---|---|---|---|
+| 200k qv | 1484082 | xeonmaxq, 32 | 42 min | 2.26 / 4 | 145 | 7.8 | 754 | 0.901 |
+| 400k qv | 1484083 | xeonmaxq, 32 | 1 h 21 min | 2.28 / 4 | 200 | 9.8 | 757 | 0.888 |
+| 800k qv | 1484084 | xeonmaxq, 56 | 1 h 49 min | 2.33 / 4 | 171 | 12.5 | 758 | 0.878 |
+| 200k qg | 1484729 | xeonmaxq, 32 | 1 h 53 min | 4.71 / 8 | 946 | 21.4 | 2069 | 0.885 |
+| 400k qg | 1484730 | xeonmaxq, 32 | failed at t = 1.036 after 1 h 56 min | | | 20.7 | 1598 | 0.882 |
+| 800k qg | 1484136, 1484728 | defq, 56 | 39 min to t = 0.204 (failed, ILU(0)), then 16 h 23 min from t = 0.2 | 5.29 / 9 | 1348 | 36.5 | 2213 | 0.856 |
+| 200k qg, dt = 1e-4 | 1484731 | xeonmaxq, 32 | 7 h 44 min | 2.66 / 5 | 252 (of 9511 steps) | 2.1 | 2064 | 0.885 |
+| old 200k X_1, qv | 1484096 | xeonmaxq, 32 | 47 min | 2.26 / 4 | 190 | 5.7 | 667 | 0.885 |
+| old 200k imaged, qv (07) | 1482638 | xeonmaxq, 32 | 46 min | 2.54 / 5 | 62 | 5.8 | 674 | 0.873 |
+
+Newton iterations and assemblies are over the second cycle (952 steps at dt = 1e-3). CFL, Re and the
+Jacobian are over the whole run, as VaSP's log defines them (items 1 and 2). defq is about 1.5 times slower
+per step than xeonmaxq for 800k (198 against 132 s per 20 steps in the solver tests), so 800k qg ran at about
+35 s per step.
+
+**Comparison.** `qoi_compare.py --window 0.951 1.902`, the second cycle. dV is shifted by the volume between
+the imaged and the predeformed FSI wall (`predeform_check.py volume`), so that it is the volume change of the
+sac against the imaged mesh:
+
+| X_1 | qv | qg |
+|---|---|---|
+| `vasp08_200k` | −52.81 mm³ | −56.07 mm³ |
+| `vasp08_400k` | −53.74 mm³ | −57.16 mm³ |
+| `vasp08_800k` | −54.16 mm³ | −57.62 mm³ |
+| `final_mesh_200k` | −55.87 mm³ | |
+
+u_n is left out of the tables. The dome node lies 270–620 µm from `DOME_POINT` (380 µm on 800k, 617 µm on
+200k), so u_n is measured at a different point on each mesh.
+
+**VaSP's scale, across resolutions** (`figures/vasp08_qv_resolutions.png`). Time means, and the difference
+from 800k: of the means, and the largest pointwise difference relative to the largest value of 800k:
+
+| QoI | 800k | 400k | 200k | old 200k, X_1 | old 200k, imaged |
+|---|---|---|---|---|---|
+| dV | −10.24 mm³ | +2.2% (1.5%) | +4.8% (3.5%) | −6.4% (4.8%) | +56.05 mm³ |
+| wss_mean | 1.566 Pa | +1.0% (1.2%) | +1.6% (1.9%) | −6.4% (7.0%) | −9.1% (14%) |
+| wss_max | 17.89 Pa | +4.8% (5.9%) | +2.2% (9.3%) | −5.6% (13%) | −21% (22%) |
+| p_mean | 178.5 Pa | +0.8% (1.8%) | +2.2% (2.8%) | −24% (24%) | −23% (23%) |
+| \|F\| | 4.87 mN | +0.6% (1.7%) | +2.7% (3.1%) | −21% (21%) | −20% (19%) |
+
+- **The three new meshes agree within 1–5%**, and the time curves lie on top of each other. The new meshes
+  are resolved enough at VaSP's scale.
+- **The old meshes differ systematically:** p_mean and F are 20–24% lower on the old 200k mesh, imaged
+  or predeformed, and wss_mean 6–9% lower.
+  - p_mean is the mean pressure on the sac relative to the zero pressure at the outlets. The new outlets lie
+    5–8 mm further downstream (the flow extensions), and Poiseuille gives about 20 Pa for the extra MCA
+    length alone.
+  - The lumen of the new meshes lies about 40 µm inside the surface (item 24), so the vessels are narrower
+    and the wall shear stress higher.
+  - Both are estimates of the size, not a check.
+- **The pre-deformation works on both mesh families:** on X_1, the mean sac volume ends 10–11 mm³ below the
+  imaged geometry, on the new and on the old meshes. The run on the imaged mesh ends 56 mm³ above it.
+
+**The generator's scale, across resolutions** (`figures/vasp08_qg_resolutions.png`). Only 200k and 800k over
+the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its first cycle). Against 800k:
+
+| QoI | 800k | 200k | 200k, dt = 1e-4 |
+|---|---|---|---|
+| dV | −12.34 mm³ | +6.4% (7.0%) | +7.2% (7.6%) |
+| wss_mean | 11.18 Pa | −5.8% (17%) | −8.2% (17%) |
+| wss_max | 105.0 Pa | −28% (48%) | −29% (49%) |
+| p_mean | 907.8 Pa | −0.8% (11%) | −0.6% (11%) |
+| \|F\| | 36.6 mN | −16% (74%) | −34% (77%) |
+| F_y, F_z (the mean components) | 22.7, 6.9 mN | +1.3%, +0.9% | +1.9%, +0.9% |
+
+- **The scale:** 2.86 times the flow gives 4.9–5.1 times p_mean, 6.6–7.1 times wss_mean and 4.1–5.9 times
+  wss_max, with the Reynolds number up to about 2100.
+- **The resolution matters more than at VaSP's scale.** wss_max at peak systole is about twice as high on
+  800k (300 Pa against 150–190 Pa), and wss_mean differs by 6–8%. dV differs by 6–7%, against 5% at
+  VaSP's scale. p_mean and the mean force components agree within 2%.
+- **But dt = 1e-3 does not resolve an oscillation at this scale** (next paragraph), so these 800k numbers are
+  not converged in time. |F| is the most affected, since the oscillation is in F_x and F_z.
+
+**The dt check, 200k qg** (`figures/vasp08_qg_dt.png`). Against dt = 1e-4:
+
+| QoI | dt = 1e-4 | dt = 1e-3 |
+|---|---|---|
+| dV | −11.45 mm³ | −0.8% (2.3%) |
+| wss_mean | 10.27 Pa | +2.6% (8.8%) |
+| wss_max | 74.2 Pa | +1.9% (32%) |
+| p_mean | 902.3 Pa | −0.2% (7.7%) |
+| \|F\| | 24.2 mN | +27% (58%) |
+
+- **The means of dV, p_mean and the wall shear stress hold to 3%** between the two time steps.
+- **dt = 1e-3 under-resolves a mode of about 125–135 Hz** (new caveat item 28):
+  - At dt = 1e-3 it has 8 steps per period. It grows from early diastole on and is largest in F_x, F_z and
+    u_n: F_x rms 15 mN on 200k and 22 mN on 800k, u_n rms 27 and 52 µm, after removing the slow part
+    over 1.4–1.9 s.
+  - At dt = 1e-4 the same mode (132 Hz in F_x) has an rms of 0.6 mN in F_x and 2.4 µm in u_n, 25 and 11
+    times less.
+  - It is absent at VaSP's scale: F_x rms 0.01 mN, with the largest peak of its spectrum at 4 Hz, a
+    harmonic of the cycle.
+  - So the instantaneous F, u_n and wss_max of the dt = 1e-3 qg runs carry a numerical oscillation. Their
+    cycle means of dV, p_mean and wss_mean are still good to about 3%.
+  - A resolution study at qg would need dt ≈ 2.5e-4 or less.
+
+**Solver notes.**
+
+- **ILU(1) on v_f at the generator's scale.** The qg main runs set
+  `SOLVER_OPTIONS_UPDATE="{'fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels': 1}"`: block Jacobi with
+  ILU(1) instead of ILU(0) on the fluid velocity block of `mumps_on_solid`.
+  - **Why:** the 800k qg run with ILU(0) (1484136) failed at t = 0.204, near peak inflow, with FGMRES at its
+    200 iterations.
+  - **Tests,** restarted from its t = 0.2 checkpoint to t = 0.26, on defq with 56 ranks:
+    - block Jacobi + ILU(0) and ASM(1) + ILU(0): failed at t = 0.204;
+    - block Jacobi + ILU(1): passed, FGMRES 22 per solve in the mean and 54 at most, about 34 s per step;
+    - ASM(2) + ILU(1): passed, FGMRES 37 at most, about 52 s per step;
+    - GAMG, BoomerAMG and AIR: failed at the first solve;
+    - MUMPS LU on v_f: about 12 FGMRES iterations.
+  - **The CFL number** does not explain the change from qv to qg by itself. The true peak cell CFL is about
+    5–6 on 800k qg against about 2 at qv. VaSP's logged CFL overstates it about 5 times (item 1).
+  - This changes only the linear solver, not the discrete problem.
+- **400k qg failed even with ILU(1),** at t = 1.036, early systole of the second cycle:
+  - Up to t = 1.034, FGMRES took 12–13 iterations per solve.
+  - At t = 1.035, Newton needed 9 iterations, with about 21 FGMRES iterations each.
+  - At t = 1.036, the second solve hit FGMRES's 200-iteration limit.
+  - 800k qg passed the same time. The run was not restarted (it would be a run outside the matrix).
+  - Over its first cycle, [0.1, 0.951] s, it lies between 200k and 800k. Its means of dV, wss_mean,
+    p_mean and |F| are within 2% of 800k (200k: within 5.4%). Its wss_max is like that of 800k (+2.6%,
+    against −24.5% on 200k).
+- **The 800k qg restart** writes its VTX output from t = 0.2 to `<run>_from_t0.2000.bp`, next to `<run>.bp`,
+  which holds 0–0.203. The QoI file continues across the restart, with no repeated time.
+- **The qg inflations** ran at dt = 0.0025 with `GAMMA_REASSEMBLE=None` (above, item 27).
+- **The mean flow at the generator's scale** is Q = 3.58e-6 m³/s on these meshes, not the brief's estimate
+  of about 3.2e-6 (Flow scales).
+

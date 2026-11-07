@@ -255,6 +255,8 @@ displacement from the mesh coordinates.
     - **Effect on our ICA inlet** (A ≈ 1.03e-5 m², diameter 3.6 mm):
       - `Q_mean` = 1.25e-6 m³/s is a mean velocity of 0.12 m/s, and a mean Reynolds number of about 125.
       - The generator's 0.31 m/s × A ≈ 3.2e-6 m³/s is 2.6 times that, a mean Reynolds number of about 320.
+        On the meshes of sub-project 08, whose inlet is cut further upstream (11.53 mm²), it is
+        3.58e-6 m³/s, 2.86 times (item 26).
       - 1.25e-6 m³/s looks like a value meant for a smaller vessel, such as the MCA that VaSP's example
         and coefficient file are named after.
     - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
@@ -314,4 +316,22 @@ displacement from the mesh coordinates.
       `mumps_on_solid` with ILU(1) instead of ILU(0) in the block Jacobi of the fluid velocity block
       (`fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels` = 1). With ILU(0), the 800k run failed at
       t = 0.204, near peak inflow, with FGMRES at its 200 iterations. This changes only the linear solver,
-      not the discrete problem. See jobs/vasp08_submit.sh and the Outcome of 08.
+      not the discrete problem. The 400k run still failed with ILU(1), at t = 1.036 in early systole of the
+      second cycle. See jobs/vasp08_submit.sh and the Outcome of 08.
+28. **At the generator's flow, dt = 1e-3 does not resolve an oscillation of about 130 Hz.**
+    - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, as the 200k runs of 07 did at VaSP's
+      scale.
+    - **Why that may not be enough:** at 2.86 times the flow (item 23), a mode of about 125–135 Hz appears in
+      the force on the sac and the dome displacement, from early diastole on. At dt = 1e-3 it has 8 steps
+      per period.
+    - **Effect,** second cycle of 200k at the generator's scale, from dt = 1e-3 to dt = 1e-4:
+      - the rms of F_x after removing the slow part drops 25 times (15 to 0.6 mN), and that of u_n 11 times
+        (27 to 2.4 µm);
+      - the time mean of |F| drops 27%, and wss_max differs by up to 32% at single times;
+      - the cycle means of dV, p_mean and wss_mean change by 0.2–2.6%.
+
+      On 800k at dt = 1e-3 the oscillation is larger still (F_x rms 22 mN). At VaSP's scale there is no
+      such mode at dt = 1e-3.
+    - **What we do:** report the cycle means of dV, p_mean and wss_mean from the qg runs at dt = 1e-3. Treat
+      their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of these, as not
+      converged in time. A resolution study at this scale would need dt ≈ 2.5e-4 or less.

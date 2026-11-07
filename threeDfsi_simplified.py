@@ -6,7 +6,7 @@
 #     fenicsx_fsi_solver
 #     https://github.com/ottarph/fenicsx_fsi_solver.git
 #     restricted
-#     324a9c652d58b39cc6067d5e1a9679ffb0b34278
+#     32bd0210e2b63309dbbadddf76795377d01a775e
 
 import sys
 import warnings
@@ -22,7 +22,7 @@ from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
 from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
 from xfsi_solver.scripts.plot_qois import QOI_LABELS_3D, plot_run_qois
-from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
+from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, theta_value
@@ -206,13 +206,16 @@ def solve(
     vtx_save_every=None,
     restart=False,
     initial_state_dir=None,
-    gamma_reassemble=0.2,
+    snapshot_dir=None,
+    snapshot_times=(),
+    gamma_reassemble=0.1,
     max_quadrature_degree=8,
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
     requires_v_sub_IS=False,
     predict_displacements=True,
     newton_log_path=None,
+    snes_converged_reason_on=True,
 ):
     """Solve the 3d FSI benchmark of Failer & Richter (J. Sci. Comput. 82:28, 2020, Sect. 5.1.2), an
     elastic beam attached to a cylinder in a channel of square cross section, with Newton's method on
@@ -282,13 +285,30 @@ def solve(
     mesh motion, which each solve computes again, so a run can also start from the state of a run with
     another mesh motion.
 
+    With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is
+    also kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, from which a run
+    starts with ``initial_state_dir``, by ``xfsi_solver.tools.checkpoint.SnapshotWriter``: a time
+    after ``T`` raises ``ValueError``, and a new run removes the snapshots of an earlier run in
+    ``snapshot_dir``, while a restart keeps those up to the step it resumes from.
+
     The quadrature degree of the residual, and so of its Jacobian, and of the drag and lift is capped
     at ``max_quadrature_degree``, by default 8, as in threeDfsi_c0ip: integrals for which UFL estimates
     a higher degree are integrated inexactly at that degree, and the others keep their estimate. The
     cap is required, and ``max_quadrature_degree=None`` raises ``ValueError``. The other arguments are
     those of ``threeDfsi_c0ip.solve``.
+
+    Returns the statistics of the time steps of this run: the wall time of the time loop,
+    ``elapsed_time``, ``num_steps``, ``num_newton_iterations``, ``num_linear_iterations``,
+    ``num_assemblies`` of the Jacobian, and per step, ``iterations_per_step``, ``assemblies_per_step``,
+    ``linear_iterations_per_step`` and the wall time ``step_times``. The counts are the same on every
+    rank; the wall times are those of each rank.
+
+    With ``snes_converged_reason_on=False``, the SNES does not print why each Newton solve stopped.
+    Printing it makes PETSc keep a stdout viewer for the communicator of the mesh, in a table of
+    fixed size, until PetscFinalize, so a process that creates a few hundred meshes, such as the
+    test suite, which turns it off in tests/conftest.py, overflows the table and crashes.
     """
-    check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
+    check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     if max_quadrature_degree is None:
         raise ValueError(
             "the 3d solver needs a quadrature cap, so max_quadrature_degree cannot be None: the degrees that "
@@ -447,6 +467,17 @@ def solve(
         write_vtx=vtx_save_every is not None,
     )
     displacement.scatter()  # u_s, u_f <- u, which is 0 on a new run from rest
+    snapshots = SnapshotWriter(
+        snapshot_dir,
+        mesh,
+        [(fluid_mesh, fluid_cell_map)],
+        snapshot_times,
+        t0=t0,
+        dt=dt_val,
+        num_steps=num_steps,
+        step=step,
+        restart=restart,
+    )
 
     writers = []
     if vtx_save_every is not None:
@@ -659,7 +690,9 @@ def solve(
         petsc_options_prefix="solver_",
         entity_maps=entity_maps,
         kind="nest" if use_fieldsplit else None,
-        petsc_options=solver_options,
+        petsc_options=solver_options
+        if snes_converged_reason_on
+        else {key: value for key, value in solver_options.items() if key != "snes_converged_reason"},
     )
 
     opts = PETSc.Options()
@@ -904,6 +937,8 @@ def solve(
 
     if not restart:
         write_output(t, step)
+        if snapshots.due(step):
+            snapshots.write(checkpoint_fields, t, step, dt_val, t0)  # u holds the start state
 
     PETSc.Sys.Print()
     mesh.comm.barrier()
@@ -911,7 +946,8 @@ def solve(
     first_step = step
     num_newton_iterations = 0
     num_linear_iterations = 0
-    step_times = []
+    # Newton iterations, Jacobian assemblies, linear iterations and wall time of each time step of this run
+    iterations_per_step, assemblies_per_step, linear_iterations_per_step, step_times = [], [], [], []
     start = timer()
     while step < num_steps:
         step_start = timer()
@@ -927,11 +963,15 @@ def solve(
 
         if newton_log_path is not None:
             newton_log.start_step(t)
+        num_assemblies_before = jacobian_state["num_assemblies"]
         problem.solve()
         step_newton_iterations = solver.getIterationNumber()
         step_linear_iterations = solver.getLinearSolveIterations()
         num_newton_iterations += step_newton_iterations
         num_linear_iterations += step_linear_iterations
+        iterations_per_step.append(step_newton_iterations)
+        assemblies_per_step.append(jacobian_state["num_assemblies"] - num_assemblies_before)
+        linear_iterations_per_step.append(step_linear_iterations)
         check_converged(problem, f"t = {t:.4f}", writers=writers, ksp_check=None)
 
         step_times.append(timer() - step_start)
@@ -947,8 +987,13 @@ def solve(
         step += 1
         write_output(t, step)
 
-        if checkpoint_every is not None and step % checkpoint_every == 0:
+        restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
+        if snapshots.due(step) or restart_checkpoint_due:
             displacement.gather()
+        # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
+        if snapshots.due(step):
+            snapshots.write(checkpoint_fields, t, step, dt_val, t0)
+        if restart_checkpoint_due:
             checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
@@ -993,7 +1038,17 @@ def solve(
     solver.destroy()
     mesh_motion.destroy()
 
-    return
+    return {
+        "elapsed_time": end - start,
+        "num_steps": step - first_step,
+        "num_newton_iterations": num_newton_iterations,
+        "num_linear_iterations": num_linear_iterations,
+        "num_assemblies": jacobian_state["num_assemblies"],
+        "iterations_per_step": iterations_per_step,
+        "assemblies_per_step": assemblies_per_step,
+        "linear_iterations_per_step": linear_iterations_per_step,
+        "step_times": step_times,
+    }
 
 
 def main():
@@ -1002,6 +1057,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--restart", action="store_true", help="continue from the latest checkpoint")
     parser.add_argument("--initial-state-dir", help="start from the latest checkpoint of another run in this directory")
+    parser.add_argument(
+        "--snapshot-times", type=float, nargs="*", default=[], help="keep the state at the steps closest to these times"
+    )
     args = parser.parse_args()
 
     mesh_path = "data/meshes/fsi3d/mesh_sec_medium.xdmf"
@@ -1013,9 +1071,13 @@ def main():
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
     checkpoint_dir = f"output/checkpoints/{run_name}"
+    # Only with --snapshot-times, since a new run clears the snapshots of an earlier one; a restart
+    # needs the same times again to write the snapshots after its checkpoint
+    snapshot_times = args.snapshot_times
+    snapshot_dir = f"output/snapshots/{run_name}" if snapshot_times else None
     checkpoint_every = 250
     vtx_save_every = None
-    gamma_reassemble = 0.2  # Default 0.2.
+    gamma_reassemble = 0.1  # Default 0.1.
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
@@ -1036,6 +1098,8 @@ def main():
         newton_log_path=newton_log_path,
         checkpoint_dir=checkpoint_dir,
         checkpoint_every=checkpoint_every,
+        snapshot_dir=snapshot_dir,
+        snapshot_times=snapshot_times,
         vtx_save_every=vtx_save_every,
         gamma_reassemble=gamma_reassemble,
         max_quadrature_degree=max_quadrature_degree,

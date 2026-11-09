@@ -66,6 +66,7 @@ vasp-predeform-mesh                                                  │ VTX (BP
 | 06 | [Pre-deformation with our solver](06-predeformation.md) | `aneurismFSI.py` (θ, ramps), `vasp_export.py` (`save_deg=1`), `jobs/aneurismFSI.sh` | 01–05 |
 | 07 | [Iterated pre-deformation](07-iterative-predeformation.md) | new `predeform_iterate.py`, `jobs/predeform_iterate.sh`, a new test file | 06 |
 | 08 | [The full pipeline from the surface, on fine meshes](08-full-pipeline.md) | runs, a meshing job script, docs | 06, 07 |
+| 09 | [Pre-deformation by inverse elastostatics](09-inverse-elastostatics.md) | new `inverse_predeform.py`, a new test file | 06, 07 |
 
 There are two tracks that can run in parallel:
 

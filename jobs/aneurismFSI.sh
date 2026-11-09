@@ -15,6 +15,20 @@
 # its own DT, and only reads from the earlier run's directory. Such a run that stopped is resumed
 # with RESTART=True, without INITIAL_STATE_RUN.
 #
+# SNAPSHOT_TIMES keeps the state at the time steps closest to these times, each in
+# RUN_DIR/snapshots/t<t>, named by the time reached (see xfsi_solver.tools.checkpoint.SnapshotWriter),
+# besides the restart checkpoints every CHECKPOINT_EVERY steps, which overwrite each other. Separate
+# the times by spaces, since sbatch ends a variable of --export at a comma:
+#   sbatch --export=ALL,SNAPSHOT_TIMES="0.2 0.4 0.6" jobs/aneurismFSI.sh
+# A restart needs the same SNAPSHOT_TIMES to write the snapshots after its checkpoint. With
+# INITIAL_STATE_SNAPSHOT, e.g. t0.4000, a new run starts from that snapshot of INITIAL_STATE_RUN
+# instead of its latest checkpoint.
+# Without SNAPSHOT_TIMES, a run keeps NUM_SNAPSHOTS (default 20) snapshots evenly spaced over (0, T],
+# at T/20, 2T/20, ..., T, each rounded to the nearest step of DT (times that round to the same step are
+# kept once). A restart with the same T and DT gets the same times. A run from INITIAL_STATE_RUN skips
+# those before its start. NUM_SNAPSHOTS=0 keeps none, the default with BCS=predeform. At 800k a
+# snapshot takes about 0.46 GB.
+#
 # SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
 # mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs
@@ -23,7 +37,9 @@
 #
 # PREDICT_DISPLACEMENTS sets the displacements from dt * v_old before each Newton solve, the default
 # upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
-# GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration.
+# GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration. Its default here stays
+# 0.2, as in upstream's job script, although solve() now defaults to 0.1, the best of upstream's
+# runs of threeDfsi_simplified.
 #
 # BCS=vasp runs the pulsatile boundary data of VaSP's aneurysm problem (sub-project 05, see BCS below)
 # instead of the steady ones, e.g. two cycles of 0.951 s:
@@ -62,8 +78,8 @@
 #   vasp-log-plotter <job log> --plot-all --save --output-directory <dir>
 #
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
-# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, VTX output, QoI
-# figures and a record of the code version and arguments. The job log goes to
+# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots, VTX
+# output, QoI figures and a record of the code version and arguments. The job log goes to
 # ~/aneurismFSI/logs, which Slurm does not create: make it before the first submission,
 #   mkdir -p ~/aneurismFSI/logs
 #
@@ -109,20 +125,24 @@ RUNS=${RUNS:-/home/hellanottar/aneurismFSI/runs}
 RUN_NAME=${RUN_NAME:-aneurismFSI_final_mesh_100k}
 RUN_DIR=$RUNS/$RUN_NAME
 INITIAL_STATE_RUN=${INITIAL_STATE_RUN:-}
+INITIAL_STATE_SNAPSHOT=${INITIAL_STATE_SNAPSHOT:-}
+SNAPSHOT_TIMES=${SNAPSHOT_TIMES:-}
 
 # Arguments of solve(). BCS (see below) sets the defaults of some of them.
 BCS=${BCS:-steady}
 if [[ $BCS == predeform ]]; then
     # VaSP's predeform.py: dt = 0.01 to T = 1, VTX every 10 steps (its save_step), checkpoints every 50
-    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50
+    # and no snapshots: the inflation only needs its last state
+    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
 else
-    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250
+    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
 fi
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
 VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-$DEFAULT_VTX_SAVE_EVERY}
+NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-$DEFAULT_NUM_SNAPSHOTS}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
@@ -135,7 +155,8 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # BCS=vasp: the boundary data and fluid of VaSP's aneurysm problem: a Womersley inflow of the waveform
 # FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
 # T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
-# theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT). The coefficient
+# theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT; THETA_SHIFT changes the
+# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
 # BCS=predeform: VaSP's pre-deformation (predeform.py), the steady means of BCS=vasp, from the same
 # variables: a parabolic inflow of the flux Q_MEAN, cosine-ramped over [0, 0.2] s, and the interface
@@ -180,7 +201,7 @@ case $BCS in
     interface_pressure=\"fourier\",
     flow_coefficients_path=\"$VASP_FC_DIR/FC_MCA_10\",
 $VASP_ARGS
-    absolute_theta_shift=0.001,"
+    absolute_theta_shift=${THETA_SHIFT:-0.001},"
         ;;
     predeform)
         T_RAMP_U=${T_RAMP_U:-0.2}
@@ -241,11 +262,47 @@ fi
 
 INITIAL_STATE_DIR=None
 if [[ -n $INITIAL_STATE_RUN ]]; then
-    if [[ ! -d $RUNS/$INITIAL_STATE_RUN/checkpoints ]]; then
-        echo "No checkpoints in $RUNS/$INITIAL_STATE_RUN to start from" >&2
+    initial_state_path=$RUNS/$INITIAL_STATE_RUN/checkpoints
+    if [[ -n $INITIAL_STATE_SNAPSHOT ]]; then
+        initial_state_path=$RUNS/$INITIAL_STATE_RUN/snapshots/$INITIAL_STATE_SNAPSHOT
+    fi
+    if [[ ! -d $initial_state_path ]]; then
+        echo "No checkpoints in $initial_state_path to start from" >&2
         exit 1
     fi
-    INITIAL_STATE_DIR="\"$RUNS/$INITIAL_STATE_RUN/checkpoints\""
+    INITIAL_STATE_DIR="\"$initial_state_path\""
+elif [[ -n $INITIAL_STATE_SNAPSHOT ]]; then
+    echo "INITIAL_STATE_SNAPSHOT needs INITIAL_STATE_RUN, the run whose snapshot to start from" >&2
+    exit 1
+fi
+
+if [[ ! $NUM_SNAPSHOTS =~ ^[0-9]+$ ]]; then
+    echo "NUM_SNAPSHOTS must be a whole number, not \"$NUM_SNAPSHOTS\"" >&2
+    exit 1
+fi
+if [[ -z $SNAPSHOT_TIMES ]] && ((NUM_SNAPSHOTS > 0)); then
+    # k T / NUM_SNAPSHOTS for k = 1, ..., NUM_SNAPSHOTS, at the nearest step of DT, each step once
+    # (LC_ALL=C: a locale with a decimal comma would print 0,05)
+    SNAPSHOT_TIMES=$(LC_ALL=C awk -v T="$T" -v dt="$DT" -v n="$NUM_SNAPSHOTS" 'BEGIN {
+        last = 0
+        for (k = 1; k <= n; k++) {
+            s = int(k * T / n / dt + 0.5)
+            if (s > last) { printf "%s%.10g", (last > 0 ? " " : ""), s * dt; last = s }
+        }
+    }')
+fi
+SNAPSHOT_DIR=None
+SNAPSHOT_TIMES_TUPLE="()"
+if [[ -n $SNAPSHOT_TIMES ]]; then
+    for time in $SNAPSHOT_TIMES; do
+        if [[ ! $time =~ ^[0-9.eE+-]+$ ]]; then
+            echo "SNAPSHOT_TIMES must be numbers separated by spaces, not \"$SNAPSHOT_TIMES\"" >&2
+            exit 1
+        fi
+    done
+    SNAPSHOT_DIR="\"$RUN_DIR/snapshots\""
+    # "0.2 0.4" -> (0.2,0.4,)
+    SNAPSHOT_TIMES_TUPLE="($(echo $SNAPSHOT_TIMES | tr ' ' ','),)"
 fi
 
 # A fresh run must not overwrite an earlier one; a restart needs its checkpoints.
@@ -287,6 +344,8 @@ $BCS_ARGS
     vtx_save_every=$VTX_SAVE_EVERY,
     restart=$RESTART,
     initial_state_dir=$INITIAL_STATE_DIR,
+    snapshot_dir=$SNAPSHOT_DIR,
+    snapshot_times=$SNAPSHOT_TIMES_TUPLE,
     gamma_reassemble=$GAMMA_REASSEMBLE,
     predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,

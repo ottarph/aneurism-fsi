@@ -181,13 +181,17 @@ and `<name>_<scale>_dt<dt>`, with `qv` for VaSP's scale and `qg` for the generat
   - At dt = 1e-3 (θ = 0.501), a numerical mode of about 125 Hz grows about tenfold from the start of the
     second cycle (item 28). The qg runs at dt = 1e-3 are unstable in this sense, not only under-resolved.
     At dt = 1e-4 the mode stays small and decays.
-  - The cycle means of dV, p_mean and wss_mean still hold to 3% against dt = 1e-4, but the instantaneous
-    force, dome displacement and peak wall shear stress do not.
-  - 400k failed in the second cycle, most likely from this mode. With a stronger preconditioner it failed
-    four steps later. A 400k qg result would need a smaller dt, not a stronger preconditioner.
+  - On 200k the cycle means of dV, p_mean and wss_mean still hold to 3% against dt = 1e-4. On 800k the
+    mode raises wss_mean by 7.6%. The instantaneous force, dome displacement and peak wall shear stress
+    are off on both.
   - **Damping test:** θ = 0.51 at dt = 1e-3 keeps the mode at the size of dt = 1e-4, with the means within
-    1.5%. The user chose it, and the three qg main runs are being rerun with θ = 0.51
-    (`<name>_qg_th051_dt1e-3`, pending).
+    1.5%. The user chose it, and the three qg main runs were rerun with θ = 0.51.
+  - **800k at θ = 0.51** completed without the mode. 200k at dt = 1e-4 agrees with it within 1–6% on the
+    cycle means, except wss_max (−27%), as at VaSP's scale.
+  - **200k and 400k at θ = 0.51 failed** in the second cycle (t = 1.183 and 1.038), as 400k had at
+    θ = 0.501 (t = 1.036, and 1.040 with a stronger preconditioner). Each time Newton was converging, and
+    one FGMRES solve on a reused Jacobian hit its 200 iterations. The second-cycle failures are a
+    robustness problem of the linear solver at this flow, not the mode alone.
 - **Solid probes:** on X_1, 10–22 of the 50 return NaN, since they were placed on the imaged wall (item 29).
 
 ### Meshes
@@ -310,9 +314,9 @@ with the Jacobian assembled in every Newton iteration.
 | 400k qg, ASM(2) restart | 1485071 | xeonmaxq, 32 | failed at t = 1.040 after 5 min (from t = 1.025) | | | | | |
 | 800k qg | 1484136, 1484728 | defq, 56 | 39 min to t = 0.204 (failed, ILU(0)), then 16 h 23 min from t = 0.2 | 5.29 / 9 | 1348 | 36.5 | 2213 | 0.856 |
 | 200k qg, dt = 1e-4 | 1484731 | xeonmaxq, 32 | 7 h 44 min | 2.66 / 5 | 252 (of 9511 steps) | 2.1 | 2064 | 0.885 |
-| 200k qg, θ = 0.51 | 1489892 | xeonmaxq, 32 | pending | | | | | |
-| 400k qg, θ = 0.51 | 1489893 | xeonmaxq, 32 | pending | | | | | |
-| 800k qg, θ = 0.51 | 1489894 | defq, 56 | pending | | | | | |
+| 200k qg, θ = 0.51 | 1489892 | xeonmaxq, 32 | failed at t = 1.183 after 1 h 0 min | (3.84 / 7 to t = 1.182) | | 21.4 | 2062 | 0.885 |
+| 400k qg, θ = 0.51 | 1489893 | xeonmaxq, 32 | failed at t = 1.038 after 1 h 47 min | (3.07 / 4 to t = 1.037) | | 25.5 | 1964 | 0.882 |
+| 800k qg, θ = 0.51 | 1489894 | defq, 56 | 10 h 43 min | 3.58 / 7 | 791 | 34.3 | 2077 | 0.866 |
 | old 200k X_1, qv | 1484096 | xeonmaxq, 32 | 47 min | 2.26 / 4 | 190 | 5.7 | 667 | 0.885 |
 | old 200k imaged, qv (07) | 1482638 | xeonmaxq, 32 | 46 min | 2.54 / 5 | 62 | 5.8 | 674 | 0.873 |
 
@@ -448,7 +452,48 @@ dt = 1e-4 and 12.4 µm for the θ = 0.501 main run.
   `<name>_qg_th051_dt1e-3`: 200k (1489892) and 400k (1489893) on xeonmaxq with 32 ranks, 800k (1489894) on
   defq with 56. The settings are those of `main_run` with ILU(1) on v_f, `Q_MEAN=3.57526e-06` and
   `THETA_SHIFT=0.01` (`~/aneurismFSI/qg_th051_submit.sh`). The job script on eX3 was at 8045369, so they
-  also write its 20 default snapshots. Results: pending.
+  also write its 20 default snapshots.
+
+**The θ = 0.51 main runs** (`figures/vasp08_qg_theta.png`; table above). 800k completed; 200k and 400k
+failed in the second cycle (Solver notes). F_x rms as above:
+
+| Run | First cycle | Second cycle |
+|---|---|---|
+| 200k qg, θ = 0.51 | 0.0 0.5 0.6 0.4 0.3 0.1 0.1 0.1 0.0 | 0.2 (fails at t = 1.183) |
+| 400k qg, θ = 0.51 | 0.0 0.7 1.3 0.8 0.5 0.3 0.2 0.1 0.1 | (fails at t = 1.038) |
+| 800k qg, θ = 0.51 | 0.0 0.3 1.2 1.0 0.6 0.3 0.2 0.1 0.1 | 0.2 0.9 1.8 1.2 0.8 0.5 0.3 0.2 0.1 |
+
+Cycle means against 800k at θ = 0.51, `qoi_compare.py`, dV shifted as above:
+
+| QoI | 800k, θ = 0.51 | 800k, θ = 0.501 | 200k, dt = 1e-4 | 200k, θ = 0.501 |
+|---|---|---|---|---|
+| **Second cycle** [0.951, 1.902] | | | | |
+| dV | −12.13 mm³ | −1.7% | +5.6% | +4.8% |
+| wss_mean | 10.39 Pa | +7.6% | −1.2% | +1.4% |
+| wss_max | 102.2 Pa | +2.7% | −27% | −26% |
+| p_mean | 909.9 Pa | −0.2% | −0.8% | −1.0% |
+| \|F\| | 23.9 mN | +53% | +1.2% | +28% |
+| u_n | 128 µm | −3.0% | +5.9% | +4.6% |
+| **First cycle** [0.1, 0.951] | | | | |
+| dV | −13.89 mm³ | −0.0% | +5.3% | +5.4% |
+| wss_mean | 9.02 Pa | +0.2% | −1.6% | −1.6% |
+| wss_max | 88.5 Pa | −0.7% | −25% | −25% |
+| p_mean | 788.5 Pa | +0.0% | +0.5% | +0.9% |
+| \|F\| | 20.9 mN | +1.1% | +2.1% | +2.8% |
+
+(For dV, a positive difference is a smaller volume change: the shifted dV is negative.)
+
+- **In the first cycle,** before the mode has grown, θ = 0.51 and θ = 0.501 agree within 1.1% on 800k.
+- **In the second cycle,** θ = 0.51 removes the mode from 800k (F_x rms at most 1.8 mN against 23 mN).
+  The mode had raised wss_mean by 7.6% and |F| by 53% in the θ = 0.501 run: the wall shear stress and |F|
+  are magnitudes, so the oscillation adds to their means.
+- **Across resolutions at this scale,** with 800k at θ = 0.51 and 200k at dt = 1e-4 (both without the
+  mode): dV differs by 5–6%, wss_mean, p_mean and |F| by 0.5–2%, and wss_max by 25–27%. That is as at
+  VaSP's scale, apart from wss_max. The earlier 200k-against-800k comparison (above) overstated the
+  differences in wss_mean and |F| because of the mode on 800k.
+- **No 200k or 400k second cycle at θ = 0.51.** Up to t = 1.182, 200k follows the damping test with the
+  same θ to 1e-9 early on, drifting to about 1% in F_x by t = 1.18. So it is the same discrete problem
+  (the code moved from ee9365c to 8045369 between the two, with the same PETSc options).
 
 **Solver notes.**
 
@@ -481,13 +526,29 @@ dt = 1e-4 and 12.4 µm for the θ = 0.501 main run.
       5 min 39 s.
     - So the failure comes from the growing mode (item 28), not from the preconditioner. A 400k qg result
       would need a smaller dt, about 2.5e-4, not a stronger preconditioner. After the damping test it was
-      rerun with θ = 0.51 at dt = 1e-3 instead (1489893, above).
+      rerun with θ = 0.51 at dt = 1e-3 instead (1489893, above). That conclusion did not hold (next).
     - The restart wrote `<run>_from_t1.0250.bp` (and `_p`, `_cell_tags`) next to the first output. It
       continued the QoI and Newton files to t = 1.039 and 1.040, rewriting 1.026–1.036 without repeated
       times, so `qoi_compare.py` reads them as before.
   - Over its first cycle, [0.1, 0.951] s, it lies between 200k and 800k. Its means of dV, wss_mean,
     p_mean and |F| are within 2% of 800k (200k: within 5.4%). Its wss_max is like that of 800k (+2.6%,
     against −24.5% on 200k).
+- **The θ = 0.51 runs of 200k and 400k failed the same way,** with the mode damped:
+  - **400k (1489893)** failed at t = 1.038, two steps after the θ = 0.501 run. The step began with a
+    reused Jacobian. The first linear solve took 42 FGMRES iterations and brought the residual from 8.4e-2
+    to 3.0e-4, about ten times higher than at the steps before. The second solve hit 200.
+  - **200k (1489892)** failed at t = 1.183, 0.23 s into the second cycle, a step the θ = 0.501 run and the damping test
+    had passed. Up to then Newton took 4–5 iterations per step. At t = 1.183 the first two solves took 26
+    and 46 FGMRES iterations, the residual fell from 3.0e-3 to 4.7e-5 as at the steps before, and the
+    third solve, on the same reused Jacobian, hit 200.
+  - FGMRES per solve: 9.5–10.8 in the mean and 52–54 at most over the first cycle on all three meshes;
+    over the second cycle 17.7 on 200k (to the failure) and 14.4 on 800k, at most 60 on 800k.
+  - So the second-cycle failures at the generator's flow are a robustness problem of the linear solver:
+    an isolated solve whose preconditioner, built on a reused Jacobian, does not reach the tolerance in 200
+    iterations. With the mode damped, they come at different times on each mesh and node. The mode may
+    have made them more likely at θ = 0.501, but it is not their cause. Possible remedies (none tried):
+    reassembling the Jacobian and retrying a step whose linear solve fails, a larger FGMRES restart or
+    iteration limit, or `GAMMA_REASSEMBLE=None` for the qg main runs.
 - **The 800k qg restart** writes its VTX output from t = 0.2 to `<run>_from_t0.2000.bp`, next to `<run>.bp`,
   which holds 0–0.203. The QoI file continues across the restart, with no repeated time.
 - **The qg inflations** ran at dt = 0.0025 with `GAMMA_REASSEMBLE=None` (above, item 27).

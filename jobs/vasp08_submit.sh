@@ -69,7 +69,10 @@
 # (jobs/aneurismFSI.sh) and otherwise the settings of main_run with ILU(1) on v_f, as
 # <name>_qg_th051_dt1e-3: 200k (1489892) and 400k (1489893) on xeonmaxq with 32 ranks, 800k (1489894) on defq
 # with 56 (~/aneurismFSI/qg_th051_submit.sh on eX3). The job script there was at 8045369, so these runs also
-# write its 20 default snapshots.
+# write its 20 default snapshots. 800k completed (10 h 43 min, without the mode). 200k failed at t = 1.183
+# and 400k at t = 1.038: in each, Newton was converging and one FGMRES solve on a reused Jacobian hit its
+# 200 iterations. So the second-cycle failures at this flow are a robustness problem of the linear solver,
+# not the mode alone (measurement-caveats.md, item 27). Nothing more was submitted.
 #
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail

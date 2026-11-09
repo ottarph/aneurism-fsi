@@ -317,8 +317,11 @@ displacement from the mesh coordinates.
       (`fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels` = 1). With ILU(0), the 800k run failed at
       t = 0.204, near peak inflow, with FGMRES at its 200 iterations. This changes only the linear solver,
       not the discrete problem. The 400k run still failed with ILU(1), at t = 1.036 in early systole of the
-      second cycle, and again with ASM(2) + ILU(1), at t = 1.040: most likely the growing mode of item 28.
-      See jobs/vasp08_submit.sh and the Outcome of 08.
+      second cycle, and again with ASM(2) + ILU(1), at t = 1.040. At θ = 0.51 (item 28), with the mode
+      damped, 400k failed at t = 1.038 and 200k at t = 1.183 (it had passed at θ = 0.501). In each case
+      Newton was converging normally, and FGMRES hit 200 in one solve on a reused Jacobian. So these
+      second-cycle failures are a robustness problem of the linear solver at this flow, not the mode
+      alone. See jobs/vasp08_submit.sh and the Outcome of 08.
 28. **At the generator's flow, a numerical mode of about 125 Hz grows at dt = 1e-3.**
     - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, with θ = 0.501, as the 200k runs of
       07 did at VaSP's scale.
@@ -332,9 +335,11 @@ displacement from the mesh coordinates.
       - **Second cycle of 200k, from dt = 1e-3 to dt = 1e-4:**
         - the time mean of |F| drops 27%, and wss_max differs by up to 32% at single times;
         - the cycle means of dV, p_mean and wss_mean change by 0.2–2.6%.
-      - **400k at dt = 1e-3** failed at t = 1.036 with block Jacobi + ILU(1) on the fluid velocity block. It
-        failed again at t = 1.040 with ASM(2) + ILU(1), after a Newton step whose residual went up and
-        down, so the failure is most likely this mode, not the preconditioner.
+      - **On 800k** the mode also biases the cycle mean of wss_mean, by +7.6% against θ = 0.51 (below),
+        since the wall shear stress is a magnitude and the oscillation adds to it.
+      - **400k at dt = 1e-3** failed at t = 1.036 with block Jacobi + ILU(1) on the fluid velocity block,
+        and at t = 1.040 with ASM(2) + ILU(1). We first put this down to the mode, but with the mode damped
+        (θ = 0.51) it failed again at t = 1.038 (item 27).
       - **At VaSP's scale** there is no such mode at dt = 1e-3.
     - **Damping test** (200k qg, t = 0 to 1.4, means over [0.951, 1.4] against dt = 1e-4; Outcome of 08):
       - **θ = 0.51 at dt = 1e-3** (`THETA_SHIFT=0.01`): F_x rms at most 1.2 mN, as at dt = 1e-4. p_mean
@@ -346,9 +351,14 @@ displacement from the mesh coordinates.
       - The user chose θ = 0.51 at dt = 1e-3 for the qg main runs, and all three meshes were rerun so
         (`<name>_qg_th051_dt1e-3`). θ = 0.51 departs from VaSP's 0.501. It adds a first-order error of size
         (θ − 0.5)·dt, which the test puts at 1–1.5% on the cycle means.
-      - The θ = 0.501 qg runs at dt = 1e-3 stay in the Outcome: their cycle means of dV, p_mean and
-        wss_mean hold, but their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of
-        these, are not converged in time.
+      - **800k at θ = 0.51** (1489894) completed. In the first cycle it agrees with θ = 0.501 within 1.1%
+        on every cycle mean. In the second cycle the mode is gone (F_x rms at most 1.8 mN), and against
+        θ = 0.501: wss_mean −7.1%, |F| −35%, dV +1.7% (of the shifted volume), p_mean +0.2%.
+      - **200k and 400k at θ = 0.51 failed** at t = 1.183 and 1.038, on the linear solver (item 27).
+        The 200k damping test, the same discrete problem on another node, had passed t = 1.183.
+      - The θ = 0.501 qg runs at dt = 1e-3 stay in the Outcome: their cycle means of dV and p_mean hold, and
+        wss_mean holds on 200k but not on 800k. Their instantaneous F, u_n and wss_max are not converged
+        in time.
 29. **The solid probes of the imaged mesh fall outside the solid of X_1.**
     - **VaSP:** `vasp-generate-solid-probe` draws its probe points from vertices of the mesh it is given,
       which is the imaged mesh, before the pre-deformation. `predeform_mesh.py` writes only

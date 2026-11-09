@@ -185,6 +185,9 @@ and `<name>_<scale>_dt<dt>`, with `qv` for VaSP's scale and `qg` for the generat
     force, dome displacement and peak wall shear stress do not.
   - 400k failed in the second cycle, most likely from this mode. With a stronger preconditioner it failed
     four steps later. A 400k qg result would need a smaller dt, not a stronger preconditioner.
+  - **Damping test:** θ = 0.51 at dt = 1e-3 keeps the mode at the size of dt = 1e-4, with the means within
+    1.5%. The user chose it, and the three qg main runs are being rerun with θ = 0.51
+    (`<name>_qg_th051_dt1e-3`, pending).
 - **Solid probes:** on X_1, 10–22 of the 50 return NaN, since they were placed on the imaged wall (item 29).
 
 ### Meshes
@@ -307,6 +310,9 @@ with the Jacobian assembled in every Newton iteration.
 | 400k qg, ASM(2) restart | 1485071 | xeonmaxq, 32 | failed at t = 1.040 after 5 min (from t = 1.025) | | | | | |
 | 800k qg | 1484136, 1484728 | defq, 56 | 39 min to t = 0.204 (failed, ILU(0)), then 16 h 23 min from t = 0.2 | 5.29 / 9 | 1348 | 36.5 | 2213 | 0.856 |
 | 200k qg, dt = 1e-4 | 1484731 | xeonmaxq, 32 | 7 h 44 min | 2.66 / 5 | 252 (of 9511 steps) | 2.1 | 2064 | 0.885 |
+| 200k qg, θ = 0.51 | 1489892 | xeonmaxq, 32 | pending | | | | | |
+| 400k qg, θ = 0.51 | 1489893 | xeonmaxq, 32 | pending | | | | | |
+| 800k qg, θ = 0.51 | 1489894 | defq, 56 | pending | | | | | |
 | old 200k X_1, qv | 1484096 | xeonmaxq, 32 | 47 min | 2.26 / 4 | 190 | 5.7 | 667 | 0.885 |
 | old 200k imaged, qv (07) | 1482638 | xeonmaxq, 32 | 46 min | 2.54 / 5 | 62 | 5.8 | 674 | 0.873 |
 
@@ -412,7 +418,37 @@ the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its fi
   - **Consequences:**
     - The instantaneous F, u_n and wss_max of the dt = 1e-3 qg runs carry a growing numerical oscillation.
     - Their cycle means of dV, p_mean and wss_mean are still good to about 3% on 200k.
-    - A resolution study at qg would need dt ≈ 2.5e-4 or less.
+    - A resolution study at qg with θ = 0.501 would need dt ≈ 2.5e-4 or less.
+
+**The damping test, 200k qg** (parent session, after the user's go-ahead). Three runs from t = 0 to 1.4 on
+defq, 32 ranks, ILU(1) on v_f, otherwise as the main run, as `damptest_200k_qg_<θ>_<dt>` in
+`~/aneurismFSI/runs/` (`~/aneurismFSI/damptest_submit.sh`; the parent's analysis is
+`~/aneurismFSI/damposc.py`). θ = 0.51 and 0.55 are set with the job script's `THETA_SHIFT` (0.01 and
+0.05). Means over [0.951, 1.4] against the dt = 1e-4 run, from `qoi_compare.py` (reproduced here; dV
+unshifted), and F_x rms as above:
+
+| Run | Job | Wall time | F_x rms, 0.1 s windows from t = 0.1 (mN) | dV | p_mean | wss_mean | wss_max | \|F\| |
+|---|---|---|---|---|---|---|---|---|
+| θ = 0.51, dt = 1e-3 | 1485132 | 2 h 40 min | 0.0 0.5 0.6 0.4 0.3 0.1 0.1 0.1 0.0 · 0.2 0.9 1.2 0.9 | −0.1% | −1.2% | +0.3% | −1.5% | −0.7% |
+| θ = 0.55, dt = 1e-3 | 1485133 | 2 h 15 min | 0.0 0.3 0.2 0.1 0.1 0.0 0.0 0.0 0.0 · 0.2 0.5 0.4 0.1 | −0.1% | −1.1% | +0.8% | −2.5% | −0.6% |
+| θ = 0.501, dt = 2.5e-4 | 1485134 | 4 h 22 min | 0.0 0.5 1.1 0.9 0.8 0.7 0.6 0.5 0.4 · 0.6 1.2 1.0 0.8 | −0.04% | −0.5% | +0.1% | −0.7% | −0.3% |
+| θ = 0.501, dt = 1e-3 (main run) | 1484729 | | 0.0 0.7 1.3 1.5 1.6 1.8 1.9 1.9 1.8 · 2.9 5.5 9.7 11.5 | −0.1% | −0.6% | +0.2% | +0.7% | +3.9% |
+
+The dot marks the start of the second cycle. u_n rms over 1.0–1.4 s: 3.2, 1.5 and 3.3 µm, against 2.6 µm at
+dt = 1e-4 and 12.4 µm for the θ = 0.501 main run.
+
+- **θ = 0.51 at dt = 1e-3** keeps the mode at the size of dt = 1e-4, and its means are within 1.5%.
+- **θ = 0.55** damps the mode further but moves wss_mean and wss_max more.
+- **θ = 0.501 at dt = 2.5e-4** is the closest, within 0.7%, but took 1.6 times the wall time of θ = 0.51.
+- The window ends at t = 1.4, before the θ = 0.501 main run's mode is fully grown, so its |F| differs by
+  only 3.9% here, against 27% over the whole second cycle.
+- θ = 0.51 departs from VaSP's 0.501 (item 28). It adds a first-order error of size (θ − 0.5)·dt, here the
+  1–1.5% on the means.
+- **The user chose θ = 0.51 at dt = 1e-3** for the qg main runs. All three meshes were rerun so, as
+  `<name>_qg_th051_dt1e-3`: 200k (1489892) and 400k (1489893) on xeonmaxq with 32 ranks, 800k (1489894) on
+  defq with 56. The settings are those of `main_run` with ILU(1) on v_f, `Q_MEAN=3.57526e-06` and
+  `THETA_SHIFT=0.01` (`~/aneurismFSI/qg_th051_submit.sh`). The job script on eX3 was at 8045369, so they
+  also write its 20 default snapshots. Results: pending.
 
 **Solver notes.**
 
@@ -444,7 +480,8 @@ the second cycle: the 400k qg run failed at t = 1.036 (Solver notes, with its fi
     - At t = 1.040 Newton stalled, and FGMRES hit 200 in its fifth iteration. The job failed after
       5 min 39 s.
     - So the failure comes from the growing mode (item 28), not from the preconditioner. A 400k qg result
-      would need a smaller dt, about 2.5e-4, not a stronger preconditioner. Nothing more was submitted.
+      would need a smaller dt, about 2.5e-4, not a stronger preconditioner. After the damping test it was
+      rerun with θ = 0.51 at dt = 1e-3 instead (1489893, above).
     - The restart wrote `<run>_from_t1.0250.bp` (and `_p`, `_cell_tags`) next to the first output. It
       continued the QoI and Newton files to t = 1.039 and 1.040, rewriting 1.026–1.036 without repeated
       times, so `qoi_compare.py` reads them as before.

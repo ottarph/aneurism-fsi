@@ -59,7 +59,17 @@
 #   SOLVER_OPTIONS_UPDATE="{'${F}pc_type': 'asm', '${F}pc_asm_overlap': 2, '${F}sub_pc_type': 'ilu', '${F}sub_pc_factor_levels': 1}"
 # It failed at t = 1.040 the same way, after a 15-iteration Newton step at t = 1.039: the numerical mode
 # that grows at dt = 1e-3 at this flow (measurement-caveats.md, item 28), not the preconditioner. A 400k qg
-# result would need dt of about 2.5e-4. Nothing more was submitted.
+# result would need dt of about 2.5e-4.
+#
+# A damping test of that mode on 200k qg, t = 0 to 1.4 (defq, 32 ranks, ILU(1) on v_f;
+# ~/aneurismFSI/damptest_submit.sh on eX3), against the dt = 1e-4 run: theta = 0.51 at dt = 1e-3 (1485132)
+# keeps the mode at the size of dt = 1e-4 and the means over [0.951, 1.4] within 1.5%; theta = 0.55 (1485133)
+# damps it further; theta = 0.501 at dt = 2.5e-4 (1485134) is within 0.7% but took 1.6 times as long. The
+# user chose theta = 0.51 at dt = 1e-3, and all three qg main runs were rerun so, with THETA_SHIFT=0.01
+# (jobs/aneurismFSI.sh) and otherwise the settings of main_run with ILU(1) on v_f, as
+# <name>_qg_th051_dt1e-3: 200k (1489892) and 400k (1489893) on xeonmaxq with 32 ranks, 800k (1489894) on defq
+# with 56 (~/aneurismFSI/qg_th051_submit.sh on eX3). The job script there was at 8045369, so these runs also
+# write its 20 default snapshots.
 #
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail

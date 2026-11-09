@@ -336,11 +336,19 @@ displacement from the mesh coordinates.
         failed again at t = 1.040 with ASM(2) + ILU(1), after a Newton step whose residual went up and
         down, so the failure is most likely this mode, not the preconditioner.
       - **At VaSP's scale** there is no such mode at dt = 1e-3.
+    - **Damping test** (200k qg, t = 0 to 1.4, means over [0.951, 1.4] against dt = 1e-4; Outcome of 08):
+      - **θ = 0.51 at dt = 1e-3** (`THETA_SHIFT=0.01`): F_x rms at most 1.2 mN, as at dt = 1e-4. p_mean
+        −1.2%, wss_mean +0.3%, wss_max −1.5%, |F| −0.7%.
+      - **θ = 0.55 at dt = 1e-3:** at most 0.5 mN; p_mean −1.1%, wss_mean +0.8%, wss_max −2.5%.
+      - **θ = 0.501 at dt = 2.5e-4:** at most 1.2 mN and within 0.7%, but 1.6 times the wall time of θ = 0.51.
+      - dV within 0.1% (unshifted) in all three.
     - **What we do:**
-      - Report the cycle means of dV, p_mean and wss_mean from the qg runs at dt = 1e-3.
-      - Treat their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of these, as not
-        converged in time.
-      - A resolution study at this scale, or a 400k qg result, would need dt ≈ 2.5e-4 or less.
+      - The user chose θ = 0.51 at dt = 1e-3 for the qg main runs, and all three meshes were rerun so
+        (`<name>_qg_th051_dt1e-3`). θ = 0.51 departs from VaSP's 0.501. It adds a first-order error of size
+        (θ − 0.5)·dt, which the test puts at 1–1.5% on the cycle means.
+      - The θ = 0.501 qg runs at dt = 1e-3 stay in the Outcome: their cycle means of dV, p_mean and
+        wss_mean hold, but their instantaneous F, u_n and wss_max, and the 800k-against-200k comparison of
+        these, are not converged in time.
 29. **The solid probes of the imaged mesh fall outside the solid of X_1.**
     - **VaSP:** `vasp-generate-solid-probe` draws its probe points from vertices of the mesh it is given,
       which is the imaged mesh, before the pre-deformation. `predeform_mesh.py` writes only

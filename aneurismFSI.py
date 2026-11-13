@@ -1032,11 +1032,21 @@ def solve(
     # the ranks that hold the wall only, while the other ranks waited. On 100k with 4 ranks, lifting by both
     # conditions took 1.91 s per residual (0.42 to 1.91 s of work per rank, from 0 to 11215 cells with a dof
     # of noslip_bc), and by the inflow only 0.47 s, with the same Newton iterates to 7 digits.
+    #
+    # The inflow is lifted only in the first two residuals of a time step, the two that SNES evaluates at
+    # iteration number 0: it counts an iteration only after its line search, which evaluates the residual at
+    # the updated iterate. The inflow values change every time step, so in the first residual v is still the
+    # previous inflow on the inlet. In the second, g - v there is what the first linear solve left of it, to
+    # the tolerance of FGMRES, which does not make it exactly 0 as on the wall. From then on, g - v on the
+    # inlet shrinks with the Newton iterations, and so does its lifting, while the rows of the inlet dofs keep
+    # v - g in the residual. At 800k on 56 ranks, the inlet cells all lie on ranks 0 and 1, which spent about
+    # 55 ms more per residual than the others on lifting the inflow, while the others waited.
     residual_vec, (_, _, res_kargs) = solver.getFunction()
 
     def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+        lift_bcs = [inflow_bc] if snes.getIterationNumber() == 0 else []
         with log_stage(stages["Residual"]):
-            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=[inflow_bc])
+            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=lift_bcs)
 
     solver.setFunction(staged_residual, residual_vec)
 

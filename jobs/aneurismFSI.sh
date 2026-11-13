@@ -406,7 +406,9 @@ export OMPI_MCA_pml=ucx
 status=0
 srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
 
-python -u -c "$PLOT"
+# Without the solve's PETSC_OPTIONS: with -log_view to a file, the plot step, which also initialises PETSc,
+# overwrote the solve's profile (1496341)
+PETSC_OPTIONS= python -u -c "$PLOT"
 # A login shell (bash -l) runs ~/.bash_logout at `exit`. On eX3 that runs clear_console when SHLVL is 1,
 # as in jobs submitted over a non-interactive ssh, and it fails without a terminal: under set -e that
 # made the job exit with 1 after a successful run.

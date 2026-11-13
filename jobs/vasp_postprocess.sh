@@ -66,6 +66,9 @@ export PATH=$VASP_ENV/bin:$PATH
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
 # Open MPI's shared-memory single copy needs ptrace rights, which workstations often lack
 export OMPI_MCA_btl_vader_single_copy_mechanism=none
+# The environment's Open MPI warns that it cannot initialize InfiniBand (openib) on eX3; the steps run on one node,
+# over shared memory
+export OMPI_MCA_btl=${OMPI_MCA_btl:-^openib}
 
 # The window and the time between steps, from the converted folder
 read -r DT FIRST LAST < <(python - "$OUT" <<'EOF'
@@ -93,7 +96,7 @@ c.main()"
 run() {
     echo "=== $* ($(date -Iseconds))"
     local start=$SECONDS
-    "$@" 2>&1 | { grep -v "pkg_resources\|^  import pkg_resources\|^WARNING: Oasis" || true; }
+    "$@" 2>&1 | { grep --line-buffered -v "pkg_resources\|^  import pkg_resources\|^WARNING: Oasis" || true; }
     echo "=== $(($SECONDS - start)) s: $1 ${2:-}"
 }
 

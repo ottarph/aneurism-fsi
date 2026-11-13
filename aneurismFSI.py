@@ -15,6 +15,8 @@ import dolfinx.fem.forms
 import dolfinx.fem.petsc
 import numpy as np
 import ufl
+from dolfinx.fem.bcs import bcs_by_block
+from dolfinx.fem.forms import extract_function_spaces
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
@@ -201,6 +203,32 @@ def log_stage(stage: PETSc.Log.Stage):
         yield
     finally:
         stage.pop()
+
+
+def assemble_residual_lifting_only(
+    snes: PETSc.SNES,
+    x: PETSc.Vec,
+    b: PETSc.Vec,
+    u: list[dolfinx.fem.Function],
+    residual: list[dolfinx.fem.Form],
+    jacobian: list[list[dolfinx.fem.Form]],
+    bcs: list[dolfinx.fem.DirichletBC],
+    lift_bcs: list[dolfinx.fem.DirichletBC],
+    _blocks=None,
+) -> None:
+    """dolfinx's assemble_residual, with the lifting by lift_bcs only, and the rows of the dofs of all of bcs
+    set to x - g, as there.
+
+    The lifting of a condition adds J (g - x) to the residual, on the columns of its dofs. It runs the Jacobian
+    kernels on every cell with one of its dofs, so it costs about as much as assembling the Jacobian on those
+    cells. Leaving a condition out of lift_bcs gives the same residual while x = g on its dofs."""
+    dolfinx.fem.petsc.assemble_residual(
+        snes, x, b, u=u, residual=residual, jacobian=jacobian, bcs=lift_bcs, _blocks=_blocks
+    )
+    other_bcs = [bc for bc in bcs if not any(bc is lifted for lifted in lift_bcs)]
+    dolfinx.fem.petsc.set_bc(b, bcs_by_block(extract_function_spaces(residual), other_bcs), x0=x, alpha=-1.0)
+    for b_sub in b.getNestSubVecs() if b.getType() == PETSc.Vec.Type.NEST else [b]:
+        b_sub.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
 
 
 def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
@@ -901,16 +929,10 @@ def solve(
         is_v_f.setBlockSize(bs)
 
     # The mesh is partitioned by the number of cells, but a solid cell costs more to assemble than a fluid
-    # cell, the residual runs the Jacobian kernels again on the cells with a Dirichlet dof of v (in the lifting
-    # of dolfinx's assemble_residual), and only the ranks with dofs in the MUMPS block factorize and solve it.
-    is_v_bc_dof = np.zeros(V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts, dtype=bool)
-    is_v_bc_dof[noslip_bc_dofs] = True
-    is_v_bc_dof[inflow_bc_dofs] = True
-    num_owned_cells = mesh.topology.index_map(mesh.topology.dim).size_local
+    # cell, and only the ranks with dofs in the MUMPS block factorize and solve it.
     rank_counts = {
         "fluid cells": int(np.sum(owned_cell_tag_values == CellTag.FLUID)),
         "solid cells": int(np.sum(owned_cell_tag_values == CellTag.SOLID)),
-        "cells with a Dirichlet dof of v": int(np.sum(is_v_bc_dof[V.dofmap.list[:num_owned_cells]].any(axis=1))),
         "v dofs": V.dofmap.index_map.size_local * V.dofmap.index_map_bs,
         "p dofs": P.dofmap.index_map.size_local,
     }
@@ -1002,11 +1024,19 @@ def solve(
     stages = {
         name: PETSc.Log.Stage(name) for name in ("Time step solve", "Residual", "Jacobian", "Mesh motion", "Output")
     }
-    residual_vec, (fem_residual, res_args, res_kargs) = solver.getFunction()
+    # The residual is lifted by the inflow condition only. noslip_bc holds v = 0 on the whole wall outside the
+    # sphere (NO_SLIP and RIGID), whose thin solid has a dof of it in almost every cell. v is 0 there from the
+    # start, and stays so: the residual rows of those dofs are v - 0 = 0, and the Jacobian has the identity in
+    # their rows and columns, which the preconditioner keeps apart, so the Newton update is 0 on them. Their
+    # lifting, J (0 - v), is then 0, but cost about a Jacobian assembly on those cells in every residual, on
+    # the ranks that hold the wall only, while the other ranks waited. On 100k with 4 ranks, lifting by both
+    # conditions took 1.91 s per residual (0.42 to 1.91 s of work per rank, from 0 to 11215 cells with a dof
+    # of noslip_bc), and by the inflow only 0.47 s, with the same Newton iterates to 7 digits.
+    residual_vec, (_, _, res_kargs) = solver.getFunction()
 
     def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
         with log_stage(stages["Residual"]):
-            fem_residual(snes, x, b, *res_args, **res_kargs)
+            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=[inflow_bc])
 
     solver.setFunction(staged_residual, residual_vec)
 

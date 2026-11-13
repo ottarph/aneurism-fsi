@@ -80,28 +80,38 @@ def xdmf_steps(path):
     return [(float(t), h5, int(i)) for t, h5, i in steps if not h5.endswith("_padding.h5")]
 
 
+def triangle_areas(triangles):
+    """Areas of the triangles (n, 3, 3)."""
+    return 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
+
+
+def dg1_on_triangles(group, triangles, n_comp):
+    """The cells of a dolfin checkpoint group of a DG1 field on the boundary mesh (Hemodynamic_indices/*.h5)
+    at ``triangles``, in their order, as vertex coordinates (n, 3, 3), and the field's values there
+    (n, 3 vertices, n_comp)."""
+    x = group["mesh/geometry"][:]
+    topology = group["mesh/topology"][:]
+    cells = group["cells"][:].ravel().astype(np.int64)
+    offsets = group["x_cell_dofs"][:].ravel().astype(np.int64)
+    dofs = group["cell_dofs"][:].ravel()
+    vector = group["vector"][:].ravel()
+    distance, found = cKDTree(x[topology[cells]].mean(axis=1)).query(triangles.mean(axis=1))
+    if np.any(distance > 1e-9):
+        raise ValueError(f"{np.count_nonzero(distance > 1e-9)} FSI facets are not on the boundary mesh")
+    # In each cell, the dofs of component c at its 3 vertices are dofs[offset + 3 c + j]
+    local = offsets[found][:, None] + np.arange(3 * n_comp)[None, :]
+    values = vector[dofs[local]].reshape(len(found), n_comp, 3).transpose(0, 2, 1)  # (cell, vertex, comp)
+    return x[topology[cells[found]]], values
+
+
 def wss_on_fsi(hemo, triangles):
     """Times and the mean of |WSS| over ``triangles``, of each step of Hemodynamic_indices/WSS.h5, and the
     mean of TAWSS over them. The DG1 fields are integrated with the edge-midpoint rule."""
     times = [float(t) for t in re.findall(r'<Time Value="(.+?)"', (hemo / "WSS.xdmf").read_text())]
-    centroids = triangles.mean(axis=1)
-    areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
+    areas = triangle_areas(triangles)
 
     def cells_and_values(group, n_comp):
-        """The FSI cells of a checkpoint group (in the order of ``triangles``) and their DG1 values."""
-        x = group["mesh/geometry"][:]
-        topology = group["mesh/topology"][:]
-        cells = group["cells"][:].ravel().astype(np.int64)
-        offsets = group["x_cell_dofs"][:].ravel().astype(np.int64)
-        dofs = group["cell_dofs"][:].ravel()
-        vector = group["vector"][:].ravel()
-        distance, found = cKDTree(x[topology[cells]].mean(axis=1)).query(centroids)
-        if np.any(distance > 1e-9):
-            raise ValueError(f"{np.count_nonzero(distance > 1e-9)} FSI facets are not on the boundary of WSS.h5")
-        # In each cell, the dofs of component c at its 3 vertices are dofs[offset + 3 c + j]
-        local = offsets[found][:, None] + np.arange(3 * n_comp)[None, :]
-        values = vector[dofs[local]].reshape(len(found), n_comp, 3).transpose(0, 2, 1)  # (cell, vertex, comp)
-        return x[topology[cells[found]]], values
+        return dg1_on_triangles(group, triangles, n_comp)
 
     def mean_norm(values):
         midpoints = (values + np.roll(values, -1, axis=1)) / 2

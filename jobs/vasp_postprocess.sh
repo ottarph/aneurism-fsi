@@ -49,6 +49,9 @@
 #SBATCH -N 1
 #SBATCH --ntasks=8
 #SBATCH -t 0-12:00:00
+# eX3's login nodes set ulimit -v to 16 GiB, and sbatch passes that on: the spectral tools of 951 steps on
+# 800k need more (a 1M x 950 matrix is 7.2 GiB). Don't propagate the limits of the submitting shell.
+#SBATCH --propagate=NONE
 #SBATCH -o /home/hellanottar/aneurismFSI/logs/%x_%j.txt
 
 set -euo pipefail

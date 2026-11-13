@@ -4,6 +4,7 @@
 #
 # Building from threeDfsi_simplified.py, see that file for provenance.
 
+import os
 import sys
 import warnings
 from pathlib import Path
@@ -1060,19 +1061,413 @@ def solve(
         )
         mesh_motion.solve()
 
+    # DEBUG (temporary, not for the repository): with DEBUG_DP_TIMES, write the pressure part of every
+    # Newton update at those times to DEBUG_DP_DIR/dp.bp and print where it is large, how much of it G sees,
+    # and the null pivots MUMPS found in the factorizations of the fieldsplit blocks.
+    debug_dp = None
+    if os.environ.get("DEBUG_DP_TIMES"):
+        debug_times = [float(s) for s in os.environ["DEBUG_DP_TIMES"].split()]
+        dp_fun = dolfinx.fem.Function(P, name="dp")
+        dp_writer = dolfinx.io.VTXWriter(comm, os.environ["DEBUG_DP_DIR"] + "/dp.bp", [dp_fun], engine="BP4")
+        num_p_owned = P.dofmap.index_map.size_local
+        coords_p = P.tabulate_dof_coordinates()[:num_p_owned]
+        debug_counter = [0]
+        rng = np.random.default_rng(comm.rank)
+
+        def null_pivots(ksp_sub):
+            try:
+                pc_sub = ksp_sub.getPC()
+                if pc_sub.getType() != "lu":
+                    return None
+                return pc_sub.getFactorMatrix().getMumpsInfog(28)
+            except Exception as error:  # noqa: BLE001
+                return f"? ({error})"
+
+        def debug_dp(ksp, x):
+            if not any(abs(t - s) < 0.5 * dt_val for s in debug_times):
+                return
+            x_p_vec = x.getNestSubVecs()[1]
+            x_p = x_p_vec.getArray(readonly=True)[:num_p_owned]
+            dp_fun.x.array[:num_p_owned] = x_p
+            dp_fun.x.scatter_forward()
+            dp_writer.write(float(debug_counter[0]))
+            k = debug_counter[0]
+            debug_counter[0] += 1
+            a = np.abs(x_p)
+            norm2 = comm.allreduce(float(np.sum(x_p**2)))
+            amax = comm.allreduce(float(a.max()) if a.size else 0.0, op=MPI.MAX)
+            big = a > 0.1 * amax
+            n_big = comm.allreduce(int(big.sum()))
+            share_big = comm.allreduce(float(np.sum(x_p[big] ** 2))) / max(norm2, 1e-300)
+            n_total = comm.allreduce(num_p_owned)
+            # How much the momentum equations see of dp: ||G dp|| / ||dp||, against a random pressure vector
+            G = ksp.getOperators()[0].getNestSubMatrix(0, 1)
+            y = G.createVecLeft()
+            G.mult(x_p_vec, y)
+            ratio_dp = y.norm() / max(x_p_vec.norm(), 1e-300)
+            r = x_p_vec.duplicate()
+            r.setArray(rng.standard_normal(r.getLocalSize()))
+            G.mult(r, y)
+            ratio_rand = y.norm() / r.norm()
+            r.set(1.0)
+            G.mult(r, y)
+            ratio_const = y.norm() / r.norm()
+            ksp_v, ksp_p = ksp.getPC().getFieldSplitSubKSP()
+            piv_v, piv_p = null_pivots(ksp_v), null_pivots(ksp_p)
+            order = np.argsort(a)[-5:]
+            top = comm.gather([(float(x_p[i]), *map(float, coords_p[i])) for i in order], root=0)
+            if comm.rank == 0:
+                top = sorted((e for part in top for e in part), key=lambda e: -abs(e[0]))[:8]
+                print(
+                    f"DEBUG dp t = {t:.4f} update {k}: ||dp|| = {norm2**0.5:.3e}, max |dp| = {amax:.3e}, "
+                    f"{n_big} of {n_total} dofs above 0.1 max hold {100 * share_big:.1f}% of ||dp||^2; "
+                    f"||G dp||/||dp|| = {ratio_dp:.3e} (random {ratio_rand:.3e}, constant {ratio_const:.3e}); "
+                    f"MUMPS null pivots: v {piv_v}, p {piv_p}",
+                    flush=True,
+                )
+                for value, cx, cy, cz in top:
+                    print(f"DEBUG dp   {value:+.3e} at ({cx:.5e}, {cy:.5e}, {cz:.5e})", flush=True)
+
+    # DEBUG (temporary, not for the repository): with DEBUG_FD and DEBUG_DP_TIMES, compare the Jacobian with
+    # finite differences of the residual along the Newton step d = -Y of the first DEBUG_FD_UPDATES updates:
+    # ||F(x + eps d) - F(x) - eps J d|| / ||eps J d|| for several eps, (a) with the displacements following v as
+    # in the solve (u_s, the interface values of u_f and the mesh motion), and (b) with u_f frozen at x, for
+    # which the residual depends on (v, p) only through the forms that J differentiates.
+    debug_fd = None
+    if os.environ.get("DEBUG_FD") and os.environ.get("DEBUG_DP_TIMES"):
+        fd_times = [float(s) for s in os.environ["DEBUG_DP_TIMES"].split()]
+        fd_max_updates = int(os.environ.get("DEBUG_FD_UPDATES", "6"))
+        fd_eps = [float(s) for s in os.environ.get("DEBUG_FD_EPS", "1 0.1 0.01 0.001").split()]
+        fd_counter = [0]
+        F_vec_snes, (fd_residual, fd_args, fd_kargs) = solver.getFunction()
+        # Per term: the derivative with respect to u_f, in the direction w that u_f takes along d through the
+        # mesh motion (w = u_f(x + d) - u_f(x), exact since the mesh motion is linear in its boundary values)
+        fd_w = dolfinx.fem.Function(U_f, name="w")
+        fd_term_forms = {}
+
+        def fd_terms():
+            if not fd_term_forms:
+                terms = {
+                    "mass (J_mid)": (0, A_T_mass(v, v_old, u_f, u_f_old)),
+                    "mesh transport": (0, A_T_mesh_transport(v, v_old, u_f, u_f_old)),
+                    "pressure": (0, A_P(p, u_f)),
+                    "viscous": (0, theta * A_E_fluid_viscous(v, u_f)),
+                    "convection": (0, theta * A_E_fluid_transport(v, u_f)),
+                    "continuity": (1, A_I(v, u_f)),
+                }
+                for name, (block, term) in terms.items():
+                    term = cap_quadrature_degree(term, max_quadrature_degree)
+                    derivative = cap_quadrature_degree(ufl.derivative(term, u_f, fd_w), max_quadrature_degree)
+                    fd_term_forms[name] = (block, dolfinx.fem.form(derivative, entity_maps=entity_maps))
+            return fd_term_forms
+
+        def fd_assemble(form, block):
+            vec = dolfinx.fem.petsc.assemble_vector(form)
+            vec.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+            if block == 0:
+                dolfinx.fem.petsc.set_bc(vec, bcs, alpha=0.0)
+            return vec
+
+        def fd_set_state(state, move_mesh):
+            """Set v and p to the nest vector state, and the displacements to follow v if move_mesh."""
+            s_v, s_p = state.getNestSubVecs()
+            v.x.array[:num_v] = s_v.getArray(readonly=True)[:num_v]
+            v.x.scatter_forward()
+            num_p_own = P.dofmap.index_map.size_local
+            p.x.array[:num_p_own] = s_p.getArray(readonly=True)[:num_p_own]
+            p.x.scatter_forward()
+            if move_mesh:
+                update_displacements()
+
+        def fd_residual_at(state, move_mesh):
+            fd_set_state(state, move_mesh)
+            out = F_vec_snes.duplicate()
+            fd_residual(solver, state, out, *fd_args, **fd_kargs)
+            return out
+
+        def debug_fd(ksp, x):
+            if not any(abs(t - s) < 0.5 * dt_val for s in fd_times) or fd_counter[0] >= fd_max_updates:
+                return
+            k = fd_counter[0]
+            fd_counter[0] += 1
+            x0 = solver.getSolution().copy()
+            u_f_saved = u_f.x.array.copy()
+            u_f_bc_saved = u_f_bc_func.x.array.copy()
+            u_s_saved = u_s.x.array.copy()
+            d = x.copy()
+            d.scale(-1.0)
+            J_mat = ksp.getOperators()[0]
+            Jd = F_vec_snes.duplicate()  # nest, like the residual (createVecLeft of the nest J is not)
+            J_mat.mult(d, Jd)
+            jd_v, jd_p = (w.norm() for w in Jd.getNestSubVecs())
+            lines = [
+                f"DEBUG fd t = {t:.4f} update {k}: ||d|| = {d.norm():.3e} (v {d.getNestSubVecs()[0].norm():.3e}, "
+                f"p {d.getNestSubVecs()[1].norm():.3e}), ||J d|| = {Jd.norm():.3e} (v {jd_v:.3e}, p {jd_p:.3e})"
+            ]
+            for move_mesh in (True, False):
+                u_f.x.array[:] = u_f_saved
+                u_f_bc_func.x.array[:] = u_f_bc_saved
+                u_s.x.array[:] = u_s_saved
+                F0 = fd_residual_at(x0, move_mesh)
+                for eps in fd_eps:
+                    xe = x0.copy()
+                    xe.axpy(eps, d)
+                    if not move_mesh:  # u_f frozen at x0
+                        u_f.x.array[:] = u_f_saved
+                    Fe = fd_residual_at(xe, move_mesh)
+                    if not move_mesh:
+                        u_f.x.array[:] = u_f_saved
+                    err = Fe.copy()
+                    err.axpy(-1.0, F0)
+                    err.axpy(-eps, Jd)
+                    e_v, e_p = (w.norm() for w in err.getNestSubVecs())
+                    lines.append(
+                        f"DEBUG fd   {'moving u_f' if move_mesh else 'frozen u_f'} eps {eps:g}: "
+                        f"||F(x+eps d) - F(x) - eps J d|| / ||eps J d|| = {err.norm() / (eps * Jd.norm()):.3e} "
+                        f"(v {e_v / (eps * Jd.norm()):.3e}, p {e_p / (eps * Jd.norm()):.3e}), "
+                        f"||F(x+eps d)|| = {Fe.norm():.3e}, ||F(x)|| = {F0.norm():.3e}"
+                    )
+            if os.environ.get("DEBUG_FD_TERMS"):
+                eps_m = 1e-3
+                xe = x0.copy()
+                xe.axpy(eps_m, d)
+                # m = [F(x + eps d, u_f moving) - F(x + eps d, u_f frozen)] / eps: the part of the change of F
+                # that comes through u_f, which J leaves out
+                u_f.x.array[:] = u_f_saved
+                u_f_bc_func.x.array[:] = u_f_bc_saved
+                Fm = fd_residual_at(xe, True)
+                u_f.x.array[:] = u_f_saved
+                Ff = fd_residual_at(xe, False)
+                m = Fm.copy()
+                m.axpy(-1.0, Ff)
+                m.scale(1.0 / eps_m)
+                m_v, m_p = m.getNestSubVecs()
+                # w along the full step d
+                xd = x0.copy()
+                xd.axpy(1.0, d)
+                fd_set_state(xd, True)
+                fd_w.x.array[:] = u_f.x.array - u_f_saved
+                # back to x0 with its u_f for the derivatives
+                fd_set_state(x0, False)
+                u_f.x.array[:] = u_f_saved
+                u_f_bc_func.x.array[:] = u_f_bc_saved
+                u_s.x.array[:] = u_s_saved
+                jdn = Jd.norm()
+                sum_v = None
+                parts = []
+                for name, (block, form) in fd_terms().items():
+                    vec = fd_assemble(form, block)
+                    parts.append(f"{name} {vec.norm() / jdn:.3e}")
+                    if block == 0:
+                        if sum_v is None:
+                            sum_v = vec.copy()
+                        else:
+                            sum_v.axpy(1.0, vec)
+                    else:
+                        cont = vec
+                diff_v = sum_v.copy()
+                diff_v.axpy(-1.0, m_v)
+                diff_p = cont.copy()
+                diff_p.axpy(-1.0, m_p)
+                lines.append(
+                    f"DEBUG fd   d/du_f along w (||w|| = {fd_w.x.petsc_vec.norm():.3e}), relative to ||J d||: "
+                    + ", ".join(parts)
+                )
+                lines.append(
+                    f"DEBUG fd   sum of momentum terms {sum_v.norm() / jdn:.3e}; finite difference through u_f: "
+                    f"v {m_v.norm() / jdn:.3e}, p {m_p.norm() / jdn:.3e}; "
+                    f"||sum - fd|| v {diff_v.norm() / jdn:.3e}, p {diff_p.norm() / jdn:.3e}"
+                )
+            # Back to the iterate x0 with its displacements, as the solve left them
+            fd_set_state(x0, False)
+            u_f.x.array[:] = u_f_saved
+            u_f_bc_func.x.array[:] = u_f_bc_saved
+            u_s.x.array[:] = u_s_saved
+            if comm.rank == 0:
+                print("\n".join(lines), flush=True)
+
+    # DEBUG (temporary, not for the repository): with DEBUG_RES_TIMES, at every Newton iteration of those
+    # time steps, describe where the momentum residual F_v(x_k) (the right-hand side b of the linear solve)
+    # is: its share in solid, interface and fluid nodes, how concentrated it is, the largest nodes with
+    # their position, and write |F_v| per node to DEBUG_RES_DIR/res.bp.
+    debug_res = None
+    if os.environ.get("DEBUG_RES_TIMES"):
+        res_times = [float(s) for s in os.environ["DEBUG_RES_TIMES"].split()]
+        res_bs = V.dofmap.index_map_bs
+        res_num_nodes = V.dofmap.index_map.size_local
+        res_coords = V.tabulate_dof_coordinates()[:res_num_nodes]
+        res_solid = np.zeros(res_num_nodes, dtype=bool)
+        res_fluid = np.zeros(res_num_nodes, dtype=bool)
+        for flag, tag in ((res_solid, CellTag.SOLID), (res_fluid, CellTag.FLUID)):
+            nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(tag))
+            flag[nodes[nodes < res_num_nodes]] = True
+        res_region = np.where(res_solid & res_fluid, "interface", np.where(res_solid, "solid", "fluid"))
+        res_dist = np.linalg.norm(res_coords - np.asarray(tag_info.fsi_center), axis=1)
+        res_fun = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("P", 2)), name="res_v")
+        res_writer = dolfinx.io.VTXWriter(comm, os.environ["DEBUG_RES_DIR"] + "/res.bp", [res_fun], engine="BP4")
+        res_counter = [0]
+
+        def debug_res(b):
+            if not any(abs(t - s) < 0.5 * dt_val for s in res_times):
+                return
+            k = res_counter[0]
+            res_counter[0] += 1
+            b_v, b_p = b.getNestSubVecs()
+            r = b_v.getArray(readonly=True)[: res_num_nodes * res_bs].reshape(-1, res_bs)
+            mag = np.linalg.norm(r, axis=1)
+            res_fun.x.array[:res_num_nodes] = mag
+            res_fun.x.scatter_forward()
+            res_writer.write(float(k))
+            total = comm.allreduce(float(np.sum(mag**2)))
+            shares = {
+                name: comm.allreduce(float(np.sum(mag[res_region == name] ** 2))) / max(total, 1e-300)
+                for name in ("fluid", "interface", "solid")
+            }
+            counts = {name: comm.allreduce(int(np.sum(res_region == name))) for name in shares}
+            amax = comm.allreduce(float(mag.max()) if mag.size else 0.0, op=MPI.MAX)
+            n_total = comm.allreduce(res_num_nodes)
+            top_shares = []
+            for fraction in (1e-4, 1e-3, 1e-2):
+                # share of ||F_v||^2 in the largest fraction of the nodes, by a global threshold on |F_v|
+                lo, hi = 0.0, amax
+                target = max(1, int(fraction * n_total))
+                for _ in range(40):
+                    mid = 0.5 * (lo + hi)
+                    if comm.allreduce(int(np.sum(mag > mid))) > target:
+                        lo = mid
+                    else:
+                        hi = mid
+                top_shares.append(comm.allreduce(float(np.sum(mag[mag > hi] ** 2))) / max(total, 1e-300))
+            norm_p = b_p.norm()  # collective, so on every rank
+            order = np.argsort(mag)[-6:]
+            top = comm.gather(
+                [(float(mag[i]), res_region[i], float(res_dist[i]), *map(float, res_coords[i])) for i in order], root=0
+            )
+            if comm.rank == 0:
+                top = sorted((e for part in top for e in part), key=lambda e: -e[0])[:10]
+                print(
+                    f"DEBUG res t = {t:.4f} it {k}: ||F_v|| = {total**0.5:.3e}, ||F_p|| = {norm_p:.3e}, max |F_v| = "
+                    f"{amax:.3e}; share of ||F_v||^2: "
+                    + ", ".join(f"{name} {100 * shares[name]:.1f}% ({counts[name]} nodes)" for name in shares)
+                    + "; in the largest 0.01%/0.1%/1% of nodes: "
+                    + "/".join(f"{100 * s:.1f}%" for s in top_shares),
+                    flush=True,
+                )
+                for value, region, dist, cx, cy, cz in top:
+                    print(
+                        f"DEBUG res   {value:.3e} {region:9s} {dist * 1e3:6.2f} mm from the FSI centre, at "
+                        f"({cx * 1e3:.3f}, {cy * 1e3:.3f}, {cz * 1e3:.3f}) mm",
+                        flush=True,
+                    )
+
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
         where x is the Newton update Y of (v, p) and v still holds the current iterate, before SNES
         sets the next iterate to v - Y and evaluates the residual there."""
+        if debug_res is not None:
+            debug_res(b)
+        if debug_fd is not None:
+            debug_fd(ksp, x)
         # The owned v rows come first in x, or are its first block if x is a nest vector.
         x_v = x.getNestSubVecs()[0] if x.getType() == PETSc.Vec.Type.NEST else x
         v.x.array[:num_v] -= x_v.getArray(readonly=True)[:num_v]
+        if debug_dp is not None:
+            debug_dp(ksp, x)
         v.x.scatter_forward()
         update_displacements()
 
     # A KSP has one post-solve hook, so KSPConvCheck, which sets its own, cannot be attached to this KSP.
     # A failed linear solve of (v, p) makes the SNES stop with DIVERGED_LINEAR_SOLVE, which
     # check_converged reports.
+    # DEBUG (temporary, not for the repository): with DEBUG_EXACT_J ("all" or "two"), the KSP operator is the
+    # exact Jacobian of the residual as the solve evaluates it, with the displacements following v:
+    #   J_full d = J d + C M R d_v,
+    # R d_v = theta dt d_v at the FSI dofs of u_f (0 on the rest of the fluid boundary), M the mesh motion
+    # (linear, factorized once), C = dF/du_f of the fluid terms ("all": every term with u_f; "two": mesh
+    # transport and pressure). C is assembled whenever J is; the preconditioner is still built from J.
+    exact_mode = os.environ.get("DEBUG_EXACT_J")
+    exact_stats = {"assemblies": 0, "mults": 0, "time": 0.0}
+    if exact_mode:
+        du_f = ufl.TrialFunction(U_f)
+        momentum_terms = {
+            "mesh transport": A_T_mesh_transport(v, v_old, u_f, u_f_old),
+            "pressure": A_P(p, u_f),
+            "mass (J_mid)": A_T_mass(v, v_old, u_f, u_f_old),
+            "viscous": theta * A_E_fluid_viscous(v, u_f),
+            "convection": theta * A_E_fluid_transport(v, u_f),
+        }
+        keep = ["mesh transport", "pressure"] if exact_mode == "two" else list(momentum_terms)
+        term_v = sum(momentum_terms[name] for name in keep)
+
+        def exact_form(term):
+            term = cap_quadrature_degree(term, max_quadrature_degree)
+            return dolfinx.fem.form(
+                cap_quadrature_degree(ufl.derivative(term, u_f, du_f), max_quadrature_degree), entity_maps=entity_maps
+            )
+
+        C_v_form = exact_form(term_v)
+        C_v = dolfinx.fem.petsc.create_matrix(C_v_form)
+        C_p_form = exact_form(A_I(v, u_f)) if exact_mode == "all" else None
+        C_p = dolfinx.fem.petsc.create_matrix(C_p_form) if C_p_form is not None else None
+        exact_w = dolfinx.fem.Function(U_f, name="exact_w")
+        exact_dv = dolfinx.fem.Function(V, name="exact_dv")
+
+        def assemble_exact_coupling():
+            start = timer()
+            C_v.zeroEntries()
+            dolfinx.fem.petsc.assemble_matrix(C_v, C_v_form, bcs=bcs)
+            C_v.assemble()
+            if C_p is not None:
+                C_p.zeroEntries()
+                dolfinx.fem.petsc.assemble_matrix(C_p, C_p_form)
+                C_p.assemble()
+            exact_stats["assemblies"] += 1
+            exact_stats["time"] += timer() - start
+
+        F_template = solver.getFunction()[0]
+
+        class ExactJacobian:
+            def createVecs(self, mat):
+                return F_template.duplicate(), F_template.duplicate()
+
+            def mult(self, mat, x, y):
+                start = timer()
+                J_mat.mult(x, y)
+                x_v = x.getNestSubVecs()[0]
+                exact_dv.x.array[:num_v] = x_v.getArray(readonly=True)[:num_v]
+                exact_dv.x.scatter_forward()
+                u_f_keep = u_f.x.array.copy()
+                u_f_bc_keep = u_f_bc_func.x.array.copy()
+                u_f_bc_func.x.array[:] = 0.0
+                u_f_bc_func.x.array[interface_u_f] = theta_val * dt_val * exact_dv.x.array[interface_v]
+                mesh_motion.solve()
+                exact_w.x.array[:] = u_f.x.array
+                u_f.x.array[:] = u_f_keep
+                u_f_bc_func.x.array[:] = u_f_bc_keep
+                y_v, y_p = y.getNestSubVecs()
+                C_v.multAdd(exact_w.x.petsc_vec, y_v, y_v)
+                if C_p is not None:
+                    C_p.multAdd(exact_w.x.petsc_vec, y_p, y_p)
+                exact_stats["mults"] += 1
+                exact_stats["time"] += timer() - start
+
+        exact_shell = PETSc.Mat().createPython(J_mat.getSizes(), ExactJacobian(), comm=comm)
+        exact_shell.setUp()
+        P_use = P_mat if P_mat is not None else J_mat
+
+        def exact_jacobian(snes, x, A, B):
+            before = jacobian_state["num_assemblies"]
+            wrapped_jacobian(snes, x, J_mat, P_use)
+            if jacobian_state["num_assemblies"] != before:
+                assemble_exact_coupling()
+            exact_shell.assemble()
+
+        solver.setJacobian(exact_jacobian, exact_shell, P_use)
+        PETSc.Sys.Print(
+            f"DEBUG exact Jacobian product ({exact_mode}: {', '.join(keep)}"
+            f"{' + continuity' if C_p is not None else ''}), preconditioned from J"
+        )
+
     solver.getKSP().setPostSolve(post_velocity_solve_update)
 
     if predict_displacements:
@@ -1183,6 +1578,11 @@ def solve(
         assemblies_per_step.append(jacobian_state["num_assemblies"] - num_assemblies_before)
         linear_iterations_per_step.append(step_linear_iterations)
         check_converged(problem, f"t = {t:.4f}", writers=writers, ksp_check=None)
+        if exact_mode:
+            PETSc.Sys.Print(
+                f"  DEBUG exact: {exact_stats['assemblies']} C assemblies, {exact_stats['mults']} operator products, "
+                f"{exact_stats['time']:.2f} s so far"
+            )
 
         step_times.append(timer() - step_start)
         PETSc.Sys.Print(

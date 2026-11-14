@@ -8,7 +8,8 @@ optionally, indices_summary.json of vasp_indices_summary.py; the QoI file is tha
 has three panels:
 
 - the normal displacement u_n of the dome (QoIs) over the window;
-- VaSP's PSD of the wall displacement d (the mean over its random points in fsi_region, log10 power);
+- VaSP's PSD of the wall displacement d (the mean over its random points in fsi_region; VaSP writes the natural
+  log of the power);
 - VaSP's PSD of the fluid velocity v, the same.
 
 With ``--table`` it prints a markdown table of the indices on the FSI wall and the spectral peaks of each run.
@@ -25,7 +26,7 @@ from vasp_crosscheck import read_qoi
 
 
 def psd_file(folder, quantity):
-    """VaSP's PSD csv of ``quantity`` (d_all, v_all or p_mag) in ``folder``/Spectrograms, as (f, log10 power)."""
+    """VaSP's PSD csv of ``quantity`` (d_all, v_all or p_mag) in ``folder``/Spectrograms, as (f, ln power)."""
     files = sorted((folder / "Spectrograms").glob(f"{quantity}_n_samples_*_psd_no_filter_*.csv"))
     if not files:
         return None
@@ -78,8 +79,8 @@ def main():
                 if psd is not None:
                     ax.plot(psd[0][1:], psd[1][1:], f"C{k}-", lw=0.8, label=label)
         axes[0].set(xlabel="t [s]", ylabel="normal displacement of the dome u_n [um]")
-        axes[1].set(xlabel="f [Hz]", ylabel="log10 PSD of d (VaSP, fsi_region)", xscale="log")
-        axes[2].set(xlabel="f [Hz]", ylabel="log10 PSD of v (VaSP, fsi_region)", xscale="log")
+        axes[1].set(xlabel="f [Hz]", ylabel="ln PSD of d [m^2] (VaSP, fsi_region)", xscale="log")
+        axes[2].set(xlabel="f [Hz]", ylabel="ln PSD of v [m^2/s^2] (VaSP, fsi_region)", xscale="log")
         for ax in axes:
             ax.legend(fontsize=7)
         fig.savefig(args.figure, dpi=110)

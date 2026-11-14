@@ -10,8 +10,8 @@ Run it after jobs/vasp_postprocess.sh (the hemo, spectrum and spectrograms steps
   area mean over the FSI facets of the tagged mesh (edge-midpoint rule, as vasp_crosscheck.py) and the largest
   nodal value on them;
 - for each spectrum VaSP wrote (Spectrograms/*_psd_no_filter_*.csv: the mean power over its random points in
-  fsi_region, in log10): the frequency of the largest power above ``--f-min`` (25 Hz, VaSP's high-pass), and the
-  largest local maxima above it.
+  fsi_region, as its natural log: create_spectrum.py writes np.log, not log10): the frequency of the largest power
+  above ``--f-min`` (25 Hz, VaSP's high-pass), and the largest local maxima above it.
 
 Needs h5py, numpy and scipy. Runs in our environment or VaSP's.
 """
@@ -65,7 +65,7 @@ def spectral_peaks(spectrograms, f_min, num_peaks=3):
             "f_max_hz": float(f[-1]),
             "peak_hz": float(f[above][np.argmax(log_power[above])]),
             "local_maxima_hz": [float(f[i]) for i in maxima],
-            "local_maxima_log10_power": [float(log_power[i]) for i in maxima],
+            "local_maxima_ln_power": [float(log_power[i]) for i in maxima],
         }
     return summary
 

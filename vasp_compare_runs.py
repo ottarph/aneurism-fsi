@@ -78,7 +78,7 @@ def main():
                 psd = psd_file(folder, quantity)
                 if psd is not None:
                     ax.plot(psd[0][1:], psd[1][1:], f"C{k}-", lw=0.8, label=label)
-        axes[0].set(xlabel="t [s]", ylabel="normal displacement of the dome u_n [um]")
+        axes[0].set(xlabel="t [s]", ylabel="dome displacement u_n [um]")
         axes[1].set(xlabel="f [Hz]", ylabel="ln PSD of d [m^2] (VaSP, fsi_region)", xscale="log")
         axes[2].set(xlabel="f [Hz]", ylabel="ln PSD of v [m^2/s^2] (VaSP, fsi_region)", xscale="log")
         for ax in axes:

@@ -28,6 +28,11 @@
 #   bash jobs/node_scaling.sh             # print the sbatch commands
 #   SUBMIT=1 bash jobs/node_scaling.sh    # submit them
 #   ONLY="n128 n256" SUBMIT=1 bash jobs/node_scaling.sh
+#
+# Where other jobs hold some cores, PER_NODE sets the ranks per node (128 in the names above stands for
+# PER_NODE and 256 for twice it, also in the run names), NODELIST picks the nodes and EXCLUSIVE=0 shares
+# them. On n013 and n014, where GPU jobs held 6 cores of socket 0 on 2026-11-17:
+#   PER_NODE=116 NODELIST=n013,n014 EXCLUSIVE=0 ONLY="n128 n128_gamg n256_telescope2 ..." SUBMIT=1 bash jobs/node_scaling.sh
 
 set -euo pipefail
 
@@ -37,6 +42,9 @@ PREFIX=${PREFIX:-nscale_800k_qg}
 PARTITION=${PARTITION:-milanq}
 TIME_LIMIT=${TIME_LIMIT:-0-01:30:00}
 SUBMIT=${SUBMIT:-0}
+PER_NODE=${PER_NODE:-128}
+NODELIST=${NODELIST:-}
+EXCLUSIVE=${EXCLUSIVE:-1}
 ONLY=${ONLY:-n128_dt1e-4 n128 n128_2nodes n256 n256_telescope2 n256_telescope2_mm n256_telescope2_gamg n128_gamg}
 START_RUN=${START_RUN:-vasp08_800k_qg_dt1e-4}
 START_SNAPSHOT=${START_SNAPSHOT:-t1.0461}
@@ -69,16 +77,22 @@ MM_GAMG='MESH_MOTION_OPTIONS={"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.
 submit() {
     local variant=$1 nodes=$2 per_node=$3
     shift 3
-    local name=${PREFIX}_${variant}
+    local label=${variant//n256/n$((2 * PER_NODE))}
+    label=${label//n128/n$PER_NODE}
+    local name=${PREFIX}_${label}
     if [[ -e $RUNS/$name ]]; then
         echo "# $name exists, skipped"
         return
     fi
+    # -w must name exactly the nodes of the job: the first of NODELIST for one node
+    local nodelist=$NODELIST
+    [[ $nodes == 1 ]] && nodelist=${NODELIST%%,*}
     # Through the environment and --export=ALL, since --export=VAR=VALUE splits values at commas.
     # -J is the same for all, for --dependency=singleton; RUN_NAME names the run.
     local cmd=(
         env RUN_NAME="$name" "${COMMON[@]}" "$@"
-        sbatch -J "$PREFIX" -p "$PARTITION" --exclusive -N "$nodes" --ntasks=$((nodes * per_node))
+        sbatch -J "$PREFIX" -p "$PARTITION" ${nodelist:+-w "$nodelist"} $([[ $EXCLUSIVE == 1 ]] && echo --exclusive)
+        -N "$nodes" --ntasks=$((nodes * per_node))
         --ntasks-per-node="$per_node" --ntasks-per-socket=$((per_node / 2)) --hint=nomultithread
         --dependency=singleton -t "$TIME_LIMIT" --export=ALL "$REPO/jobs/aneurismFSI.sh"
     )
@@ -92,14 +106,14 @@ submit() {
 
 for variant in $ONLY; do
     case $variant in
-        n128_dt1e-4) submit "$variant" 1 128 DT=1e-4 ;;
-        n128) submit "$variant" 1 128 DT=2.5e-5 ;;
-        n128_2nodes) submit "$variant" 2 64 DT=2.5e-5 ;;
-        n256) submit "$variant" 2 128 DT=2.5e-5 ;;
-        n256_telescope2) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" ;;
-        n256_telescope2_mm) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" "$MM_TELESCOPE2" ;;
-        n256_telescope2_gamg) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" "$MM_GAMG" ;;
-        n128_gamg) submit "$variant" 1 128 DT=2.5e-5 "$MM_GAMG" ;;
+        n128_dt1e-4) submit "$variant" 1 "$PER_NODE" DT=1e-4 ;;
+        n128) submit "$variant" 1 "$PER_NODE" DT=2.5e-5 ;;
+        n128_2nodes) submit "$variant" 2 $((PER_NODE / 2)) DT=2.5e-5 ;;
+        n256) submit "$variant" 2 "$PER_NODE" DT=2.5e-5 ;;
+        n256_telescope2) submit "$variant" 2 "$PER_NODE" DT=2.5e-5 "$TELESCOPE2" ;;
+        n256_telescope2_mm) submit "$variant" 2 "$PER_NODE" DT=2.5e-5 "$TELESCOPE2" "$MM_TELESCOPE2" ;;
+        n256_telescope2_gamg) submit "$variant" 2 "$PER_NODE" DT=2.5e-5 "$TELESCOPE2" "$MM_GAMG" ;;
+        n128_gamg) submit "$variant" 1 "$PER_NODE" DT=2.5e-5 "$MM_GAMG" ;;
         *)
             echo "Unknown variant $variant" >&2
             exit 1

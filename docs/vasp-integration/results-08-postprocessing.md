@@ -244,6 +244,7 @@ On eX3 defq (2 × 32 cores per node), with 16 ranks for hemo and stress and the 
   could not allocate its 7.2 GiB matrices. The VaSP job scripts now have `#SBATCH --propagate=NONE`.
 - **The conda environment cannot be installed from srl-login1,** which inspects TLS. It was installed from
   srl-login3 with the workstation's explicit package list; see [vasp-env.md](vasp-env.md).
-- **Not fixed: `vasp_export.py` writes rho_f = 1025** into `default_variables.json`. That is the density of the steady
-  set-up; the BCS=vasp runs have 1000. None of the steps here reads it (hemo uses only μ_f), but it should come from
-  the run record.
+- **`vasp_export.py` wrote rho_f = 1025** into `default_variables.json` for these runs. That is the density of the
+  steady set-up; the BCS=vasp runs have 1000. None of the steps here reads it (hemo uses only μ_f), so the results
+  stand. Fixed after this report: the exporter now takes rho_f and mu_f from the run record (`run_info.txt`).
+  The folders exported before the fix still hold 1025.

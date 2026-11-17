@@ -4,6 +4,7 @@
 #
 # Building from threeDfsi_simplified.py, see that file for provenance.
 
+import contextlib
 import sys
 import warnings
 from pathlib import Path
@@ -14,6 +15,8 @@ import dolfinx.fem.forms
 import dolfinx.fem.petsc
 import numpy as np
 import ufl
+from dolfinx.fem.bcs import bcs_by_block
+from dolfinx.fem.forms import extract_function_spaces
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
@@ -189,6 +192,60 @@ MUMPS_ON_SOLID = (
     | {f"fieldsplit_v_0_fieldsplit_f_{k}": v for k, v in DEFAULT_V_F_OPTIONS.items()}
     | {f"fieldsplit_p_1_{k}": v for k, v in DEFAULT_P_OPTIONS.items()}
 )
+
+
+@contextlib.contextmanager
+def log_stage(stage: PETSc.Log.Stage):
+    """Log the PETSc events in the block under ``stage`` in -log_view. Stages nest: an inner stage takes the
+    time of its block from the outer one."""
+    stage.push()
+    try:
+        yield
+    finally:
+        stage.pop()
+
+
+def assemble_residual_lifting_only(
+    snes: PETSc.SNES,
+    x: PETSc.Vec,
+    b: PETSc.Vec,
+    u: list[dolfinx.fem.Function],
+    residual: list[dolfinx.fem.Form],
+    jacobian: list[list[dolfinx.fem.Form]],
+    bcs: list[dolfinx.fem.DirichletBC],
+    lift_bcs: list[dolfinx.fem.DirichletBC],
+    _blocks=None,
+) -> None:
+    """dolfinx's assemble_residual, with the lifting by lift_bcs only, and the rows of the dofs of all of bcs
+    set to x - g, as there.
+
+    The lifting of a condition adds J (g - x) to the residual, on the columns of its dofs. It runs the Jacobian
+    kernels on every cell with one of its dofs, so it costs about as much as assembling the Jacobian on those
+    cells. Leaving a condition out of lift_bcs gives the same residual while x = g on its dofs."""
+    dolfinx.fem.petsc.assemble_residual(
+        snes, x, b, u=u, residual=residual, jacobian=jacobian, bcs=lift_bcs, _blocks=_blocks
+    )
+    other_bcs = [bc for bc in bcs if not any(bc is lifted for lifted in lift_bcs)]
+    dolfinx.fem.petsc.set_bc(b, bcs_by_block(extract_function_spaces(residual), other_bcs), x0=x, alpha=-1.0)
+    for b_sub in b.getNestSubVecs() if b.getType() == PETSc.Vec.Type.NEST else [b]:
+        b_sub.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+
+def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
+    """Print min, mean and max over the ranks of each count of owned entities, with max/mean and the rank of
+    the max. A rank with max/mean well above 1 makes the others wait at the next collective operation."""
+    gathered = comm.gather(counts, root=0)
+    if comm.rank != 0:
+        return
+    lines = ["Partition over the ranks (min / mean / max, max/mean, rank of the max):"]
+    for name in counts:
+        values = np.array([c[name] for c in gathered])
+        mean = values.mean()
+        lines.append(
+            f"  {name}: {values.min()} / {mean:.0f} / {values.max()}, "
+            f"{values.max() / mean if mean > 0 else np.nan:.2f}, rank {values.argmax()}"
+        )
+    print("\n".join(lines), flush=True)
 
 
 def solve(
@@ -871,6 +928,18 @@ def solve(
         # near-nullspace.
         is_v_f.setBlockSize(bs)
 
+    # The mesh is partitioned by the number of cells, but a solid cell costs more to assemble than a fluid
+    # cell, and only the ranks with dofs in the MUMPS block factorize and solve it.
+    rank_counts = {
+        "fluid cells": int(np.sum(owned_cell_tag_values == CellTag.FLUID)),
+        "solid cells": int(np.sum(owned_cell_tag_values == CellTag.SOLID)),
+        "v dofs": V.dofmap.index_map.size_local * V.dofmap.index_map_bs,
+        "p dofs": P.dofmap.index_map.size_local,
+    }
+    if use_fieldsplit and requires_v_sub_IS:
+        rank_counts["v dofs in the MUMPS block"] = is_v_s.getLocalSize()
+    print_rank_balance(comm, rank_counts)
+
     # The linear solve for the end-of-run summary, built here so that options without the keys it
     # reads fail before the time loop, not after it
     options = solver_options
@@ -946,6 +1015,41 @@ def solve(
     solver = problem.solver
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
+    # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
+    # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
+    # ranks waiting there for the slowest one, so it locates the load imbalance. The time step stage holds
+    # SNESSolve; the residual, Jacobian and mesh motion stages are nested in it and take their own time from
+    # it, so what is left in it is the linear solve (KSPSolve, with the PCSetUp of a new Jacobian) and the
+    # Newton update. The mesh motion runs in the post-solve hook of the KSP, so KSPSolve includes it.
+    stages = {
+        name: PETSc.Log.Stage(name) for name in ("Time step solve", "Residual", "Jacobian", "Mesh motion", "Output")
+    }
+    # The residual is lifted by the inflow condition only. noslip_bc holds v = 0 on the whole wall outside the
+    # sphere (NO_SLIP and RIGID), whose thin solid has a dof of it in almost every cell. v is 0 there from the
+    # start, and stays so: the residual rows of those dofs are v - 0 = 0, and the Jacobian has the identity in
+    # their rows and columns, which the preconditioner keeps apart, so the Newton update is 0 on them. Their
+    # lifting, J (0 - v), is then 0, but cost about a Jacobian assembly on those cells in every residual, on
+    # the ranks that hold the wall only, while the other ranks waited. On 100k with 4 ranks, lifting by both
+    # conditions took 1.91 s per residual (0.42 to 1.91 s of work per rank, from 0 to 11215 cells with a dof
+    # of noslip_bc), and by the inflow only 0.47 s, with the same Newton iterates to 7 digits.
+    #
+    # The inflow is lifted only in the first two residuals of a time step, the two that SNES evaluates at
+    # iteration number 0: it counts an iteration only after its line search, which evaluates the residual at
+    # the updated iterate. The inflow values change every time step, so in the first residual v is still the
+    # previous inflow on the inlet. In the second, g - v there is what the first linear solve left of it, to
+    # the tolerance of FGMRES, which does not make it exactly 0 as on the wall. From then on, g - v on the
+    # inlet shrinks with the Newton iterations, and so does its lifting, while the rows of the inlet dofs keep
+    # v - g in the residual. At 800k on 56 ranks, the inlet cells all lie on ranks 0 and 1, which spent about
+    # 55 ms more per residual than the others on lifting the inflow, while the others waited.
+    residual_vec, (_, _, res_kargs) = solver.getFunction()
+
+    def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+        lift_bcs = [inflow_bc] if snes.getIterationNumber() == 0 else []
+        with log_stage(stages["Residual"]):
+            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=lift_bcs)
+
+    solver.setFunction(staged_residual, residual_vec)
+
     # State of the Jacobian reuse in wrapped_jacobian_approximate. previous_norm is the
     # residual norm at the previous Newton iterate of the current time step.
     jacobian_state = {
@@ -966,13 +1070,15 @@ def solve(
         reuse = gamma_reassemble is not None and jacobian_state["assembled"]
         if reuse and (previous_norm is None or norm <= gamma_reassemble * previous_norm):
             return
-        fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
+        with log_stage(stages["Jacobian"]):
+            fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
         if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
+            # Once, in the time step solve stage, where the PCSetUp of later Jacobians runs too.
             ksp = snes.getKSP()
             ksp.setOperators(J, P)
             ksp.getPC().setUp()
@@ -1049,16 +1155,17 @@ def solve(
     def update_displacements() -> None:
         """Set u_s and the interface values of u_f from v by the kinematic relation, node by node, and u_f
         by the mesh motion."""
-        # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
-        # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
-        u_s.x.array[:] = u_s_old.x.array + dt_val * (
-            theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
-        )
-        u_s_bc.set(u_s.x.array)
-        u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
-            theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
-        )
-        mesh_motion.solve()
+        with log_stage(stages["Mesh motion"]):
+            # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
+            # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
+            u_s.x.array[:] = u_s_old.x.array + dt_val * (
+                theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
+            )
+            u_s_bc.set(u_s.x.array)
+            u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
+                theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
+            )
+            mesh_motion.solve()
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -1174,7 +1281,8 @@ def solve(
         if newton_log_path is not None:
             newton_log.start_step(t)
         num_assemblies_before = jacobian_state["num_assemblies"]
-        problem.solve()
+        with log_stage(stages["Time step solve"]):
+            problem.solve()
         step_newton_iterations = solver.getIterationNumber()
         step_linear_iterations = solver.getLinearSolveIterations()
         num_newton_iterations += step_newton_iterations
@@ -1204,21 +1312,22 @@ def solve(
             )
             if step == window_start_step:
                 u_s_window_start = u_s.x.array.copy()
-        if vasp_log and step % vasp_log_every == 0:
-            vasp_log_start = timer()
-            displacement.gather()  # u, for the minimum Jacobian
-            vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
-            vasp_log_time += timer() - vasp_log_start
-        write_output(t, step)
+        with log_stage(stages["Output"]):
+            if vasp_log and step % vasp_log_every == 0:
+                vasp_log_start = timer()
+                displacement.gather()  # u, for the minimum Jacobian
+                vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
+                vasp_log_time += timer() - vasp_log_start
+            write_output(t, step)
 
-        restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
-        if snapshots.due(step) or restart_checkpoint_due:
-            displacement.gather()
-        # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
-        if snapshots.due(step):
-            snapshots.write(checkpoint_fields, t, step, dt_val, t0)
-        if restart_checkpoint_due:
-            checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
+            restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
+            if snapshots.due(step) or restart_checkpoint_due:
+                displacement.gather()
+            # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
+            if snapshots.due(step):
+                snapshots.write(checkpoint_fields, t, step, dt_val, t0)
+            if restart_checkpoint_due:
+                checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
     if log_steady_state:

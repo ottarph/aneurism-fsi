@@ -104,6 +104,10 @@ Found in the post-processing of the 100k, 600k and 800k windows
    - **Why it matters:** VaSP's convention is the same for turtleFSI runs. So the 5% offset is between
      VaSP's numbers and ours, not between solvers, but it has to be kept in mind whenever the two are
      compared.
+   - **With the pulsatile load of 05** (mean 11.2 kPa) on the pre-deformed vasp08_800k, the offset is 8% at
+     end-diastole and 11% at peak systole, over the second cycle of all three runs post-processed in
+     [results-08-postprocessing.md](results-08-postprocessing.md). The reference configuration there is the
+     pre-deformed mesh X_1, not the loaded wall.
 10. **TAWSS as a nodal mean.**
     - **VaSP:** TAWSS is the time mean of |WSS|, stored per node in DG1.
     - **Why that may not be the intent:** |·| does not commute with the interpolation. So the area mean
@@ -114,6 +118,9 @@ Found in the post-processing of the 100k, 600k and 800k windows
     - **Effect:**
       - On a 0.1 s window the frequency axis is 2% low: a 112 Hz peak shows at 110 Hz.
       - Over t ≥ 0.2 (800 steps) the error is 0.25%.
+      - Over a cardiac cycle (952 steps, of which the tools use 949) it is 0.18%
+        ([results-08-postprocessing.md](results-08-postprocessing.md)).
+    - **The PSD files are natural logs.** `create_spectrum.py` writes `np.log` of the power, not log10.
 
 ## Pulsatile boundary data (`pulsatile_bcs.py`, sub-project 05)
 

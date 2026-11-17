@@ -37,9 +37,29 @@ of the packages that matter:
 `conda list -n vasp --explicit` gives the full list. The environment has no adios2, so `vasp_export.py`
 runs in our environment, and only VaSP's commands run in this one.
 
-It is not installed on eX3 yet: sub-project 03 ran on the workstation, on the trimmed windows of the eX3
-runs. The same command should work there in a miniforge in the home directory. That is not tested, and
-compute nodes may need the packages downloaded on a login node first.
+## On eX3
+
+Installed on 2026-11-13 in `~/miniforge3/envs/vasp` (the job scripts' default `VASP_ENV`), with exactly the
+workstation's 299 packages:
+
+```bash
+conda list -n vasp --explicit --md5 > vasp-env-explicit.txt   # on the workstation
+conda create -y -n vasp --file vasp-env-explicit.txt          # on srl-login3, from ~/miniforge3
+```
+
+The list is [vasp-env-explicit.txt](vasp-env-explicit.txt).
+
+- **Install from srl-login3, not srl-login1.** On srl-login1, a Fortinet firewall inspects TLS and signs
+  conda-forge's certificate with its own CA. conda fails with `CERTIFICATE_VERIFY_FAILED`: "self-signed
+  certificate in certificate chain" with conda's default store or the system bundle, or "Missing Authority
+  Key Identifier" for the Python 3.13 of miniforge, whose strict X.509 check rejects that CA. The cluster's
+  `miniconda3` modules fail the same way. srl-login3 gets conda-forge's real certificate. It is not
+  reachable from the workstation directly: `ssh -J ex3-login1 hellanottar@srl-login3`.
+- **Pin the package list.** `conda create -n vasp -c conda-forge --override-channels vasp=1.1` on
+  srl-login3 resolved to the same VaSP, dolfin, turtleFSI, VMTK, VTK, numpy, scipy and h5py, but to PETSc
+  3.17.4 and Open MPI 4.1.4 (3.18.4 and 4.1.6 on the workstation), and other compilers. The explicit list
+  removes that difference. It takes about 20 min, most of it linking 3.2 GB of files on NFS.
+- The compute nodes need no network: the environment is used from `/home`.
 
 ## Running VaSP's commands
 

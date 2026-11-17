@@ -20,7 +20,15 @@ import h5py
 import numpy as np
 import pytest
 
-from vasp_export import FSI_REGION, export, padding_times, read_legacy_mesh, vtx_steps
+from vasp_export import (
+    FSI_REGION,
+    default_variables,
+    export,
+    padding_times,
+    parse_run_info,
+    read_legacy_mesh,
+    vtx_steps,
+)
 
 # The patterns of VaSP v1.1's postprocessing_common.output_file_lists
 # (src/vasp/postprocessing/postprocessing_common.py), which parses the XDMF files of turtleFSI's output
@@ -327,6 +335,22 @@ def test_run_dir(tmp_path, mesh_path):
     assert (variables["dt"], variables["solver_dt"], variables["vtx_save_every"]) == (0.1, 0.05, 2)
     # The tagged mesh of the run record is not here: the sphere of the ICA meshes
     assert variables["fsi_region"] == FSI_REGION
+    # No fluid in the run record: solve()'s defaults
+    assert (variables["rho_f"], variables["mu_f"]) == (1025.0, 3.5e-3)
+
+
+def test_fluid_from_run_info(tmp_path):
+    """rho_f and mu_f = rho_f nu_f from the run record, as jobs/aneurismFSI.sh writes them with BCS=vasp."""
+    run_info = RUN_INFO.format(name="run", tagged="/home/x/mesh_tagged.xdmf").replace(
+        "    restart=False,", "    rho_f=1000.0,\n    nu_f=3.5e-3 / 1000.0,\n    restart=False,"
+    )
+    (tmp_path / "run_info.txt").write_text(run_info)
+    parsed = parse_run_info(tmp_path / "run_info.txt")
+    assert parsed["rho_f"] == 1000.0
+    assert parsed["nu_f"] == pytest.approx(3.5e-6)
+    variables = default_variables(0.1, 1.0, parsed, FSI_REGION)
+    assert variables["rho_f"] == variables["fluid_properties"][0]["rho_f"] == 1000.0
+    assert variables["mu_f"] == variables["fluid_properties"][0]["mu_f"] == pytest.approx(3.5e-3)
 
 
 def test_fsi_region_from_tags(tmp_path, mesh_path):

@@ -83,7 +83,8 @@ from scipy.spatial import cKDTree
 
 from trim_vtx import read_variable
 
-# Parameters of aneurismFSI.solve (its defaults) that VaSP's post-processing reads
+# Parameters of aneurismFSI.solve (its defaults) that VaSP's post-processing reads. rho_f and mu_f are taken
+# from the run record instead when it has them (BCS=vasp runs have rho_f = 1000, see parse_run_info).
 FLUID_ID = 1
 SOLID_ID = 2
 RHO_F = 1025.0
@@ -398,15 +399,22 @@ def padding_times(t_first, interval, tol=1e-6):
 
 
 def parse_run_info(path):
-    """Arguments of the last solve() call recorded in a run_info.txt of jobs/aneurismFSI.sh."""
+    """Arguments of the last solve() call recorded in a run_info.txt of jobs/aneurismFSI.sh. A number may be
+    written as a quotient, as the job script writes ``nu_f=3.5e-3 / 1000.0``."""
     text = Path(path).read_text()
     found = {}
-    for key in ["mesh_path", "output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]:
+    keys = ["mesh_path", "output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]
+    for key in keys + ["rho_f", "nu_f"]:
         values = re.findall(rf"^\s*{key}=(.+?),?$", text, flags=re.MULTILINE)
         if values:
             value = values[-1].strip().strip('"')
             try:
-                found[key] = value if key in ("mesh_path", "output_path", "output_path_p") else float(value)
+                if key in ("mesh_path", "output_path", "output_path_p"):
+                    found[key] = value
+                elif (quotient := re.fullmatch(r"(\S+)\s*/\s*(\S+)", value)) is not None:
+                    found[key] = float(quotient[1]) / float(quotient[2])
+                else:
+                    found[key] = float(value)
             except ValueError:
                 found[key] = value
     return found
@@ -442,6 +450,8 @@ def default_variables(interval, t_end, run_info, fsi_region, save_deg=2):
     """Checkpoint/default_variables.json: the keys VaSP v1.1's post-processing reads, in turtleFSI's form."""
     mu_s = E_S / (2 * (1 + NU_S))
     lambda_s = 2 * mu_s * NU_S / (1 - 2 * NU_S)
+    rho_f = run_info["rho_f"] if isinstance(run_info.get("rho_f"), float) else RHO_F
+    mu_f = rho_f * run_info["nu_f"] if isinstance(run_info.get("nu_f"), float) else MU_F
     variables = {
         # Time between the written steps, see the docstring; with save_step = 1
         "dt": interval,
@@ -451,13 +461,13 @@ def default_variables(interval, t_end, run_info, fsi_region, save_deg=2):
         "dx_f_id": FLUID_ID,
         "dx_s_id": SOLID_ID,
         "fsi_region": list(fsi_region),
-        "rho_f": RHO_F,
-        "mu_f": MU_F,
+        "rho_f": rho_f,
+        "mu_f": mu_f,
         "rho_s": RHO_S,
         "mu_s": mu_s,
         "lambda_s": lambda_s,
         "nu_s": NU_S,
-        "fluid_properties": [{"dx_f_id": FLUID_ID, "rho_f": RHO_F, "mu_f": MU_F}],
+        "fluid_properties": [{"dx_f_id": FLUID_ID, "rho_f": rho_f, "mu_f": mu_f}],
         "solid_properties": [
             {
                 "dx_s_id": SOLID_ID,

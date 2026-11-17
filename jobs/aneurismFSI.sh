@@ -389,6 +389,12 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH=$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job
 export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
+# Matplotlib (imported by aneurismFSI.py) would otherwise keep its font cache in that empty directory too,
+# and every rank would rebuild it at once. Each rebuild runs fc-list, which locks files in ~/.fontconfig on
+# NFS: in job 1496285 all 56 ranks deadlocked there. Keep the cache in one shared place and build it once,
+# serially, before the solve, so that the ranks only read it.
+export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
+python -c "import matplotlib.font_manager"
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
 
@@ -400,7 +406,9 @@ export OMPI_MCA_pml=ucx
 status=0
 srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
 
-python -u -c "$PLOT"
+# Without the solve's PETSC_OPTIONS: with -log_view to a file, the plot step, which also initialises PETSc,
+# overwrote the solve's profile (1496341)
+PETSC_OPTIONS= python -u -c "$PLOT"
 # A login shell (bash -l) runs ~/.bash_logout at `exit`. On eX3 that runs clear_console when SHLVL is 1,
 # as in jobs submitted over a non-interactive ssh, and it fails without a terminal: under set -e that
 # made the job exit with 1 after a successful run.

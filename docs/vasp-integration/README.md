@@ -66,7 +66,8 @@ vasp-predeform-mesh                                                  │ VTX (BP
 | 06 | [Pre-deformation with our solver](06-predeformation.md) | `aneurismFSI.py` (θ, ramps), `vasp_export.py` (`save_deg=1`), `jobs/aneurismFSI.sh` | 01–05 |
 | 07 | [Iterated pre-deformation](07-iterative-predeformation.md) | new `predeform_iterate.py`, `jobs/predeform_iterate.sh`, a new test file | 06 |
 | 08 | [The full pipeline from the surface, on fine meshes](08-full-pipeline.md) | runs, a meshing job script, docs | 06, 07 |
-| 09 | [Pre-deformation by inverse elastostatics](09-inverse-elastostatics.md) | new `inverse_predeform.py`, a new test file | 06, 07 |
+| 09 | [Pre-deformation by inverse elastostatics](09-inverse-elastostatics.md) (dropped, see Status) | new `inverse_predeform.py`, a new test file | 06, 07 |
+| 10 | [VaSP's post-processing of the second cycle of three 800k runs](results-08-postprocessing.md) (results, no brief) | job scripts, `vasp_indices_summary.py`, `vasp_compare_runs.py` | 03, 08 |
 
 There are two tracks that can run in parallel:
 
@@ -74,6 +75,25 @@ There are two tracks that can run in parallel:
   one at a time, each on a branch made from the previous one, or merge each into
   `vasp-pipeline-integration` before starting the next.
 - **Track B (output and post-processing):** 02, then 03. These touch no solver code.
+
+## Status (2026-11-17)
+
+The goal is met: VaSP's meshing feeds our solver, and VaSP's post-processing runs on our results.
+
+- **01–07** are merged. Sub-project 08 used the one-step pre-deformation X_1. It is good enough, and the
+  iterated X_2 of 07 is available as an option.
+- **08** ran the whole pipeline from the segmented surface. The steps were VaSP's mesh generator at three
+  resolutions, X_1, and two cycles at two flow scales. At VaSP's flow the runs converge across resolutions
+  within 1–5%. At the higher flow, 800k completes at θ = 0.51 with dt = 1e-3 and at dt = 1e-4. 200k and 400k
+  fail in the second cycle; the Addendum of 08 gives the diagnosis.
+- **09 is dropped.** Inverse elastostatics folds the wall before full load, so it was not merged. Its branch,
+  `vasp/09-inverse-elastostatics`, is kept.
+- **10:** VaSP's hemodynamic indices, stress and strain, spectra and spectrograms of three 800k runs, in
+  [results-08-postprocessing.md](results-08-postprocessing.md).
+- **Solver changes made on the way:**
+  - PETSc log stages and a per-rank partition summary in `aneurismFSI.py`.
+  - The residual is lifted only by the inflow condition, and only at Newton iteration 0. This cut the 800k
+    run time by 30%, with the same iterates.
 
 ## Shared context for every sub-project
 

@@ -34,6 +34,13 @@
 # Pinned arguments, all from VaSP's --help and the windows of our runs:
 #   - vasp-create-hdf5 gets -st T0 + dt/2: its start index int(st / dt) - 1 can round down to the padding
 #     step before T0 (see vasp_export.py). The h5py tools get --start-time T0, which they round.
+#   - The spectral tools (spectrum, spectrograms, hipass) get --end-time T1 - dt/4. VaSP's
+#     create_transformed_matrix allocates int((t1 - t0) / dt) - 1 columns but fills round(t1 / dt) - 2 -
+#     round(t0 / dt) of them, so when t1 - t0 rounds up in floating point (t0 = 0.951, t1 = 1.902: 951.0000001)
+#     the last column stays 0, a jump at the end of every series. With t1 - dt/4 both counts are equal; the
+#     series still ends at the step 2 dt before T1, as VaSP's tools always do.
+#   - hemo and stress delete Hemodynamic_indices/ and StressStrain/ first: VaSP appends to the XDMF files there,
+#     so a rerun after an interrupted one would list the interrupted steps first.
 #   - The spectral tools sample 1000 random points (VaSP's default) in fsi_region, the aneurysm sphere of
 #     default_variables.json, with the default high-pass at 25 Hz and --ylim at the Nyquist frequency.
 #   - p is a scalar, so it needs --component mag: the default, all, looks for x, y and z.
@@ -49,6 +56,9 @@
 #SBATCH -N 1
 #SBATCH --ntasks=8
 #SBATCH -t 0-12:00:00
+# eX3's login nodes set ulimit -v to 16 GiB, and sbatch passes that on: the spectral tools of 951 steps on
+# 800k need more (a 1M x 950 matrix is 7.2 GiB). Don't propagate the limits of the submitting shell.
+#SBATCH --propagate=NONE
 #SBATCH -o /home/hellanottar/aneurismFSI/logs/%x_%j.txt
 
 set -euo pipefail
@@ -66,6 +76,9 @@ export PATH=$VASP_ENV/bin:$PATH
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
 # Open MPI's shared-memory single copy needs ptrace rights, which workstations often lack
 export OMPI_MCA_btl_vader_single_copy_mechanism=none
+# The environment's Open MPI warns that it cannot initialize InfiniBand (openib) on eX3; the steps run on one node,
+# over shared memory
+export OMPI_MCA_btl=${OMPI_MCA_btl:-^openib}
 
 # The window and the time between steps, from the converted folder
 read -r DT FIRST LAST < <(python - "$OUT" <<'EOF'
@@ -82,6 +95,8 @@ T0=${T0:-$FIRST}
 T1=${T1:-$LAST}
 ST_HDF5=$(python -c "print($T0 + $DT / 2)")
 NYQUIST=$(python -c "print(round(1 / (2 * $DT)))")
+# The end time of the spectral tools, see the header
+ET_SPECTRAL=$(python -c "print($T1 - $DT / 4)")
 echo "VaSP post-processing of $OUT, t in [$T0, $T1], dt = $DT, Nyquist frequency $NYQUIST Hz, steps: $STEPS"
 
 # `vasp-create-spectrum` with the attribute its main() reads added, see the header
@@ -93,7 +108,7 @@ c.main()"
 run() {
     echo "=== $* ($(date -Iseconds))"
     local start=$SECONDS
-    "$@" 2>&1 | { grep -v "pkg_resources\|^  import pkg_resources\|^WARNING: Oasis" || true; }
+    "$@" 2>&1 | { grep --line-buffered -v "pkg_resources\|^  import pkg_resources\|^WARNING: Oasis" || true; }
     echo "=== $(($SECONDS - start)) s: $1 ${2:-}"
 }
 
@@ -104,25 +119,25 @@ for step in $STEPS; do
         refine) run vasp-refine-mesh --folder "$OUT" ;;
         separate) run vasp-separate-mesh --folder "$OUT" ;;
         hdf5) run vasp-create-hdf5 --folder "$OUT" -st "$ST_HDF5" -et "$T1" ;;
-        hemo) run mpirun -n "$NP" vasp-compute-hemo --folder "$OUT" ;;
-        stress) run mpirun -n "$NP" vasp-compute-stress --folder "$OUT" ;;
+        hemo) rm -rf "$OUT/Hemodynamic_indices"; run mpirun -n "$NP" vasp-compute-hemo --folder "$OUT" ;;
+        stress) rm -rf "$OUT/StressStrain"; run mpirun -n "$NP" vasp-compute-stress --folder "$OUT" ;;
         spectrum)
             for q in d v p; do
                 # shellcheck disable=SC2046
                 run python -c "$SPECTRUM" --folder "$OUT" --quantity $q $(component $q) \
-                    --start-time "$T0" --end-time "$T1"
+                    --start-time "$T0" --end-time "$ET_SPECTRAL"
             done
             ;;
         spectrograms)
             for q in d v p; do
                 # shellcheck disable=SC2046
                 run vasp-create-spectrograms-chromagrams --folder "$OUT" --quantity $q $(component $q) \
-                    --start-time "$T0" --end-time "$T1" --ylim "$NYQUIST"
+                    --start-time "$T0" --end-time "$ET_SPECTRAL" --ylim "$NYQUIST"
             done
             ;;
         hipass)
             # shellcheck disable=SC2086
-            run vasp-create-hi-pass-viz --folder "$OUT" --quantity d --start-time "$T0" --end-time "$T1" \
+            run vasp-create-hi-pass-viz --folder "$OUT" --quantity d --start-time "$T0" --end-time "$ET_SPECTRAL" \
                 --bands $BANDS --overwrite
             ;;
         *)

@@ -419,6 +419,10 @@ def solve(
             "the 3d solver needs a quadrature cap on the mesh motion, so mesh_motion_max_quadrature_degree cannot "
             "be None: its residual is assembled in every Newton iteration"
         )
+    if elements["U"] != elements["V"]:
+        raise ValueError(
+            f"The nodal update needs the same element for U and V, not {elements['U']} and {elements['V']}"
+        )
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
     lambda_s_val = lame_lambda(mu_s, nu_s, lambda_s)
 
@@ -478,9 +482,12 @@ def solve(
 
     entity_maps = [fluid_cell_map, solid_cell_map]
 
-    # Need facet tags on the solid mesh, for its Dirichlet condition
+    # Need facet tags on the fluid and solid mesh
     solid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
         facet_tags, solid_mesh, solid_vertex_map, solid_cell_map
+    )
+    fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
+        facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
     )
 
     fluid_mesh.topology.create_connectivity(fluid_mesh.topology.dim - 1, fluid_mesh.topology.dim)
@@ -714,8 +721,12 @@ def solve(
         # The Womersley profile at the inflow dofs, whose radial parts are computed once here: a time
         # step only combines the Fourier modes. The dofs on the edge of the inlet stay 0 by no-slip.
         womersley = WomersleyProfile(
-            Q_mean * read_fourier_coefficients(flow_coefficients_path), T_cycle, womersley_nu, inlet_centroid,
-            inlet_radius, n_bar,
+            Q_mean * read_fourier_coefficients(flow_coefficients_path),
+            T_cycle,
+            womersley_nu,
+            inlet_centroid,
+            inlet_radius,
+            n_bar,
         )
         womersley_modes = womersley.modes(V.tabulate_dof_coordinates()[inflow_bc_dofs].T)
         cycle = np.linspace(0.0, T_cycle, 1000, endpoint=False)
@@ -1089,12 +1100,8 @@ def solve(
     solver.setJacobian(wrapped_jacobian, J_mat, P_mat)
 
     # The solid displacement is updated node by node by the kinematic relation. U_s and V have the same
-    # element, so the dofs of a solid cell are in the same order in both, and the dofmaps of the solid
-    # cells give the dof of v at each local dof of u_s.
-    if elements["U"] != elements["V"]:
-        raise ValueError(
-            f"The nodal update needs the same element for U and V, not {elements['U']} and {elements['V']}"
-        )
+    # element (raises ValueError at start if not), so the dofs of a solid cell are in the same order in both,
+    # and the dofmaps of the solid cells give the dof of v at each local dof of u_s.
     solid_cells, fluid_cells = all_cells(solid_mesh), all_cells(fluid_mesh)
     solid_parent_cells = solid_cell_map.sub_topology_to_topology(solid_cells, inverse=False)
     num_u_s_dofs = U_s.dofmap.index_map.size_local + U_s.dofmap.index_map.num_ghosts
@@ -1135,10 +1142,6 @@ def solve(
     # on the owned and ghost dofs alike, without communication. locate_dofs_topological finds the FSI dofs
     # also on ranks that hold them only through fluid cells that touch the interface at a vertex
     # (remote=True), which no FSI facet of the rank would reach.
-    fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
-        facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
-    )
-
     fluid_movable_dofs = dolfinx.fem.locate_dofs_topological(
         U_f,
         fluid_mesh.topology.dim - 1,
@@ -1197,21 +1200,44 @@ def solve(
         # The parameter dict that vasp-log-plotter reads. Without pulsatile data, the whole run is one cycle
         mu_f_val = float(rho_f.value * nu_f.value)
         parameters = {
-            "T": T, "dt": dt_val, "cardiac_cycle": T_cycle if pulsatile else T, "mesh_path": mesh_path,
-            "rho_f": float(rho_f.value), "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value),
-            "mu_s": float(mu_s.value), "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u,
-            "p_in_max": p_in_max, "t_ramp_p": t_ramp_p, "t_start_p": t_start_p, "ramp_shape": ramp_shape,
-            "theta": theta_val, "inlet_area": inlet_area,
-            "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius], "outlet_tags": outlet_tags,
-            "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
-            "num_ranks": comm.size, "inflow": inflow, "interface_pressure": interface_pressure,
+            "T": T,
+            "dt": dt_val,
+            "cardiac_cycle": T_cycle if pulsatile else T,
+            "mesh_path": mesh_path,
+            "rho_f": float(rho_f.value),
+            "mu_f": mu_f_val,
+            "nu_f": float(nu_f.value),
+            "rho_s": float(rho_s.value),
+            "mu_s": float(mu_s.value),
+            "lambda_s": float(lambda_s.value),
+            "U_in": U_in,
+            "t_ramp_u": t_ramp_u,
+            "p_in_max": p_in_max,
+            "t_ramp_p": t_ramp_p,
+            "t_start_p": t_start_p,
+            "ramp_shape": ramp_shape,
+            "theta": theta_val,
+            "inlet_area": inlet_area,
+            "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius],
+            "outlet_tags": outlet_tags,
+            "vtx_save_every": vtx_save_every,
+            "checkpoint_every": checkpoint_every,
+            "vasp_log_every": vasp_log_every,
+            "num_ranks": comm.size,
+            "inflow": inflow,
+            "interface_pressure": interface_pressure,
         }
         if pulsatile:
-            parameters.update({
-                "T_cycle": T_cycle, "Q_mean": Q_mean, "P_mean": P_mean, "womersley_nu": womersley_nu,
-                "flow_coefficients_path": flow_coefficients_path,
-                "pressure_coefficients_path": pressure_coefficients_path,
-            })
+            parameters.update(
+                {
+                    "T_cycle": T_cycle,
+                    "Q_mean": Q_mean,
+                    "P_mean": P_mean,
+                    "womersley_nu": womersley_nu,
+                    "flow_coefficients_path": flow_coefficients_path,
+                    "pressure_coefficients_path": pressure_coefficients_path,
+                }
+            )
         elif interface_pressure == "fourier_mean":
             parameters.update(
                 {"Q_mean": Q_mean, "P_mean": P_mean, "pressure_coefficients_path": pressure_coefficients_path}
@@ -1221,7 +1247,14 @@ def solve(
         solver.setMonitor(NewtonPrinter(comm))
         inlet_flux_form = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
         vasp_logger = VaspLog(
-            v, p, u, u_s, inlet_flux_form, inlet_area, dt_val, float(nu_f.value),
+            v,
+            p,
+            u,
+            u_s,
+            inlet_flux_form,
+            inlet_area,
+            dt_val,
+            float(nu_f.value),
             probe_points=tag_info.probe_points if probe_points is None else probe_points,
             solid_probe_points=tag_info.solid_probe_points if solid_probe_points is None else solid_probe_points,
         )

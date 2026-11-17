@@ -19,7 +19,7 @@ from xfsi_solver.tools.qoi import drag_lift_forms, find_point_dof
 from aneurysm_qoi import DOME_NORMAL, DOME_POINT, WSS_EPSILON, aneurysm_qois, dome_from_mesh, nearest_facet_node
 from boundary_tags import CellTag, FacetTag
 
-MESH_PATH = Path(__file__).parent / "new_meshes" / "final_mesh_100k_tagged.xdmf"
+MESH_PATH = Path(__file__).parent.parent / "new_meshes" / "final_mesh_100k_tagged.xdmf"
 MAX_QUADRATURE_DEGREE = 6
 
 

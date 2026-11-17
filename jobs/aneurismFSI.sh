@@ -226,6 +226,9 @@ VASP_LOG=${VASP_LOG:-True}
 VASP_LOG_EVERY=${VASP_LOG_EVERY:-1}
 # A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
 SOLVER_OPTIONS_UPDATE=${SOLVER_OPTIONS_UPDATE:-}
+# A dict of PETSc options for the mesh-motion KSP, replacing its defaults (MUMPS LU on the x component,
+# reused for all three), e.g. MESH_MOTION_OPTIONS='{"ksp_type": "cg", "pc_type": "gamg"}'; None keeps them
+MESH_MOTION_OPTIONS=${MESH_MOTION_OPTIONS:-None}
 # srun --cpu-bind. Where Slurm counts each hardware thread as a core (rome16q except n049), "cores"
 # may put two ranks on one core; there, with --exclusive, bind to the first thread of each core
 # instead, e.g. CPU_BIND=map_cpu:0,1,...,15.
@@ -349,6 +352,7 @@ $BCS_ARGS
     gamma_reassemble=$GAMMA_REASSEMBLE,
     predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
+    mesh_motion_options=$MESH_MOTION_OPTIONS,
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
     vasp_log=$VASP_LOG,
     vasp_log_every=$VASP_LOG_EVERY,

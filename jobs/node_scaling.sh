@@ -14,6 +14,10 @@
 #   n256_telescope2    as n256, with the MUMPS solve of v_s on ranks 0-127 (the first node) by PCTELESCOPE
 #                      with a contiguous subcommunicator; PCTELESCOPE's default, interlaced, would spread
 #                      them over both nodes
+#   n256_telescope2_mm as n256_telescope2, with the mesh-motion factorisation on the first node too, by
+#                      the same PCTELESCOPE around the IdenticalInterleavedBlocksPC of the default
+#   n256_telescope2_gamg  as n256_telescope2, with the mesh motion by CG and GAMG (rtol 1e-3) on all ranks
+#   n128_gamg          as n128, with the mesh motion by CG and GAMG: the cost of GAMG on one node
 #
 # All take whole nodes (--exclusive) and run one at a time (--dependency=singleton on one job name), so
 # that they don't share nodes or the network. Each prints -log_view, with the log stages of aneurismFSI.py,
@@ -33,7 +37,7 @@ PREFIX=${PREFIX:-nscale_800k_qg}
 PARTITION=${PARTITION:-milanq}
 TIME_LIMIT=${TIME_LIMIT:-0-01:30:00}
 SUBMIT=${SUBMIT:-0}
-ONLY=${ONLY:-n128_dt1e-4 n128 n128_2nodes n256 n256_telescope2}
+ONLY=${ONLY:-n128_dt1e-4 n128 n128_2nodes n256 n256_telescope2 n256_telescope2_mm n256_telescope2_gamg n128_gamg}
 START_RUN=${START_RUN:-vasp08_800k_qg_dt1e-4}
 START_SNAPSHOT=${START_SNAPSHOT:-t1.0461}
 # 5 ms: 200 steps of 2.5e-5, 50 of 1e-4
@@ -53,6 +57,13 @@ COMMON=(
 
 s=fieldsplit_v_0_fieldsplit_s_
 TELESCOPE2="SOLVER_OPTIONS_UPDATE={\"${s}pc_type\": \"telescope\", \"${s}pc_telescope_reduction_factor\": 2, \"${s}pc_telescope_subcomm_type\": \"contiguous\", \"${s}telescope_ksp_type\": \"preonly\", \"${s}telescope_pc_type\": \"lu\", \"${s}telescope_pc_factor_mat_solver_type\": \"mumps\"}"
+
+# The mesh motion (MESH_MOTION_OPTIONS replaces its defaults, MUMPS LU on the x component for all three)
+MM_TELESCOPE2='MESH_MOTION_OPTIONS={"ksp_type": "preonly", "pc_type": "telescope", "pc_telescope_reduction_factor": 2, "pc_telescope_subcomm_type": "contiguous", "telescope_ksp_type": "preonly", "telescope_pc_type": "python", "telescope_pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", "telescope_identical_interleaved_blocks_num": 3, "telescope_block_pc_type": "lu", "telescope_block_pc_factor_mat_solver_type": "mumps", "telescope_block_mat_mumps_cntl_1": 1e-4}'
+# The tolerance applies to the correction from the current u_f, so it is relative to the change in a step.
+# On 100k (8 ranks, 3 steps of 2.5e-5) rtol 1e-3 took 9 CG iterations per solve (1e-6 took 16) and moved
+# the QoIs by at most 1.4e-7 relative to the MUMPS mesh motion.
+MM_GAMG='MESH_MOTION_OPTIONS={"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max_it": 500, "pc_type": "gamg"}'
 
 # submit VARIANT NODES RANKS_PER_NODE [VAR=VALUE ...]
 submit() {
@@ -86,6 +97,9 @@ for variant in $ONLY; do
         n128_2nodes) submit "$variant" 2 64 DT=2.5e-5 ;;
         n256) submit "$variant" 2 128 DT=2.5e-5 ;;
         n256_telescope2) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" ;;
+        n256_telescope2_mm) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" "$MM_TELESCOPE2" ;;
+        n256_telescope2_gamg) submit "$variant" 2 128 DT=2.5e-5 "$TELESCOPE2" "$MM_GAMG" ;;
+        n128_gamg) submit "$variant" 1 128 DT=2.5e-5 "$MM_GAMG" ;;
         *)
             echo "Unknown variant $variant" >&2
             exit 1

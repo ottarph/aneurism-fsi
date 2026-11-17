@@ -262,7 +262,137 @@ displacement from the mesh coordinates.
     - **Effect on our ICA inlet** (A ≈ 1.03e-5 m², diameter 3.6 mm):
       - `Q_mean` = 1.25e-6 m³/s is a mean velocity of 0.12 m/s, and a mean Reynolds number of about 125.
       - The generator's 0.31 m/s × A ≈ 3.2e-6 m³/s is 2.6 times that, a mean Reynolds number of about 320.
+        On the meshes of sub-project 08, whose inlet is cut further upstream (11.53 mm²), it is
+        3.58e-6 m³/s, 2.86 times (item 26).
       - 1.25e-6 m³/s looks like a value meant for a smaller vessel, such as the MCA that VaSP's example
         and coefficient file are named after.
     - **What we do:** `BCS=vasp` keeps 1.25e-6 m³/s, as VaSP's code does. Sub-project 08 adds runs at the
       generator's value, as the scale VaSP's pipeline itself computes for this geometry.
+
+## Mesh generation and the full pipeline (`vasp-generate-mesh`, `vasp-generate-solid-probe`, sub-project 08)
+
+24. **"No smoothing" still smooths the whole surface.**
+    - **VaSP:** with flow extensions (the default), `run_pre_processing` passes the extended surface through
+      `vmtk_smooth_surface(surface_extended, "laplace", iterations=200)` (morphman's default relaxation of
+      0.01). It does so for every `--smoothing-method`, `no_smooth` included. The smoothing acts on the whole
+      surface, not only on the extensions.
+    - **Why that may not be the intent:** `no_smooth` is documented as leaving the surface as it is, and
+      the extensions are the only new geometry. Laplacian smoothing shrinks a curved surface.
+    - **Effect on our surface** (`mesh_check.py`, FSI wall inside the sphere): the lumen of all three 08
+      meshes lies 37–38 µm inside the segmented surface in the mean (median 41 µm, 5th percentile 79 µm
+      inside), up to 0.10 mm away. It is the same at every resolution, so it comes from the smoothing, not
+      from the remeshing. The colleague's meshes (`final_mesh_*`) lie 5–9 µm from the same surface in the
+      mean. The sac is about 3% smaller in area inside the sphere (220–222 mm² against 227–228 mm²).
+    - **What we do:** keep VaSP's meshes as they are.
+25. **The solid probes are drawn from a box, not from the FSI region.**
+    - **VaSP:** `vasp-generate-solid-probe --fsi-region x_min x_max y_min y_max z_min z_max` takes 50 solid
+      vertices at random from the box, with no seed. `aneurysm.py`'s FSI region is a sphere, so we pass its
+      bounding box.
+    - **Why that may not be the intent:** the probes are meant to watch the moving wall. The corners of the
+      box hold clamped wall outside the sphere, and the draw changes from one call to the next.
+    - **Effect:** 20, 29 and 14 of the 50 probes of the 200k, 400k and 800k meshes lie outside the sphere,
+      where the wall is clamped and the displacement is 0. The probes differ between the meshes.
+    - **What we do:** the same call, with numpy's seed 0 so that it can be repeated
+      (`jobs/vasp_generate_meshes.sh`).
+26. **The mean flow rate uses the area of the surface, not of the mesh.**
+    - **VaSP:** `mean_flow_rate` = 0.31 m/s × `inlet_area` (item 23), where `inlet_area` is measured on the
+      cap of the surface before meshing, in its units (mm², so `mean_flow_rate` is in units of 1e-6 m³/s).
+      `--scale-factor-h5` scales only the mesh, not `_info.json` or the fluid probes. After meshing,
+      `check_flatten_boundary` moves the nodes of each opening into a plane.
+    - **Effect:** the discrete inlet is 1.7%, 0.7% and 0.1% smaller than `inlet_area` on the 200k, 400k
+      and 800k meshes (11.34, 11.45 and 11.52 mm² against 11.53 mm²). The order of the outlet ids also
+      changes between the meshes (VMTK's order), so `OUTLET_1` is the MCA on 200k and the ACA on 400k and
+      800k. No QoI depends on it.
+    - **What we do:** the generator's scale `qg` is VaSP's own number, 0.31 × 11.533e-6 = 3.5753e-6 m³/s,
+      for all three meshes.
+27. **The inflation's dt = 0.01 is too large at the generator's flow (we deviate).**
+    - **VaSP:** `predeform.py` runs its pseudo-transient inflation with dt = 0.01 to T = 1, for any flow.
+    - **Why that may not be the intent:** the time step only has to carry the run to the steady state, but
+      the flow during the inflation is resolved in time with θ = 1, and its CFL number scales with the flow.
+    - **Effect:** at the generator's scale (3.58e-6 m³/s, item 23) on `vasp08_200k`, max CFL reached about
+      124 and max Re about 1200 by t = 0.24 s. Our solver (`mumps_on_solid`) failed there: with the
+      Jacobian reused (t = 0.15) and with it reassembled in every Newton iteration (t = 0.24), FGMRES hit
+      its 200 iterations. At VaSP's scale (1.25e-6 m³/s), dt = 0.01 works on all three meshes. turtleFSI's
+      direct solver might not fail, but the step would be just as coarse.
+    - **What we do:** the generator-scale inflations run at dt = 0.0025 (400 steps, CFL about 31), with
+      the Jacobian reassembled in every Newton iteration. The ramps are in seconds, so they stay at
+      [0, 0.2] and [0.2, 0.9] s. The steady-state line of the log covers its last 10 steps, which is now
+      0.025 s; the change over the last 0.1 s comes from the export, which keeps the saves every 0.1 s.
+      The inflations at VaSP's scale keep dt = 0.01.
+    - **The main runs at the generator's scale** (dt = 1e-3) also needed a stronger fluid preconditioner:
+      `mumps_on_solid` with ILU(1) instead of ILU(0) in the block Jacobi of the fluid velocity block
+      (`fieldsplit_v_0_fieldsplit_f_sub_pc_factor_levels` = 1). With ILU(0), the 800k run failed at
+      t = 0.204, near peak inflow, with FGMRES at its 200 iterations. This changes only the linear solver,
+      not the discrete problem. The 400k run still failed with ILU(1), at t = 1.036 in early systole of the
+      second cycle, and again with ASM(2) + ILU(1), at t = 1.040. At θ = 0.51 (item 28), with the mode
+      damped, 400k failed at t = 1.038 and 200k at t = 1.183 (it had passed at θ = 0.501). In each case
+      FGMRES hit 200 in one solve, on a Jacobian freshly reassembled for that Newton iteration. So these
+      second-cycle failures are not the mode alone: 200k is a preconditioner failure, and 400k fails at a
+      folded mesh-motion cell. See jobs/vasp08_submit.sh, and the Outcome and Addendum of 08.
+28. **At the generator's flow, a numerical mode of about 125 Hz grows at dt = 1e-3.**
+    - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, with θ = 0.501, as the 200k runs of
+      07 did at VaSP's scale.
+    - **Why that may not be enough:** at 2.86 times the flow (item 23), a mode of about 125–135 Hz shows in
+      the force on the sac and the dome displacement. At dt = 1e-3 it has 8 steps per period, and it grows:
+      the runs are unstable in this sense, not only under-resolved.
+    - **Effect** (F_x rms after removing a 25 ms moving mean, in 0.1 s windows; Outcome of 08):
+      - **At dt = 1e-3:** about 2 mN through the first cycle on 200k, 400k and 800k. From t ≈ 1.0 it grows
+        about tenfold, to 16 mN on 200k and 23 mN on 800k.
+      - **At dt = 1e-4 (200k):** it stays at 1.3 mN or less and decays.
+      - **Second cycle of 200k, from dt = 1e-3 to dt = 1e-4:**
+        - the time mean of |F| drops 27%, and wss_max differs by up to 32% at single times;
+        - the cycle means of dV, p_mean and wss_mean change by 0.2–2.6%.
+      - **On 800k** the mode also biases the cycle mean of wss_mean, by +7.6% against θ = 0.51 (below),
+        since the wall shear stress is a magnitude and the oscillation adds to it.
+      - **400k at dt = 1e-3** failed at t = 1.036 with block Jacobi + ILU(1) on the fluid velocity block,
+        and at t = 1.040 with ASM(2) + ILU(1). We first put this down to the mode, but with the mode damped
+        (θ = 0.51) it failed again at t = 1.038 (item 27).
+      - **At VaSP's scale** there is no such mode at dt = 1e-3.
+    - **Damping test** (200k qg, t = 0 to 1.4, means over [0.951, 1.4] against dt = 1e-4; Outcome of 08):
+      - **θ = 0.51 at dt = 1e-3** (`THETA_SHIFT=0.01`): F_x rms at most 1.2 mN, as at dt = 1e-4. p_mean
+        −1.2%, wss_mean +0.3%, wss_max −1.5%, |F| −0.7%.
+      - **θ = 0.55 at dt = 1e-3:** at most 0.5 mN; p_mean −1.1%, wss_mean +0.8%, wss_max −2.5%.
+      - **θ = 0.501 at dt = 2.5e-4:** at most 1.2 mN and within 0.7%, but 1.6 times the wall time of θ = 0.51.
+      - dV within 0.1% (unshifted) in all three.
+    - **What we do:**
+      - The user chose θ = 0.51 at dt = 1e-3 for the qg main runs, and all three meshes were rerun so
+        (`<name>_qg_th051_dt1e-3`). θ = 0.51 departs from VaSP's 0.501. It adds a first-order error of size
+        (θ − 0.5)·dt, which the test puts at 1–1.5% on the cycle means.
+      - **800k at θ = 0.51** (1489894) completed. In the first cycle it agrees with θ = 0.501 within 1.1%
+        on every cycle mean. In the second cycle the mode is gone (F_x rms at most 1.8 mN), and against
+        θ = 0.501: wss_mean −7.1%, |F| −35%, dV +1.7% (of the shifted volume), p_mean +0.2%.
+      - **200k and 400k at θ = 0.51 failed** at t = 1.183 and 1.038, on the linear solver (item 27).
+        The 200k damping test, the same discrete problem on another node, had passed t = 1.183.
+      - The θ = 0.501 qg runs at dt = 1e-3 stay in the Outcome: their cycle means of dV and p_mean hold, and
+        wss_mean holds on 200k but not on 800k. Their instantaneous F, u_n and wss_max are not converged
+        in time.
+29. **The solid probes of the imaged mesh fall outside the solid of X_1.**
+    - **VaSP:** `vasp-generate-solid-probe` draws its probe points from vertices of the mesh it is given,
+      which is the imaged mesh, before the pre-deformation. `predeform_mesh.py` writes only
+      `<name>_predeformed.h5`. A main run on it reads `<name>_predeformed_solid_probe.json`
+      (`simulation_common.load_solid_probe_points`), which nothing writes. So the user either copies the
+      imaged mesh's file, which gives what we see here, or calls `vasp-generate-solid-probe` again on the
+      predeformed mesh, which draws new random vertices. Our runs on X_1 do the first: the it1 directory
+      links the imaged mesh's `_solid_probe.json`.
+    - **Why that may not be the intent:** X_1 moves the wall inward by up to about 0.7 mm, more than the
+      0.25 mm wall thickness, so a point on the imaged wall can end up in the fluid of X_1 or outside the
+      mesh.
+    - **Effect:** in every step of every run on X_1, some solid probes report `Displacement: (nan, nan, nan)`:
+
+      | Run | NaN probes, of 50 |
+      |---|---|
+      | 200k qv, 200k qg (both dt) | 14 |
+      | 400k qv, 400k qg | 10 |
+      | 800k qv | 18 |
+      | 800k qg | 20 |
+      | old 200k X_1 (1484096) | 22 |
+      | old 200k imaged (1482638) | 0 |
+
+      - A point-location test on the qv X_1 meshes puts 20, 14 and 25 of the 50 probes (200k, 400k, 800k)
+        outside the solid. All the NaN probes are among them; the others lie in the fluid or at a boundary.
+        On the imaged meshes all 50 lie in the solid.
+      - With the probes on the clamped wall (item 25), only about 12–19 of the 50 give a useful solid
+        displacement on the qv X_1 meshes.
+      - No QoI uses the probes.
+    - **The fix:** take the same solid vertices at their X_1 positions, so that the probes move with the
+      mesh.

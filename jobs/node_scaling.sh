@@ -77,8 +77,10 @@ MM_GAMG='MESH_MOTION_OPTIONS={"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.
 submit() {
     local variant=$1 nodes=$2 per_node=$3
     shift 3
-    local label=${variant//n256/n$((2 * PER_NODE))}
-    label=${label//n128/n$PER_NODE}
+    # In one pass, so that n256 doesn't become n128 and then n$PER_NODE
+    local label=${variant//n128/@}
+    label=${label//n256/n$((2 * PER_NODE))}
+    label=${label//@/n$PER_NODE}
     local name=${PREFIX}_${label}
     if [[ -e $RUNS/$name ]]; then
         echo "# $name exists, skipped"

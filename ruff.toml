@@ -1,5 +1,7 @@
 line-length = 120
 target-version = "py312"
+# The modules at the root and the tests, which import each other, are first-party
+src = [".", "tests"]
 
 [lint]
 select = ["E", "F", "I", "UP", "B"]

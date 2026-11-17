@@ -121,6 +121,9 @@ def run_writer(mesh_path, out, out_p, times, nproc, offset=0.0):
     command += [str(mesh_path), str(out), str(out_p), str(offset)] + [repr(t) for t in times]
     # One thread per rank: otherwise each rank's BLAS starts threads of its own
     env = os.environ | {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+    # The script runs from tests/, so put the repository root, with vasp_export.py, on its path
+    root = str(Path(__file__).parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
     subprocess.run(command, check=True, env=env)
 
 

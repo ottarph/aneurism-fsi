@@ -50,9 +50,9 @@ from boundary_tags import (
 )
 from meshread import read_legacy_mesh
 
-HERE = Path(__file__).parent
-LEGACY_100K = HERE / "meshes" / "final_mesh_100k.h5"
-TRIFURCATION = HERE / "meshes" / "vasp" / "trifurcation" / "trifurcation.h5"
+ROOT = Path(__file__).parent.parent
+LEGACY_100K = ROOT / "meshes" / "final_mesh_100k.h5"
+TRIFURCATION = ROOT / "meshes" / "vasp" / "trifurcation" / "trifurcation.h5"
 # The FSI sphere around the sac of the trifurcation, in metres
 TRIFURCATION_REGION = ((0.0032, 0.0, 0.010), 0.0035)
 

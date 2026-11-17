@@ -49,6 +49,8 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH=$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
 export OMPI_MCA_pml=ucx
+# HAN aborts multi-node runs in MPI_Finalize (see jobs/aneurismFSI.sh)
+export OMPI_MCA_coll=^han
 
 srun --mpi=pmix --cpu-bind=cores python -u "$REPO/mesh_motion_bench.py" "$MESH" "$RUNS/$CHECKPOINT_RUN/checkpoints" \
     --solves "$SOLVES" --rtols "$RTOLS" --variants "$VARIANTS"

@@ -234,6 +234,9 @@ else
 fi
 # A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
 SOLVER_OPTIONS_UPDATE=${SOLVER_OPTIONS_UPDATE:-}
+# A dict of PETSc options for the mesh-motion KSP, replacing its defaults (MUMPS LU on the x component,
+# reused for all three), e.g. MESH_MOTION_OPTIONS='{"ksp_type": "cg", "pc_type": "gamg"}'; None keeps them
+MESH_MOTION_OPTIONS=${MESH_MOTION_OPTIONS:-None}
 # srun --cpu-bind. Where Slurm counts each hardware thread as a core (rome16q except n049), "cores"
 # may put two ranks on one core; there, with --exclusive, bind to the first thread of each core
 # instead, e.g. CPU_BIND=map_cpu:0,1,...,15.
@@ -357,6 +360,7 @@ $BCS_ARGS
     gamma_reassemble=$GAMMA_REASSEMBLE,
     predict_displacements=$PREDICT_DISPLACEMENTS,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
+    mesh_motion_options=$MESH_MOTION_OPTIONS,
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
     vasp_log=$VASP_LOG,
     vasp_log_every=$VASP_LOG_EVERY,
@@ -406,6 +410,15 @@ export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
 python -c "import matplotlib.font_manager"
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
+# Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,
+# every run over two nodes aborted in MPI_Finalize (called by PetscFinalize after -log_view) with glibc
+# heap corruption ("corrupted double-linked list"), in HAN's teardown of its subcommunicators while
+# Open MPI frees the communicators still allocated, and Slurm marked the job FAILED, which breaks
+# --dependency=afterok chains. Open MPI 5.0.8, 100k on 2 defq nodes: 1523765 (MUMPS_ON_SOLID) and
+# 1523771 (direct) aborted, 1523766 without HAN exited cleanly, at the same time per step; collecting
+# Python garbage before exit did not help (1523767). The collectives then come from coll/tuned, as on
+# one node.
+export OMPI_MCA_coll=^han
 
 # Slurm does not confine jobs to their cores (at least on defq), so mpirun's own binding may
 # put the ranks on other jobs' cores and fill one socket first. srun binds them to the cores

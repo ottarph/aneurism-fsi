@@ -71,11 +71,13 @@
 #   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
 #       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
 #
-# With VASP_LOG=True, the default, the job log also has the lines that VaSP's vasp-log-plotter parses
-# (see vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
-# interface pressure and the step time, at about 1% of the time of a step. Plot them in the
-# VaSP environment with
-#   vasp-log-plotter <job log> --plot-all --save --output-directory <dir>
+# With VASP_LOG=True, the default, the run writes the lines that VaSP's vasp-log-plotter parses (see
+# vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
+# interface pressure and the step time, at about 1% of the time of a step. They go to a file of their own,
+# VASP_LOG_FILE, by default RUN_DIR/vasp_logs/<job name>_<job id>.txt (one per job, so a restart does not
+# overwrite the log of the run it continues), and stay out of the job log. VASP_LOG_FILE=stdout puts them
+# in the job log instead, as before. Plot them in the VaSP environment with
+#   vasp-log-plotter <VASP_LOG_FILE> --plot-all --save --output-directory <dir>
 #
 # Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
 # log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots, VTX
@@ -224,6 +226,12 @@ esac
 RESTART=${RESTART:-False}
 VASP_LOG=${VASP_LOG:-True}
 VASP_LOG_EVERY=${VASP_LOG_EVERY:-1}
+VASP_LOG_FILE=${VASP_LOG_FILE:-$RUN_DIR/vasp_logs/${SLURM_JOB_NAME:-none}_${SLURM_JOB_ID:-none}.txt}
+if [[ $VASP_LOG_FILE == stdout ]]; then
+    VASP_LOG_PATH_ARG=None
+else
+    VASP_LOG_PATH_ARG="\"$VASP_LOG_FILE\""
+fi
 # A dict of PETSc options merged into those of SOLVER, e.g. SOLVER_OPTIONS_UPDATE='{"ksp_atol": 1e-7}'
 SOLVER_OPTIONS_UPDATE=${SOLVER_OPTIONS_UPDATE:-}
 # srun --cpu-bind. Where Slurm counts each hardware thread as a core (rome16q except n049), "cores"
@@ -352,6 +360,7 @@ $BCS_ARGS
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,
     vasp_log=$VASP_LOG,
     vasp_log_every=$VASP_LOG_EVERY,
+    vasp_log_path=$VASP_LOG_PATH_ARG,
 )
 EOF
 )

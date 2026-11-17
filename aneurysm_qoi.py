@@ -13,9 +13,12 @@ import dolfinx
 import numpy as np
 import ufl
 from mpi4py import MPI
+from scipy.spatial import cKDTree
 from xfsi_solver.fsi.materials import Fluid
 from xfsi_solver.tools.qoi import find_point_dof
 from xfsi_solver.tools.quadrature import cap_quadrature_degree
+
+from boundary_tags import CellTag, FacetTag
 
 ANEURYSM_QOI_HEADER = "t\tF_x\tF_y\tF_z\tp_mean\twss_mean\twss_max\tu_x\tu_y\tu_z\tu_n\tdV"
 
@@ -34,9 +37,10 @@ ANEURYSM_QOI_LABELS = {
     "dV": "Volume change of the sac [m$^3$]",
 }
 
-# The dome: the FSI vertex farthest from the clamped wall on final_mesh_100k. The other meshes have no node
-# there, and their farthest vertices wander by up to 0.5 mm, so the QoIs take the P2 node on the FSI wall
-# nearest this point instead, 34 to 84 um from it on the 200k to 800k meshes.
+# The dome of the ICA aneurysm: the FSI vertex farthest from the clamped wall on final_mesh_100k (see
+# dome_from_mesh). The other meshes have no node there, and their farthest vertices wander by up to 0.5 mm, so
+# the QoIs take the P2 node on the FSI wall nearest this point instead, 34 to 84 um from it on the 200k to 800k
+# meshes. Other geometries get their dome from dome_from_mesh, through make_tagged_mesh.py.
 DOME_POINT = np.array([0.0287731, 0.0206753, 0.0286068])
 # The outward wall normal at the dome, out of the lumen, computed from the legacy mesh.
 DOME_NORMAL = np.array([0.403, 0.880, -0.251])
@@ -88,6 +92,58 @@ def nearest_facet_node(space: dolfinx.fem.FunctionSpace, facets: np.ndarray, poi
     return comm.bcast(coordinates[nearest] if comm.rank == root else None, root=root)
 
 
+def dome_from_mesh(
+    mesh: dolfinx.mesh.Mesh,
+    facet_tags: dolfinx.mesh.MeshTags,
+    cell_tags: dolfinx.mesh.MeshTags,
+    near: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The dome of the aneurysm, as ``(point, normal)`` on every rank: the vertex of the FSI facets farthest
+    from the vertices of the clamped (NO_SLIP) part of the lumen wall, or with ``near``, the FSI vertex nearest
+    that point, and the outward wall normal there, out of the fluid, the area-weighted mean of the normals of
+    the FSI facets at the vertex. On final_mesh_100k, these are ``DOME_POINT`` and, to 0.5 degrees,
+    ``DOME_NORMAL``. Collective.
+    """
+    comm = mesh.comm
+    fdim = mesh.topology.dim - 1
+    mesh.topology.create_connectivity(fdim, mesh.topology.dim)
+    n_owned = mesh.topology.index_map(fdim).size_local
+
+    def owned_triangles(tag):
+        facets = facet_tags.find(tag)
+        facets = facets[facets < n_owned]
+        return facets, mesh.geometry.x[dolfinx.mesh.entities_to_geometry(mesh, fdim, facets)]
+
+    fsi_facets, fsi_triangles = owned_triangles(FacetTag.FSI)
+    _, clamped_triangles = owned_triangles(FacetTag.NO_SLIP)
+    fsi_points = comm.gather(fsi_triangles.reshape(-1, 3), root=0)
+    clamped_points = comm.gather(clamped_triangles.reshape(-1, 3), root=0)
+    point = None
+    if comm.rank == 0:
+        candidates = np.unique(np.concatenate(fsi_points), axis=0)
+        if near is None:
+            distances, _ = cKDTree(np.concatenate(clamped_points)).query(candidates)
+            point = candidates[np.argmax(distances)]
+        else:
+            point = candidates[np.argmin(np.linalg.norm(candidates - np.asarray(near), axis=1))]
+    point = comm.bcast(point, root=0)
+
+    # The FSI facets at the dome, with their normals out of their fluid cell
+    is_fluid = np.zeros(mesh.topology.index_map(mesh.topology.dim).size_local
+                        + mesh.topology.index_map(mesh.topology.dim).num_ghosts, dtype=bool)
+    is_fluid[cell_tags.indices[cell_tags.values == CellTag.FLUID]] = True
+    facet_to_cell = mesh.topology.connectivity(fdim, mesh.topology.dim)
+    at_dome = np.all(np.isclose(fsi_triangles, point, rtol=0.0, atol=1e-12), axis=2).any(axis=1)
+    normal = np.zeros(3)
+    for facet, triangle in zip(fsi_facets[at_dome], fsi_triangles[at_dome], strict=True):
+        scaled = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])  # 2 * area * unit normal
+        fluid_cell = [c for c in facet_to_cell.links(facet) if is_fluid[c]][0]
+        cell_mid = dolfinx.mesh.compute_midpoints(mesh, mesh.topology.dim, np.array([fluid_cell], dtype=np.int32))
+        normal += scaled if scaled @ (triangle.mean(axis=0) - cell_mid[0]) > 0 else -scaled
+    normal = comm.allreduce(normal, op=MPI.SUM)
+    return point, normal / np.linalg.norm(normal)
+
+
 def aneurysm_qois(
     mesh: dolfinx.mesh.Mesh,
     u_f: dolfinx.fem.Function,
@@ -102,6 +158,8 @@ def aneurysm_qois(
     fluid_entities: np.ndarray,
     entity_maps: list[dolfinx.mesh.EntityMap],
     max_quadrature_degree: int | None = None,
+    dome_point: np.ndarray = DOME_POINT,
+    dome_normal: np.ndarray = DOME_NORMAL,
 ) -> Callable[[], np.ndarray | None]:
     """The QoIs of the columns of ``ANEURYSM_QOI_HEADER`` after ``t``, of the FSI wall of the sac, which
     ``ds_fsi_fluid`` and ``ds_fsi_solid`` integrate over from the fluid and the solid side, with ``u_f`` the
@@ -118,8 +176,8 @@ def aneurysm_qois(
       the traction t = sigma n, and n the unit normal of the current configuration, out of the fluid;
     - ``wss_max``: the maximum of |tau| at the P2 nodes of the FSI facets, from each fluid cell on the wall;
     - ``u_x``, ``u_y``, ``u_z``: the displacement of the dome, at the P2 node on the FSI wall nearest
-      ``DOME_POINT``;
-    - ``u_n``: its component along the outward wall normal ``DOME_NORMAL``;
+      ``dome_point``;
+    - ``u_n``: its component along the outward wall normal ``dome_normal``;
     - ``dV``: the volume change of the sac, ∫ u_f . N dA, to first order in u_f, with N out of the fluid, so
       that dV > 0 when the sac inflates. u_f is u_s on the interface and 0 on the rest of the lumen wall.
 
@@ -167,10 +225,13 @@ def aneurysm_qois(
     wss_entities = fluid_entities.reshape(-1, 2)
 
     # The P2 nodes of v on the FSI facets are those of u_s there, with the same coordinates
-    dome_node = nearest_facet_node(v.function_space, fsi_facets, DOME_POINT)
+    dome_point = np.asarray(dome_point, dtype=float)
+    dome_normal = np.asarray(dome_normal, dtype=float) / np.linalg.norm(dome_normal)
+    dome_node = nearest_facet_node(v.function_space, fsi_facets, dome_point)
     spot_dof = find_point_dof(u_s.function_space, dome_node, atol=1e-9)
     if comm.rank == 0:
-        print(f"Dome node: {dome_node}, {np.linalg.norm(dome_node - DOME_POINT) * 1e6:.1f} um from DOME_POINT")
+        distance = np.linalg.norm(dome_node - dome_point)
+        print(f"Dome node: {dome_node}, {distance * 1e6:.1f} um from the dome point {dome_point}")
     bs = u_s.function_space.dofmap.index_map_bs
 
     def measure():
@@ -188,7 +249,7 @@ def aneurysm_qois(
         *force, p_int, wss_int, dV = gathered[:, : len(sum_forms)].sum(axis=0)
         u_spot = gathered[:, len(sum_forms) : -1].sum(axis=0)
         wss_max = gathered[:, -1].max()
-        return np.array([*force, p_int / area_fluid, wss_int / area_fluid, wss_max, *u_spot, u_spot @ DOME_NORMAL, dV])
+        return np.array([*force, p_int / area_fluid, wss_int / area_fluid, wss_max, *u_spot, u_spot @ dome_normal, dV])
 
     return measure
 

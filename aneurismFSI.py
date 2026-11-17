@@ -4,6 +4,7 @@
 #
 # Building from threeDfsi_simplified.py, see that file for provenance.
 
+import contextlib
 import sys
 import warnings
 from pathlib import Path
@@ -14,6 +15,8 @@ import dolfinx.fem.forms
 import dolfinx.fem.petsc
 import numpy as np
 import ufl
+from dolfinx.fem.bcs import bcs_by_block
+from dolfinx.fem.forms import extract_function_spaces
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
@@ -32,8 +35,17 @@ from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_descr
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
-from aneurysm_qoi import ANEURYSM_QOI_HEADER, ANEURYSM_QOI_LABELS, aneurysm_qois, append_row
-from boundary_tags import SPHERE_CENTER, SPHERE_RADIUS, CellTag, FacetTag
+from aneurysm_qoi import (
+    ANEURYSM_QOI_HEADER,
+    ANEURYSM_QOI_LABELS,
+    DOME_NORMAL,
+    DOME_POINT,
+    aneurysm_qois,
+    append_row,
+)
+from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
+from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
+from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
 DEFAULT_SOLVER_OPTIONS = {
     # SNES options
@@ -182,6 +194,60 @@ MUMPS_ON_SOLID = (
 )
 
 
+@contextlib.contextmanager
+def log_stage(stage: PETSc.Log.Stage):
+    """Log the PETSc events in the block under ``stage`` in -log_view. Stages nest: an inner stage takes the
+    time of its block from the outer one."""
+    stage.push()
+    try:
+        yield
+    finally:
+        stage.pop()
+
+
+def assemble_residual_lifting_only(
+    snes: PETSc.SNES,
+    x: PETSc.Vec,
+    b: PETSc.Vec,
+    u: list[dolfinx.fem.Function],
+    residual: list[dolfinx.fem.Form],
+    jacobian: list[list[dolfinx.fem.Form]],
+    bcs: list[dolfinx.fem.DirichletBC],
+    lift_bcs: list[dolfinx.fem.DirichletBC],
+    _blocks=None,
+) -> None:
+    """dolfinx's assemble_residual, with the lifting by lift_bcs only, and the rows of the dofs of all of bcs
+    set to x - g, as there.
+
+    The lifting of a condition adds J (g - x) to the residual, on the columns of its dofs. It runs the Jacobian
+    kernels on every cell with one of its dofs, so it costs about as much as assembling the Jacobian on those
+    cells. Leaving a condition out of lift_bcs gives the same residual while x = g on its dofs."""
+    dolfinx.fem.petsc.assemble_residual(
+        snes, x, b, u=u, residual=residual, jacobian=jacobian, bcs=lift_bcs, _blocks=_blocks
+    )
+    other_bcs = [bc for bc in bcs if not any(bc is lifted for lifted in lift_bcs)]
+    dolfinx.fem.petsc.set_bc(b, bcs_by_block(extract_function_spaces(residual), other_bcs), x0=x, alpha=-1.0)
+    for b_sub in b.getNestSubVecs() if b.getType() == PETSc.Vec.Type.NEST else [b]:
+        b_sub.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+
+
+def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
+    """Print min, mean and max over the ranks of each count of owned entities, with max/mean and the rank of
+    the max. A rank with max/mean well above 1 makes the others wait at the next collective operation."""
+    gathered = comm.gather(counts, root=0)
+    if comm.rank != 0:
+        return
+    lines = ["Partition over the ranks (min / mean / max, max/mean, rank of the max):"]
+    for name in counts:
+        values = np.array([c[name] for c in gathered])
+        mean = values.mean()
+        lines.append(
+            f"  {name}: {values.min()} / {mean:.0f} / {values.max()}, "
+            f"{values.max() / mean if mean > 0 else np.nan:.2f}, rank {values.argmax()}"
+        )
+    print("\n".join(lines), flush=True)
+
+
 def solve(
     mesh_path,
     T,
@@ -207,6 +273,8 @@ def solve(
     t_ramp_u=0.05,
     p_in_max=5333.0,  # (40 mmHg)
     t_ramp_p=0.05,
+    t_start_p=0.0,
+    ramp_shape="linear",
     absolute_theta_shift=None,
     relative_theta_shift=None,
     checkpoint_dir=None,
@@ -224,6 +292,20 @@ def solve(
     mumps_sphere_margin=1.0e-3,
     predict_displacements=True,
     newton_log_path=None,
+    vasp_log=True,
+    vasp_log_every=1,
+    probe_points=None,
+    solid_probe_points=None,
+    inflow="parabolic",
+    interface_pressure="constant",
+    flow_coefficients_path=None,
+    pressure_coefficients_path=None,
+    Q_mean=1.25e-6,
+    P_mean=11200.0,
+    T_cycle=0.951,
+    womersley_nu=3.5e-3,  # VaSP's value: its dynamic viscosity mu_f, see pulsatile_bcs.py
+    log_steady_state=False,
+    steady_state_window=10,
     snes_converged_reason_on=True,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
@@ -240,10 +322,12 @@ def solve(
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
     ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
-    within ``mumps_sphere_margin`` (in metres) of the aneurysm sphere of boundary_tags.py, by MUMPS LU, and
+    within ``mumps_sphere_margin`` (in metres) of the FSI sphere of the mesh, by MUMPS LU, and
     the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
     default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
-    the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py. With ``vtx_save_every``, the
+    the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py and any number of outlets, from
+    any VaSP mesh. The FSI sphere and the dome of the QoIs are read from the ``*_tags.json`` file that
+    make_tagged_mesh.py writes next to it; without one, they are those of the ICA aneurysm. With ``vtx_save_every``, the
     cell tags are written once to ``output_path_cell_tags``, by default ``output_path`` with ``_cell_tags``
     added to its name, for splitting the VTX output into fluid and solid in ParaView. The other arguments are
     those of ``threeDfsi_simplified.solve``.
@@ -255,6 +339,50 @@ def solve(
     and with ``newton_log_path``, every Newton iterate is recorded in that file by
     ``xfsi_solver.tools.newton_log.NewtonLog``.
 
+    With ``vasp_log``, the default, the run log has the lines that VaSP's ``vasp-log-plotter`` parses (see
+    vasp_log.py): a parameter dict at start-up, a line per Newton iterate, and every ``vasp_log_every`` steps
+    the flow statistics, the probe values, the interface pressure and the step time, with the definitions of
+    VaSP's turtleFSI problems (see docs/vasp-integration/measurement-caveats.md). The plotter plots the
+    per-step lines against the steps that have them. The fluid probes ``probe_points`` (v and p) and the
+    solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
+    make_tagged_mesh.py found next to the VaSP mesh, if any.
+
+    The boundary data of VaSP's aneurysm problem (VaSP v1.1, ``src/vasp/simulations/aneurysm.py``) replace the
+    steady ones with ``inflow="womersley"`` and ``interface_pressure="fourier"`` (see pulsatile_bcs.py), each
+    on its own:
+
+    - ``inflow="womersley"``: the Womersley profile of the flow rate Q_mean Re sum_n C_n exp(i n omega t),
+      omega = 2 pi / ``T_cycle``, with C_n from the VaSP coefficient file ``flow_coefficients_path``
+      (``FC_MCA_10``), in the circle of the inlet area about the inlet centroid, along the averaged inlet
+      normal, with the Womersley numbers of the viscosity ``womersley_nu``. It is ramped up by VaSP's
+      cosine ramp over ``t_ramp_u`` (VaSP: 0.25 s), and ``U_in`` is not used.
+    - ``interface_pressure="fourier"``: P_mean |sum_n C_n exp(i n omega t)|, with C_n from
+      ``pressure_coefficients_path`` (``FC_Pressure``), ramped up by the cosine ramp over ``t_ramp_p``
+      (VaSP: 0.2 s), in place of ``p_in_max``.
+
+    VaSP's aneurysm problem also has ``rho_f=1000``, ``nu_f=3.5e-6`` and a fixed theta = 0.501, which is
+    ``absolute_theta_shift=0.001``. jobs/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
+    the steady set-up.
+
+    VaSP's pre-deformation (VaSP v1.1, ``src/vasp/simulations/predeform.py``, sub-project 06) inflates the
+    imaged mesh to the steady state of a mean load, whose last displacement ``vasp-predeform-mesh`` then
+    subtracts from the mesh. Its loads are steady ones with other ramps, and, in place of its own defaults,
+    the means of the pulsatile data above:
+
+    - ``ramp_shape="cosine"``: the steady inflow and pressure are ramped by VaSP's cosine ramp, the inflow over
+      [0, ``t_ramp_u``] and the pressure over [``t_start_p``, ``t_ramp_p``] (VaSP: [0, 0.2] s and
+      [0.2, 0.9] s), in place of the linear ramps of the default ``ramp_shape="linear"``, which also start
+      at ``t_start_p`` for the pressure, by default 0.
+    - ``U_in=None``: the parabolic inflow carries the flux ``Q_mean``, U_in = Q_mean / A for the inlet area A.
+    - ``interface_pressure="fourier_mean"``: a steady interface pressure, the time mean over a cycle of that of
+      ``interface_pressure="fourier"`` (``FourierPressure.cycle_mean``, about 1.011 ``P_mean``), in place
+      of ``p_in_max``.
+    - theta = 1, backward Euler, is ``absolute_theta_shift=0.5``.
+
+    With ``log_steady_state``, every step prints max |u_s| and max |u_s - u_s_old| over the solid nodes, and
+    the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
+    jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
+
     With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is also
     kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, by
     ``xfsi_solver.tools.checkpoint.SnapshotWriter``, from which a run starts with ``initial_state_dir``.
@@ -262,6 +390,24 @@ def solve(
     to the step it resumes from. ``solve`` returns the Newton statistics of the run, as
     ``threeDfsi_simplified.solve`` does.
     """
+    if inflow not in ("parabolic", "womersley"):
+        raise ValueError(f"inflow must be 'parabolic' or 'womersley', not {inflow!r}")
+    if interface_pressure not in ("constant", "fourier", "fourier_mean"):
+        raise ValueError(
+            f"interface_pressure must be 'constant', 'fourier' or 'fourier_mean', not {interface_pressure!r}"
+        )
+    if ramp_shape not in ("linear", "cosine"):
+        raise ValueError(f"ramp_shape must be 'linear' or 'cosine', not {ramp_shape!r}")
+    if inflow == "womersley" and flow_coefficients_path is None:
+        raise ValueError("inflow='womersley' needs flow_coefficients_path, VaSP's FC_MCA_10")
+    if interface_pressure in ("fourier", "fourier_mean") and pressure_coefficients_path is None:
+        raise ValueError(
+            f"interface_pressure={interface_pressure!r} needs pressure_coefficients_path, VaSP's FC_Pressure"
+        )
+    if interface_pressure == "fourier" and t_start_p != 0.0:
+        raise ValueError("interface_pressure='fourier' ramps from t = 0, so t_start_p must be 0")
+    steady_ramp = cosine_ramp if ramp_shape == "cosine" else linear_ramp
+    pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     if max_quadrature_degree is None:
         raise ValueError(
@@ -305,21 +451,16 @@ def solve(
     unique_facet_tags_local = np.unique(owned_facet_tag_values)
     unique_facet_tags_gathered = comm.allgather(unique_facet_tags_local)
     unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
-    if not np.array_equal(
-        unique_facet_tags_global,
-        np.array(
-            [
-                FacetTag.INLET,
-                FacetTag.OUTLET_1,
-                FacetTag.OUTLET_2,
-                FacetTag.FSI,
-                FacetTag.NO_SLIP,
-                FacetTag.RIGID,
-                FacetTag.OUTER_FREE,
-            ]
-        ),
-    ):
-        raise RuntimeError(f"Unexpected facet tags: {unique_facet_tags_global}")
+    # Every mesh has the tags of REQUIRED_FACET_TAGS, and any number of traction-free outlets
+    outlet_tags = check_facet_tags(unique_facet_tags_global)
+
+    # The FSI sphere that make_tagged_mesh.py tagged the mesh with, and the dome of the displacement QoIs
+    tag_info = read_tag_info(mesh_path)
+    if comm.rank == 0:
+        print(
+            f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "
+            f"radius {tag_info.fsi_radius}"
+        )
 
     # create submesh for fluid
 
@@ -492,6 +633,8 @@ def solve(
         fluid_entities,
         entity_maps,
         max_quadrature_degree=max_quadrature_degree,
+        dome_point=DOME_POINT if tag_info.dome_point is None else tag_info.dome_point,
+        dome_normal=DOME_NORMAL if tag_info.dome_normal is None else tag_info.dome_normal,
     )
 
     def write_output(t, step):
@@ -552,18 +695,50 @@ def solve(
         r_squared = np.sum(r**2, axis=0) - (n_bar @ r) ** 2
         return -n_bar[:, None] * np.maximum(1.0 - r_squared / inlet_radius**2, 0.0)
 
-    # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
-    # to 0 by the no-slip condition, is U_in times the inlet area.
-    inflow_profile = dolfinx.fem.Function(V)
-    inflow_profile.interpolate(inflow_shape)
-    inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
-    inflow_profile.x.scatter_forward()
-    inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
-    inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
-    PETSc.Sys.Print(
-        f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
-        f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
-    )
+    if inflow == "parabolic":
+        if U_in is None:
+            U_in = Q_mean / inlet_area
+        # The profile at full inflow, scaled so that its flux, with the dofs on the edge of the inlet set
+        # to 0 by the no-slip condition, is U_in times the inlet area.
+        inflow_profile = dolfinx.fem.Function(V)
+        inflow_profile.interpolate(inflow_shape)
+        inflow_profile.x.array.reshape(-1, V.dofmap.index_map_bs)[noslip_bc_dofs] = 0.0
+        inflow_profile.x.scatter_forward()
+        inflow_flux = -integrate_inlet(ufl.dot(inflow_profile, ufl.FacetNormal(mesh)))
+        inflow_profile.x.array[:] *= U_in * inlet_area / inflow_flux
+        PETSc.Sys.Print(
+            f"Parabolic inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, "
+            f"flux {U_in * inlet_area:.4e} m^3/s, peak velocity {U_in * inlet_area / inflow_flux:.4f} m/s"
+        )
+    else:
+        # The Womersley profile at the inflow dofs, whose radial parts are computed once here: a time
+        # step only combines the Fourier modes. The dofs on the edge of the inlet stay 0 by no-slip.
+        womersley = WomersleyProfile(
+            Q_mean * read_fourier_coefficients(flow_coefficients_path), T_cycle, womersley_nu, inlet_centroid,
+            inlet_radius, n_bar,
+        )
+        womersley_modes = womersley.modes(V.tabulate_dof_coordinates()[inflow_bc_dofs].T)
+        cycle = np.linspace(0.0, T_cycle, 1000, endpoint=False)
+        flow_rates = [womersley.flow_rate(s) for s in cycle]
+        PETSc.Sys.Print(
+            f"Womersley inflow: inlet area {inlet_area:.4e} m^2, radius {inlet_radius:.4e} m, flow rate "
+            f"{min(flow_rates):.4e} to {max(flow_rates):.4e} m^3/s over the cycle of {T_cycle} s (mean {Q_mean:.4e}), "
+            f"Womersley numbers {womersley.alpha[0]:.3g} to {womersley.alpha[-1]:.3g} (nu = {womersley_nu:.3g})"
+        )
+
+    if interface_pressure == "fourier":
+        fourier_pressure = FourierPressure(
+            read_fourier_coefficients(pressure_coefficients_path), T_cycle, P_mean, t_ramp_p
+        )
+        PETSc.Sys.Print(f"Fourier interface pressure: mean coefficient P_mean = {P_mean} Pa, ramp over {t_ramp_p} s")
+    elif interface_pressure == "fourier_mean":
+        # Only the time mean of the series over a cycle is used, so its period does not matter
+        pressure_coefficients = read_fourier_coefficients(pressure_coefficients_path)
+        p_in_max = FourierPressure(pressure_coefficients, T_cycle, P_mean, None).cycle_mean()
+        PETSc.Sys.Print(
+            f"Steady interface pressure {p_in_max:.6g} Pa, the cycle mean of that of P_mean = {P_mean} Pa and "
+            f"{pressure_coefficients_path}"
+        )
 
     # Create fluid ALE Dirichlet boundary condition
 
@@ -733,9 +908,9 @@ def solve(
         solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
         node_distance = np.linalg.norm(
-            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(SPHERE_CENTER), axis=1
+            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(tag_info.fsi_center), axis=1
         )
-        near_sphere = node_distance <= SPHERE_RADIUS + mumps_sphere_margin
+        near_sphere = node_distance <= tag_info.fsi_radius + mumps_sphere_margin
         solid_split = np.full(num_owned_nodes, "f")
         solid_split[solid_nodes] = np.where(near_sphere[solid_nodes], "s", "r")
         split_of_dof = np.repeat(solid_split, bs)
@@ -752,6 +927,18 @@ def solve(
         # With GAMG on v_f (DEFAULT_V_OPTIONS), GAMG aggregates per node, with the translations as
         # near-nullspace.
         is_v_f.setBlockSize(bs)
+
+    # The mesh is partitioned by the number of cells, but a solid cell costs more to assemble than a fluid
+    # cell, and only the ranks with dofs in the MUMPS block factorize and solve it.
+    rank_counts = {
+        "fluid cells": int(np.sum(owned_cell_tag_values == CellTag.FLUID)),
+        "solid cells": int(np.sum(owned_cell_tag_values == CellTag.SOLID)),
+        "v dofs": V.dofmap.index_map.size_local * V.dofmap.index_map_bs,
+        "p dofs": P.dofmap.index_map.size_local,
+    }
+    if use_fieldsplit and requires_v_sub_IS:
+        rank_counts["v dofs in the MUMPS block"] = is_v_s.getLocalSize()
+    print_rank_balance(comm, rank_counts)
 
     # The linear solve for the end-of-run summary, built here so that options without the keys it
     # reads fail before the time loop, not after it
@@ -828,6 +1015,41 @@ def solve(
     solver = problem.solver
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
+    # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
+    # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
+    # ranks waiting there for the slowest one, so it locates the load imbalance. The time step stage holds
+    # SNESSolve; the residual, Jacobian and mesh motion stages are nested in it and take their own time from
+    # it, so what is left in it is the linear solve (KSPSolve, with the PCSetUp of a new Jacobian) and the
+    # Newton update. The mesh motion runs in the post-solve hook of the KSP, so KSPSolve includes it.
+    stages = {
+        name: PETSc.Log.Stage(name) for name in ("Time step solve", "Residual", "Jacobian", "Mesh motion", "Output")
+    }
+    # The residual is lifted by the inflow condition only. noslip_bc holds v = 0 on the whole wall outside the
+    # sphere (NO_SLIP and RIGID), whose thin solid has a dof of it in almost every cell. v is 0 there from the
+    # start, and stays so: the residual rows of those dofs are v - 0 = 0, and the Jacobian has the identity in
+    # their rows and columns, which the preconditioner keeps apart, so the Newton update is 0 on them. Their
+    # lifting, J (0 - v), is then 0, but cost about a Jacobian assembly on those cells in every residual, on
+    # the ranks that hold the wall only, while the other ranks waited. On 100k with 4 ranks, lifting by both
+    # conditions took 1.91 s per residual (0.42 to 1.91 s of work per rank, from 0 to 11215 cells with a dof
+    # of noslip_bc), and by the inflow only 0.47 s, with the same Newton iterates to 7 digits.
+    #
+    # The inflow is lifted only in the first two residuals of a time step, the two that SNES evaluates at
+    # iteration number 0: it counts an iteration only after its line search, which evaluates the residual at
+    # the updated iterate. The inflow values change every time step, so in the first residual v is still the
+    # previous inflow on the inlet. In the second, g - v there is what the first linear solve left of it, to
+    # the tolerance of FGMRES, which does not make it exactly 0 as on the wall. From then on, g - v on the
+    # inlet shrinks with the Newton iterations, and so does its lifting, while the rows of the inlet dofs keep
+    # v - g in the residual. At 800k on 56 ranks, the inlet cells all lie on ranks 0 and 1, which spent about
+    # 55 ms more per residual than the others on lifting the inflow, while the others waited.
+    residual_vec, (_, _, res_kargs) = solver.getFunction()
+
+    def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+        lift_bcs = [inflow_bc] if snes.getIterationNumber() == 0 else []
+        with log_stage(stages["Residual"]):
+            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=lift_bcs)
+
+    solver.setFunction(staged_residual, residual_vec)
+
     # State of the Jacobian reuse in wrapped_jacobian_approximate. previous_norm is the
     # residual norm at the previous Newton iterate of the current time step.
     jacobian_state = {
@@ -848,13 +1070,15 @@ def solve(
         reuse = gamma_reassemble is not None and jacobian_state["assembled"]
         if reuse and (previous_norm is None or norm <= gamma_reassemble * previous_norm):
             return
-        fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
+        with log_stage(stages["Jacobian"]):
+            fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
         if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
+            # Once, in the time step solve stage, where the PCSetUp of later Jacobians runs too.
             ksp = snes.getKSP()
             ksp.setOperators(J, P)
             ksp.getPC().setUp()
@@ -931,16 +1155,17 @@ def solve(
     def update_displacements() -> None:
         """Set u_s and the interface values of u_f from v by the kinematic relation, node by node, and u_f
         by the mesh motion."""
-        # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
-        # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
-        u_s.x.array[:] = u_s_old.x.array + dt_val * (
-            theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
-        )
-        u_s_bc.set(u_s.x.array)
-        u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
-            theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
-        )
-        mesh_motion.solve()
+        with log_stage(stages["Mesh motion"]):
+            # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
+            # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
+            u_s.x.array[:] = u_s_old.x.array + dt_val * (
+                theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
+            )
+            u_s_bc.set(u_s.x.array)
+            u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
+                theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
+            )
+            mesh_motion.solve()
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -968,6 +1193,40 @@ def solve(
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
         solver.setMonitor(newton_log)
 
+    if vasp_log:
+        # The parameter dict that vasp-log-plotter reads. Without pulsatile data, the whole run is one cycle
+        mu_f_val = float(rho_f.value * nu_f.value)
+        parameters = {
+            "T": T, "dt": dt_val, "cardiac_cycle": T_cycle if pulsatile else T, "mesh_path": mesh_path,
+            "rho_f": float(rho_f.value), "mu_f": mu_f_val, "nu_f": float(nu_f.value), "rho_s": float(rho_s.value),
+            "mu_s": float(mu_s.value), "lambda_s": float(lambda_s.value), "U_in": U_in, "t_ramp_u": t_ramp_u,
+            "p_in_max": p_in_max, "t_ramp_p": t_ramp_p, "t_start_p": t_start_p, "ramp_shape": ramp_shape,
+            "theta": theta_val, "inlet_area": inlet_area,
+            "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius], "outlet_tags": outlet_tags,
+            "vtx_save_every": vtx_save_every, "checkpoint_every": checkpoint_every, "vasp_log_every": vasp_log_every,
+            "num_ranks": comm.size, "inflow": inflow, "interface_pressure": interface_pressure,
+        }
+        if pulsatile:
+            parameters.update({
+                "T_cycle": T_cycle, "Q_mean": Q_mean, "P_mean": P_mean, "womersley_nu": womersley_nu,
+                "flow_coefficients_path": flow_coefficients_path,
+                "pressure_coefficients_path": pressure_coefficients_path,
+            })
+        elif interface_pressure == "fourier_mean":
+            parameters.update(
+                {"Q_mean": Q_mean, "P_mean": P_mean, "pressure_coefficients_path": pressure_coefficients_path}
+            )
+        if comm.rank == 0:
+            print(format_parameters(parameters), flush=True)
+        solver.setMonitor(NewtonPrinter(comm))
+        inlet_flux_form = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
+        vasp_logger = VaspLog(
+            v, p, u, u_s, inlet_flux_form, inlet_area, dt_val, float(nu_f.value),
+            probe_points=tag_info.probe_points if probe_points is None else probe_points,
+            solid_probe_points=tag_info.solid_probe_points if solid_probe_points is None else solid_probe_points,
+        )
+    vasp_log_time = 0.0
+
     if not restart:
         write_output(t, step)
         if snapshots.due(step):
@@ -975,6 +1234,17 @@ def solve(
 
     PETSc.Sys.Print()
     mesh.comm.barrier()
+
+    # The steady state of the solid (log_steady_state): max |u_s| over its owned nodes, and u_s at
+    # steady_state_window steps before the end, to compare the last step with
+    num_owned_u_s = U_s.dofmap.index_map.size_local * block_size_u
+
+    def max_solid_node_norm(values):
+        local = np.linalg.norm(values[:num_owned_u_s].reshape(-1, block_size_u), axis=1).max(initial=0.0)
+        return comm.allreduce(local, op=MPI.MAX)
+
+    window_start_step = num_steps - steady_state_window
+    u_s_window_start = u_s.x.array.copy() if log_steady_state and step == window_start_step else None
 
     # Decimals of t in the step print: those of dt, so that every step shows a different time
     t_decimals = len(np.format_float_positional(dt_val, trim="-").partition(".")[2])
@@ -989,8 +1259,18 @@ def solve(
         step_start = timer()
         t = t0 + (step + 1) * dt_val
 
-        inflow_bc_func.x.array[:] = inflow_profile.x.array * (1.0 if t_ramp_u is None else min(t / t_ramp_u, 1.0))
-        p_in.value = p_in_max if t_ramp_p is None else p_in_max * min(t / t_ramp_p, 1.0)
+        if inflow == "parabolic":
+            inflow_bc_func.x.array[:] = inflow_profile.x.array * steady_ramp(t, t_ramp_u)
+        else:
+            inflow_bc_func.x.array.reshape(-1, V.dofmap.index_map_bs)[inflow_bc_dofs] = cosine_ramp(
+                t, t_ramp_u
+            ) * womersley.velocity(womersley_modes, t)
+        if interface_pressure in ("constant", "fourier_mean"):
+            ramp_p = steady_ramp(t, t_ramp_p, t_start_p)
+            p_in.value = p_in_max * ramp_p
+        else:
+            ramp_p = fourier_pressure.ramp(t)
+            p_in.value = fourier_pressure(t)
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]
@@ -1001,7 +1281,8 @@ def solve(
         if newton_log_path is not None:
             newton_log.start_step(t)
         num_assemblies_before = jacobian_state["num_assemblies"]
-        problem.solve()
+        with log_stage(stages["Time step solve"]):
+            problem.solve()
         step_newton_iterations = solver.getIterationNumber()
         step_linear_iterations = solver.getLinearSolveIterations()
         num_newton_iterations += step_newton_iterations
@@ -1022,18 +1303,48 @@ def solve(
             sys.stdout.flush()
 
         step += 1
-        write_output(t, step)
+        if log_steady_state:
+            max_u_s = max_solid_node_norm(u_s.x.array)
+            max_change = max_solid_node_norm(u_s.x.array - u_s_old.x.array)
+            PETSc.Sys.Print(
+                f"  steady state: max |u_s| = {max_u_s:.6e} m, max |u_s - u_s_old| = {max_change:.6e} m "
+                f"({max_change / max_u_s if max_u_s > 0 else np.nan:.3e} of max |u_s|)"
+            )
+            if step == window_start_step:
+                u_s_window_start = u_s.x.array.copy()
+        with log_stage(stages["Output"]):
+            if vasp_log and step % vasp_log_every == 0:
+                vasp_log_start = timer()
+                displacement.gather()  # u, for the minimum Jacobian
+                vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
+                vasp_log_time += timer() - vasp_log_start
+            write_output(t, step)
 
-        restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
-        if snapshots.due(step) or restart_checkpoint_due:
-            displacement.gather()
-        # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
-        if snapshots.due(step):
-            snapshots.write(checkpoint_fields, t, step, dt_val, t0)
-        if restart_checkpoint_due:
-            checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
+            restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
+            if snapshots.due(step) or restart_checkpoint_due:
+                displacement.gather()
+            # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
+            if snapshots.due(step):
+                snapshots.write(checkpoint_fields, t, step, dt_val, t0)
+            if restart_checkpoint_due:
+                checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
+    if log_steady_state:
+        if u_s_window_start is None:
+            PETSc.Sys.Print(
+                f"\nSteady state: no change over the last {steady_state_window} steps, which this run (from step "
+                f"{first_step} to {num_steps}) does not cover"
+            )
+        else:
+            max_u_s = max_solid_node_norm(u_s.x.array)
+            change = max_solid_node_norm(u_s.x.array - u_s_window_start)
+            t_window = t0 + window_start_step * dt_val
+            PETSc.Sys.Print(
+                f"\nSteady state: max |u_s(t = {t:.{t_decimals}f}) - u_s(t = {t_window:.{t_decimals}f})| = "
+                f"{change:.6e} m over the last {steady_state_window} steps, "
+                f"{change / max_u_s if max_u_s > 0 else np.nan:.3e} of max |u_s| = {max_u_s:.6e} m"
+            )
     if gamma_reassemble is None:
         reuse_description = "none, reassembled in every Newton iteration"
     else:
@@ -1051,6 +1362,8 @@ def solve(
             print(f"Time per step after the first: {sum(step_times[1:]) / (len(step_times) - 1):.3f} s")
         if use_fieldsplit and num_newton_iterations > 0:
             print(f"Linear iterations per solve: {num_linear_iterations / num_newton_iterations:.1f}")
+        if vasp_log and step > first_step:
+            print(f"VaSP log time per step: {vasp_log_time / (step - first_step):.4f} s")
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"

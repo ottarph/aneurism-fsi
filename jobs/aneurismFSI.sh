@@ -401,6 +401,15 @@ export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
 python -c "import matplotlib.font_manager"
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
+# Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,
+# every run over two nodes aborted in MPI_Finalize (called by PetscFinalize after -log_view) with glibc
+# heap corruption ("corrupted double-linked list"), in HAN's teardown of its subcommunicators while
+# Open MPI frees the communicators still allocated, and Slurm marked the job FAILED, which breaks
+# --dependency=afterok chains. Open MPI 5.0.8, 100k on 2 defq nodes: 1523765 (MUMPS_ON_SOLID) and
+# 1523771 (direct) aborted, 1523766 without HAN exited cleanly, at the same time per step; collecting
+# Python garbage before exit did not help (1523767). The collectives then come from coll/tuned, as on
+# one node.
+export OMPI_MCA_coll=^han
 
 # Slurm does not confine jobs to their cores (at least on defq), so mpirun's own binding may
 # put the ranks on other jobs' cores and fill one socket first. srun binds them to the cores

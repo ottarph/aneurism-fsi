@@ -7,6 +7,7 @@ on a small cube. Run on one rank and on several, as in ``mpirun -n 3 python -m p
 With the VaSP environment at ``VASP_PYTHON``, the last test also parses a log with the plotter itself."""
 
 import ast
+import io
 import json
 import os
 import re
@@ -174,6 +175,23 @@ def test_point_evaluator_tolerance(cube):
 
 
 @pytest.mark.skipif(not VASP_PYTHON.exists(), reason=f"VaSP environment {VASP_PYTHON} not found")
+def test_lines_to_file(cube, capsys):
+    """With ``file``, the Newton and per-step lines go there and not to stdout, on rank 0 only."""
+    file = io.StringIO() if comm.rank == 0 else None
+    log = VaspLog(cube.v, cube.p, cube.u, cube.u_s, cube.flux, 1.0, 1e-3, 3e-6, [[0.25, 0.5, 0.5]],
+                  [[0.75, 0.2, 0.9]], file=file)
+    newton = NewtonPrinter(comm, file=file)
+    snes = fake_snes([0.1, 1e-5])
+    for it, residual in enumerate((1.0, 1e-4, 1e-9)):
+        newton(snes, it, residual)
+    log.print_step(1, 1e-3, 0.5, 100.0, 1e-6)
+    assert capsys.readouterr().out == ""
+    if comm.rank == 0:
+        parsed = parse(file.getvalue().splitlines())
+        assert [line[0] for line in parsed["newton"]] == [0, 1]
+        assert parsed["step"] == [[1.0, 1e-3, 0.5]]
+
+
 def test_vasp_log_plotter_parses(cube, capsys, tmp_path):
     """VaSP's own parser reads a log of two steps: the parameter dict, and every per-step series once per
     step."""

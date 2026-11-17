@@ -17,10 +17,10 @@ the number of inverted cells (a volume of the other sign), and the smallest mean
 q = 12 (3 |V|)^(2/3) / sum of the squared edge lengths, 1 for the regular tetrahedron, with its smallest
 ratio to that of the imaged cell. It exits with 1 if a cell is inverted or degenerate.
 
-**Error of the one-step inverse** (measurement-caveats.md, item 19). Inflating the predeformed mesh again
-with the same load should give back the imaged mesh; it does only to first order. With the ``save_deg=1``
-exports (vasp_export.py) of the inflation of the imaged mesh, ``<first>``, and of the predeformed mesh,
-``<second>``:
+**Error of the one-step inverse** (4778c49:docs/vasp-integration/measurement-caveats.md, item 19). Inflating the
+predeformed mesh again with the same load should give back the imaged mesh; it does only to first order. With the
+``save_deg=1`` exports (vasp_export.py) of the inflation of the imaged mesh, ``<first>``, and of the predeformed
+mesh, ``<second>``:
 
     python predeform_check.py inverse meshes/final_mesh_100k.h5 meshes/final_mesh_100k_predeformed.h5 \\
         <second> --first <first> [--fsi-region x y z r | --tagged-mesh new_meshes/..._tagged.xdmf]

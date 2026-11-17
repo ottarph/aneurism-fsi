@@ -1,5 +1,5 @@
 #!/bin/bash -l
-# Submit the run matrix of sub-project 08 (docs/vasp-integration/08-full-pipeline.md) on eX3: for each of the
+# Submit the run matrix of sub-project 08 (4778c49:docs/vasp-integration/08-full-pipeline.md) on eX3: for each of the
 # three meshes of jobs/vasp_generate_meshes.sh and each of two flow scales, the one-step pre-deformation
 # (jobs/predeform_iterate.sh with N_ITER=2, so that X_1 is tagged and inflated once more to measure its error),
 # then the two-cycle BCS=vasp run on X_1 at dt = 1e-3; and the 200k run at the generator's scale at dt = 1e-4.
@@ -10,8 +10,8 @@
 # The meshes are expected in the checkout: meshes/vasp08/<name>/<name>.h5 with its _info.json and probe files,
 # and new_meshes/<name>_tagged.{xdmf,h5} with _tags.json.
 #
-# The two scales of the mean flow (measurement-caveats.md, item 23), passed as Q_MEAN to both the inflation
-# and the main run:
+# The two scales of the mean flow (4778c49:docs/vasp-integration/measurement-caveats.md, item 23), passed as Q_MEAN
+# to both the inflation and the main run:
 #   qv: VaSP's aneurysm.py, 1.25e-6 m^3/s.
 #   qg: the mesh generator's, 0.31 m/s times the inlet area. vasp-generate-mesh writes inlet_area and
 #       mean_flow_rate = 0.31 * inlet_area to _info.json in the units of the surface, mm^2 (so mean_flow_rate
@@ -58,8 +58,8 @@
 #   F=fieldsplit_v_0_fieldsplit_f_
 #   SOLVER_OPTIONS_UPDATE="{'${F}pc_type': 'asm', '${F}pc_asm_overlap': 2, '${F}sub_pc_type': 'ilu', '${F}sub_pc_factor_levels': 1}"
 # It failed at t = 1.040 the same way, after a 15-iteration Newton step at t = 1.039: the numerical mode
-# that grows at dt = 1e-3 at this flow (measurement-caveats.md, item 28), not the preconditioner. A 400k qg
-# result would need dt of about 2.5e-4.
+# that grows at dt = 1e-3 at this flow (4778c49:docs/vasp-integration/measurement-caveats.md, item 28), not the
+# preconditioner. A 400k qg result would need dt of about 2.5e-4.
 #
 # A damping test of that mode on 200k qg, t = 0 to 1.4 (defq, 32 ranks, ILU(1) on v_f;
 # ~/aneurismFSI/damptest_submit.sh on eX3), against the dt = 1e-4 run: theta = 0.51 at dt = 1e-3 (1485132)
@@ -72,7 +72,7 @@
 # write its 20 default snapshots. 800k completed (10 h 43 min, without the mode). 200k failed at t = 1.183
 # and 400k at t = 1.038: in each, Newton was converging and one FGMRES solve on a reused Jacobian hit its
 # 200 iterations. So the second-cycle failures at this flow are a robustness problem of the linear solver,
-# not the mode alone (measurement-caveats.md, item 27). Nothing more was submitted.
+# not the mode alone (4778c49:docs/vasp-integration/measurement-caveats.md, item 27). Nothing more was submitted.
 #
 # SCALES picks the scales to submit; AFTER adds jobs that the dt = 1e-4 run waits for (afterany).
 set -euo pipefail

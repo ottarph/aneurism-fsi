@@ -1,5 +1,5 @@
 #!/bin/bash -l
-# Iterated pre-deformation (sub-project 07, docs/vasp-integration/07-iterative-predeformation.md): the
+# Iterated pre-deformation (sub-project 07, 4778c49:docs/vasp-integration/07-iterative-predeformation.md): the
 # fixed-point iteration X_{k+1} = X_k + OMEGA (x - X_k - u_k) for the zero-pressure geometry, from X_0 = x,
 # the imaged mesh, where u_k is the steady inflation of X_k under the mean load (BCS=predeform of
 # jobs/aneurismFSI.sh). One step with OMEGA = 1 is VaSP's pre-deformation (vasp-predeform-mesh).

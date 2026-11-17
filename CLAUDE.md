@@ -1,0 +1,26 @@
+# Knowledge library
+
+What is known about this code (results, decisions, runs, pitfalls) is kept in a separate, private library at
+`~/fsi-library`, not in this repository. Look things up there first: start at its `index.md`, and search its
+`inbox/` as well. The VaSP integration's briefs, results and measurement caveats that used to be in
+`docs/vasp-integration/` are summarised there, and the originals can be read from git history
+(`git show 4778c49:docs/vasp-integration/<file>`); comments in the code cite them in that form. Two user-level
+skills hold the procedures: `fsi-lookup` for looking things up, and `fsi-record-finding` for writing an inbox entry.
+
+- A `notes/` or `docs/` working log may be used sparingly on a feature branch, for a long task. It must never be
+  merged into `main`: before the branch is merged, move its conclusions to the library's inbox (cite the log by
+  commit if needed) and delete the log in a commit on the branch. Merge with a merge commit, so that the cited
+  commits stay reachable.
+- When you learn something a future session would need (a result with its numbers, a decision and why, an approach
+  that failed, a pitfall, a run worth finding again), commit the code under test, then write one file per finding
+  to `~/fsi-library/inbox/` as described in `~/fsi-library/inbox/README.md` (use the `fsi-record-finding` skill).
+- Don't edit the library's pages and don't commit there; a librarian merges the inbox.
+- Before running tests or MPI simulations, read the library's `infrastructure/running-simulations.md`.
+
+# Repository
+
+- The solver is pinned: `external/external_commits.txt` records the branch and commit of the
+  `fenicsx_fsi_solver` clone in `external/` (ignored by git), and `jobs/aneurismFSI.sh` refuses to run from any
+  other commit. Record both commits for every result.
+- `envs/vasp-env-explicit.txt` is the exact package list of the conda environment `vasp` (VaSP v1.1), on the
+  workstation and on eX3: `conda create -n vasp --file envs/vasp-env-explicit.txt`.

@@ -1,5 +1,5 @@
 #!/bin/bash
-# The three meshes of sub-project 08 (docs/vasp-integration/08-full-pipeline.md), made by VaSP's own mesh
+# The three meshes of sub-project 08 (4778c49:docs/vasp-integration/08-full-pipeline.md), made by VaSP's own mesh
 # generator from the colleague's segmented surface, then tagged for our solver. Runs on the workstation, in
 # the vasp conda env for VaSP's tools and our dolfinx venv for make_tagged_mesh.py:
 #

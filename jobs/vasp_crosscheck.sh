@@ -2,7 +2,7 @@
 # Check and summarize VaSP's post-processing of a run (a folder of jobs/vasp_export.sh after jobs/vasp_postprocess.sh):
 # vasp_crosscheck.py against the run's QoIs, and vasp_indices_summary.py (the indices on the FSI wall and the peaks
 # of the spectra). Both only need h5py, numpy, scipy and matplotlib, so they run in VaSP's environment
-# (docs/vasp-integration/vasp-env.md), serially. Runs under Slurm or with bash on a workstation, e.g.
+# (4778c49:docs/vasp-integration/vasp-env.md), serially. Runs under Slurm or with bash on a workstation, e.g.
 #
 #   sbatch --export=ALL,OUT=$HOME/aneurismFSI_vasp/vasp08_800k_qv_dt1e-3,RUN=$HOME/aneurismFSI/runs/vasp08_800k_qv_dt1e-3 \
 #       jobs/vasp_crosscheck.sh

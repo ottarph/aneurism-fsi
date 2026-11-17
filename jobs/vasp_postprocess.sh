@@ -1,6 +1,6 @@
 #!/bin/bash -l
 # Run VaSP v1.1's post-processing on a VaSP run folder written by jobs/vasp_export.sh, in the conda
-# environment of docs/vasp-integration/vasp-env.md. Runs under Slurm or with bash on a workstation, e.g.
+# environment of 4778c49:docs/vasp-integration/vasp-env.md. Runs under Slurm or with bash on a workstation, e.g.
 #
 #   sbatch --export=ALL,OUT=$HOME/aneurismFSI_vasp/aneurismFSI_final_mesh_600k jobs/vasp_postprocess.sh
 #   OUT=~/aneurismFSI_vasp/600k NP=8 bash jobs/vasp_postprocess.sh
@@ -50,7 +50,7 @@
 #
 # Time per step is logged. On a workstation with NP=8, for the 600k window t in [0.9, 1] (101 steps), all
 # steps took 70 min: hipass 39 min (serial), hemo 25 min, the rest 6 min; they wrote 21 GB, 12 GB of it
-# in StressStrain/. See docs/vasp-integration/results-600k-800k.md for 100k and 800k.
+# in StressStrain/. See 4778c49:docs/vasp-integration/results-600k-800k.md for 100k and 800k.
 #SBATCH -J vasp-post
 #SBATCH -p defq
 #SBATCH -N 1

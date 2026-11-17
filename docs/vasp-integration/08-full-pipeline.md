@@ -189,9 +189,10 @@ and `<name>_<scale>_dt<dt>`, with `qv` for VaSP's scale and `qg` for the generat
   - **800k at θ = 0.51** completed without the mode. 200k at dt = 1e-4 agrees with it within 1–6% on the
     cycle means, except wss_max (−27%), as at VaSP's scale.
   - **200k and 400k at θ = 0.51 failed** in the second cycle (t = 1.183 and 1.038), as 400k had at
-    θ = 0.501 (t = 1.036, and 1.040 with a stronger preconditioner). Each time Newton was converging, and
-    one FGMRES solve on a reused Jacobian hit its 200 iterations. The second-cycle failures are a
-    robustness problem of the linear solver at this flow, not the mode alone.
+    θ = 0.501 (t = 1.036, and 1.040 with a stronger preconditioner). At θ = 0.51, one FGMRES solve hit its
+    200 iterations, on a Jacobian freshly reassembled for that Newton iteration. The second-cycle failures
+    are not the mode alone. The later diagnosis (Addendum) finds a preconditioner failure on 200k and a
+    folded mesh-motion cell on 400k.
 - **Solid probes:** on X_1, 10–22 of the 50 return NaN, since they were placed on the imaged wall (item 29).
 
 ### Meshes
@@ -536,19 +537,32 @@ Cycle means against 800k at θ = 0.51, `qoi_compare.py`, dV shifted as above:
 - **The θ = 0.51 runs of 200k and 400k failed the same way,** with the mode damped:
   - **400k (1489893)** failed at t = 1.038, two steps after the θ = 0.501 run. The step began with a
     reused Jacobian. The first linear solve took 42 FGMRES iterations and brought the residual from 8.4e-2
-    to 3.0e-4, about ten times higher than at the steps before. The second solve hit 200.
+    to 3.0e-4, about ten times higher than at the steps before. The residual then grew, to 1.3e-2 in the
+    Newton log, so the Jacobian was reassembled, and the next solve, on that fresh Jacobian, hit 200.
   - **200k (1489892)** failed at t = 1.183, 0.23 s into the second cycle, a step the θ = 0.501 run and the damping test
     had passed. Up to then Newton took 4–5 iterations per step. At t = 1.183 the first two solves took 26
-    and 46 FGMRES iterations, the residual fell from 3.0e-3 to 4.7e-5 as at the steps before, and the
-    third solve, on the same reused Jacobian, hit 200.
+    and 46 FGMRES iterations, the residual fell from 3.0e-3 to 4.7e-5 as at the steps before, and then
+    only by a factor 0.28 (above γ = 0.2), so the Jacobian was reassembled. The third solve, on that fresh
+    Jacobian, hit 200.
   - FGMRES per solve: 9.5–10.8 in the mean and 52–54 at most over the first cycle on all three meshes;
     over the second cycle 17.7 on 200k (to the failure) and 14.4 on 800k, at most 60 on 800k.
-  - So the second-cycle failures at the generator's flow are a robustness problem of the linear solver:
-    an isolated solve whose preconditioner, built on a reused Jacobian, does not reach the tolerance in 200
-    iterations. With the mode damped, they come at different times on each mesh and node. The mode may
-    have made them more likely at θ = 0.501, but it is not their cause. Possible remedies (none tried):
-    reassembling the Jacobian and retrying a step whose linear solve fails, a larger FGMRES restart or
-    iteration limit, or `GAMMA_REASSEMBLE=None` for the qg main runs.
+  - So in both runs an isolated solve, with a preconditioner built on a fresh Jacobian, does not reach the
+    tolerance in 200 iterations. With the mode damped, the failures come at different times on each mesh
+    and node. The mode may have made them more likely at θ = 0.501, but it is not their cause. Since the
+    failing solves already had a fresh Jacobian, reassembling more often (`GAMMA_REASSEMBLE=None`) or
+    reassembling and retrying would not have helped. *(Corrected 2026-11-17: this section first said the
+    failing solves had a reused Jacobian. The Newton logs show they were reassembled.)*
+- **Addendum (2026-11-17): why the 200k and 400k qg runs fail.** The investigation after this sub-project
+  is on the branch `vasp/08-qg-diagnostics`, whose `diagnostics/qg/README.md` maps each script to its
+  eX3 jobs. In short:
+  - **200k** is a preconditioner failure. Restarting from the checkpoint and tolerating the failed solve
+    (`snes_max_linear_solve_fail`) gets it through the step.
+  - **400k** stalls at one fluid cell next to the FSI wall, where the P2 mesh-motion map folds
+    (det(I + ∇u) < 0). The 200k and 800k meshes have no folded cell, but their worst-distorted cells are
+    at the same spot.
+  - **The Jacobian omits the dependence of the fluid terms on u_f through the mesh motion.** This slows
+    Newton near convergence, but adding the term does not prevent the failures.
+  - **800k at dt = 1e-4** (θ = 0.5001, job 1494200) completed both cycles with no failures.
 - **The 800k qg restart** writes its VTX output from t = 0.2 to `<run>_from_t0.2000.bp`, next to `<run>.bp`,
   which holds 0–0.203. The QoI file continues across the restart, with no repeated time.
 - **The qg inflations** ran at dt = 0.0025 with `GAMMA_REASSEMBLE=None` (above, item 27).

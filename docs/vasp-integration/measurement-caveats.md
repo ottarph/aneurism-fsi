@@ -319,9 +319,9 @@ displacement from the mesh coordinates.
       not the discrete problem. The 400k run still failed with ILU(1), at t = 1.036 in early systole of the
       second cycle, and again with ASM(2) + ILU(1), at t = 1.040. At θ = 0.51 (item 28), with the mode
       damped, 400k failed at t = 1.038 and 200k at t = 1.183 (it had passed at θ = 0.501). In each case
-      Newton was converging normally, and FGMRES hit 200 in one solve on a reused Jacobian. So these
-      second-cycle failures are a robustness problem of the linear solver at this flow, not the mode
-      alone. See jobs/vasp08_submit.sh and the Outcome of 08.
+      FGMRES hit 200 in one solve, on a Jacobian freshly reassembled for that Newton iteration. So these
+      second-cycle failures are not the mode alone: 200k is a preconditioner failure, and 400k fails at a
+      folded mesh-motion cell. See jobs/vasp08_submit.sh, and the Outcome and Addendum of 08.
 28. **At the generator's flow, a numerical mode of about 125 Hz grows at dt = 1e-3.**
     - **VaSP:** the main runs of 08 use dt = 1e-3 at both flow scales, with θ = 0.501, as the 200k runs of
       07 did at VaSP's scale.

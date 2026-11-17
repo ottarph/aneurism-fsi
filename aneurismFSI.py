@@ -294,6 +294,7 @@ def solve(
     newton_log_path=None,
     vasp_log=True,
     vasp_log_every=1,
+    vasp_log_path=None,
     probe_points=None,
     solid_probe_points=None,
     inflow="parabolic",
@@ -339,11 +340,13 @@ def solve(
     and with ``newton_log_path``, every Newton iterate is recorded in that file by
     ``xfsi_solver.tools.newton_log.NewtonLog``.
 
-    With ``vasp_log``, the default, the run log has the lines that VaSP's ``vasp-log-plotter`` parses (see
+    With ``vasp_log``, the default, the run writes the lines that VaSP's ``vasp-log-plotter`` parses (see
     vasp_log.py): a parameter dict at start-up, a line per Newton iterate, and every ``vasp_log_every`` steps
     the flow statistics, the probe values, the interface pressure and the step time, with the definitions of
     VaSP's turtleFSI problems (see docs/vasp-integration/measurement-caveats.md). The plotter plots the
-    per-step lines against the steps that have them. The fluid probes ``probe_points`` (v and p) and the
+    per-step lines against the steps that have them. They go to stdout, among the other output, or with
+    ``vasp_log_path`` to that file alone, written anew (so give a restart a file of its own, as
+    jobs/aneurismFSI.sh does). The fluid probes ``probe_points`` (v and p) and the
     solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
     make_tagged_mesh.py found next to the VaSP mesh, if any.
 
@@ -1242,9 +1245,15 @@ def solve(
             parameters.update(
                 {"Q_mean": Q_mean, "P_mean": P_mean, "pressure_coefficients_path": pressure_coefficients_path}
             )
+        # The VaSP lines go to their own file, written on rank 0 only, or to stdout without vasp_log_path
+        vasp_log_file = None
         if comm.rank == 0:
-            print(format_parameters(parameters), flush=True)
-        solver.setMonitor(NewtonPrinter(comm))
+            if vasp_log_path is not None:
+                Path(vasp_log_path).parent.mkdir(parents=True, exist_ok=True)
+                vasp_log_file = open(vasp_log_path, "w")  # noqa: SIM115, closed at the end of solve()
+                print(f"VaSP log lines go to {vasp_log_path}", flush=True)
+            print(format_parameters(parameters), file=vasp_log_file, flush=True)
+        solver.setMonitor(NewtonPrinter(comm, file=vasp_log_file))
         inlet_flux_form = dolfinx.fem.form(ufl.dot(v, ufl.FacetNormal(mesh)) * ds(FacetTag.INLET))
         vasp_logger = VaspLog(
             v,
@@ -1257,6 +1266,7 @@ def solve(
             float(nu_f.value),
             probe_points=tag_info.probe_points if probe_points is None else probe_points,
             solid_probe_points=tag_info.solid_probe_points if solid_probe_points is None else solid_probe_points,
+            file=vasp_log_file,
         )
     vasp_log_time = 0.0
 
@@ -1414,6 +1424,8 @@ def solve(
 
     for writer in writers:
         writer.close()
+    if vasp_log and vasp_log_file is not None:
+        vasp_log_file.close()
 
     # Destroying the MUMPS factorization and the AMG hierarchies is collective, so destroy them on
     # all ranks here instead of leaving it to garbage collection, which can run at different points
@@ -1454,6 +1466,7 @@ def main():
     output_path_p = f"output/pv/{run_name}_p.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
+    vasp_log_path = f"output/qoi/{run_name}_vasp_log.txt"
     checkpoint_dir = f"output/checkpoints/{run_name}"
     # Only with --snapshot-times, since a new run clears the snapshots of an earlier one; a restart
     # needs the same times again to write the snapshots after its checkpoint
@@ -1477,6 +1490,7 @@ def main():
         output_path_p=output_path_p,
         qoi_path=qoi_path,
         newton_log_path=newton_log_path,
+        vasp_log_path=vasp_log_path,
         checkpoint_dir=checkpoint_dir,
         checkpoint_every=checkpoint_every,
         snapshot_dir=snapshot_dir,

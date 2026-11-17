@@ -3,7 +3,11 @@
 # SPDX-License-Identifier: MIT
 
 """Run-log lines in the format that VaSP's ``vasp-log-plotter`` parses (VaSP v1.1,
-``src/vasp/postprocessing/log_plotter.py``), so that it plots the job logs of aneurismFSI.py runs.
+``src/vasp/postprocessing/log_plotter.py``), so that it plots the logs of aneurismFSI.py runs.
+
+``NewtonPrinter`` and ``VaspLog`` print to ``file``, a text stream that is only written on rank 0, or to
+stdout when ``file`` is ``None``. aneurismFSI.solve writes them to a file of their own with
+``vasp_log_path``, which keeps them out of the job log; the plotter then reads that file.
 
 The plotter matches each line from its start, and plots every per-step series against the times of the
 ``Solved for timestep`` lines, so ``VaspLog.print_step`` prints all the per-step lines together. It reads
@@ -77,10 +81,12 @@ class NewtonPrinter:
     """A SNES monitor that prints turtleFSI's Newton lines on rank 0: line k holds the residual norm of the
     iterate k, which SNES passes to its monitors, and the norm of the Newton update from it, which SNES holds
     when it calls the monitor at the iterate k + 1. So the line of the last iterate, whose update is never
-    computed, is not printed, as in turtleFSI. The tolerances are those of the SNES."""
+    computed, is not printed, as in turtleFSI. The tolerances are those of the SNES. The lines go to ``file``,
+    or to stdout if it is ``None``."""
 
-    def __init__(self, comm):
+    def __init__(self, comm, file=None):
         self.comm = comm
+        self.file = file
         self.residual = None
 
     def __call__(self, snes, it, fnorm):
@@ -91,6 +97,7 @@ class NewtonPrinter:
                 print(
                     f"Newton iteration {it - 1}: r (atol) = {self.residual:.6e} (tol = {atol:.3e}), "
                     f"r (rel) = {increment:.6e} (tol = {rtol:.3e})",
+                    file=self.file,
                     flush=True,
                 )
         self.residual = fnorm
@@ -177,13 +184,16 @@ class VaspLog:
     ``v`` is the velocity and ``u`` the displacement on the parent mesh, ``p`` the pressure on the fluid
     mesh and ``u_s`` the solid displacement on the solid mesh. ``inlet_flux`` is a form of the integral of
     v . n over the inlet, ``inlet_area`` its area, and ``probe_points`` and ``solid_probe_points`` arrays of
-    points, or ``None``. ``u`` must hold the current displacement when ``print_step`` is called. Collective.
+    points, or ``None``. ``u`` must hold the current displacement when ``print_step`` is called. The lines go
+    to ``file``, or to stdout if it is ``None``; the warning about probes outside the mesh always goes to
+    stdout. Collective.
     """
 
     def __init__(self, v, p, u, u_s, inlet_flux, inlet_area, dt, nu, probe_points=None,
-                 solid_probe_points=None):
+                 solid_probe_points=None, file=None):
         mesh = v.function_space.mesh
         self.comm = mesh.comm
+        self.file = file
         tdim = mesh.topology.dim
         self.v, self.p, self.u_s = v, p, u_s
         self.inlet_flux = inlet_flux
@@ -245,4 +255,4 @@ class VaspLog:
             f"ramp_factor = {ramp_factor:.6e} m^3/s",
             f"Solved for timestep {step}, t = {t:.6f} in {step_time:.4f} s",
         ]
-        print("\n".join(lines), flush=True)
+        print("\n".join(lines), file=self.file, flush=True)

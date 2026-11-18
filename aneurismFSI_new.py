@@ -661,7 +661,19 @@ def solve(
         solid_material=solid_material,
         mooney_rivlin_3=mooney_rivlin_3_constants,
     )
-    residual = forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
+    # The residual of FSIForms.build_residual without its factor dt on the momentum equation: the residual of
+    # aneurismFSI.py before upstream's forms module, so that snes_atol, ksp_atol and the Newton log keep their
+    # meaning and the QoIs of earlier runs stay comparable. With the factor, the default snes_atol of 1e-7 would
+    # hold the momentum residual to 1e-7 / dt, 1e-3 at dt = 1e-4; how far that moves the QoIs was measured only
+    # on FSI2 (2D). Every term added below is a momentum term, on the same scale.
+    u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
+    residual = forms.A_T(v, v_old, u_f, u_f_old)
+    residual += forms.A_I(v, u_f)
+    residual += forms.A_P(p, u_f)
+    residual += theta * forms.A_E_fluid(v, u_f)
+    residual += (1.0 - theta) * forms.A_E_fluid(v_old, u_f_old)
+    residual += theta * forms.A_E_solid(u_s_condensed)
+    residual += (1.0 - theta) * forms.A_E_solid(u_s_old)
 
     # Pressure load driving solid
     residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
@@ -1178,9 +1190,7 @@ def solve(
             J_fluid_per_step.append(J_fluid)
             if solid_material == "mooney_rivlin_3":
                 (J_s_min, J_s_max), (J_f_min, J_f_max) = J_solid, J_fluid
-                PETSc.Sys.Print(
-                    f"  J: solid [{J_s_min:.6f}, {J_s_max:.6f}], fluid mesh [{J_f_min:.6f}, {J_f_max:.6f}]"
-                )
+                PETSc.Sys.Print(f"  J: solid [{J_s_min:.6f}, {J_s_max:.6f}], fluid mesh [{J_f_min:.6f}, {J_f_max:.6f}]")
             if J_solid[0] <= 0.0 or J_fluid[0] <= 0.0:
                 # A solid with det(F) <= 0 has passed through itself, and a fluid mesh with det(F) <= 0 has
                 # inverted cells, on which the ALE terms change sign without failing. Close the output so it

@@ -25,7 +25,8 @@ so the topology, the tags and the vertex order stay those of the imaged mesh:
 also gives the error of X_k, the residual X_k + u_k - x of the fixed point, which the update prints over
 the FSI wall of the imaged mesh, relative to max |u_0| (``--first``, the export of the inflation of the
 imaged mesh, default: max |u_k| itself), with the change of the FSI facets of X_k + 1 from those of the
-imaged mesh (measurement-caveats.md, item 21). jobs/predeform_iterate.sh runs the whole loop.
+imaged mesh (4778c49:docs/vasp-integration/measurement-caveats.md, item 21). jobs/predeform_iterate.sh runs the
+whole loop.
 """
 
 import argparse

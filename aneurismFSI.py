@@ -343,7 +343,7 @@ def solve(
     With ``vasp_log``, the default, the run writes the lines that VaSP's ``vasp-log-plotter`` parses (see
     vasp_log.py): a parameter dict at start-up, a line per Newton iterate, and every ``vasp_log_every`` steps
     the flow statistics, the probe values, the interface pressure and the step time, with the definitions of
-    VaSP's turtleFSI problems (see docs/vasp-integration/measurement-caveats.md). The plotter plots the
+    VaSP's turtleFSI problems (see 4778c49:docs/vasp-integration/measurement-caveats.md). The plotter plots the
     per-step lines against the steps that have them. They go to stdout, among the other output, or with
     ``vasp_log_path`` to that file alone, written anew (so give a restart a file of its own, as
     jobs/aneurismFSI.sh does). The fluid probes ``probe_points`` (v and p) and the

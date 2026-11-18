@@ -20,7 +20,7 @@ the real part has the time mean 1, and VaSP scales it by a mean value:
 - **Interface pressure:** P(t) = P_mean |s(t)|, with P_mean = 11200 Pa. VaSP takes the modulus of the
   complex sum, not its real part. With ``FC_Pressure`` the modulus is up to 0.062 P_mean (5.2 mmHg) above
   the real part within a cycle, and has the time mean 1.011 P_mean. This follows VaSP; see
-  docs/vasp-integration/measurement-caveats.md.
+  4778c49:docs/vasp-integration/measurement-caveats.md.
 
 **Ramps.** VaSP multiplies the inflow by 1/2 - cos(pi t / 0.25) / 2 for t < 0.25 s, and the pressure by the
 same ramp over [0, 0.2] s. Its pre-deformation (``predeform.py``) has the same ramps over [0, 0.2] s for a steady
@@ -42,7 +42,8 @@ points with r > R get the continuation of the profile, which is negative for the
 
 VaSP passes the dynamic viscosity mu_f = 3.5e-3 Pa s where the profile needs the kinematic one, so its
 Womersley numbers are those of a 1000 times more viscous fluid. ``womersley_nu`` defaults to VaSP's value in
-aneurismFSI.solve, for the comparison, and that is logged in measurement-caveats.md as well.
+aneurismFSI.solve, for the comparison, and that is logged in 4778c49:docs/vasp-integration/measurement-caveats.md
+as well.
 """
 
 from pathlib import Path

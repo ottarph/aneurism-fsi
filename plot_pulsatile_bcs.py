@@ -1,6 +1,6 @@
 """One cycle of the pulsatile boundary data of VaSP's aneurysm problem, as pulsatile_bcs.py computes them:
 
-    python docs/vasp-integration/figures/plot_pulsatile_bcs.py <VaSP>/src/vasp/simulations <output.png>
+    python plot_pulsatile_bcs.py <VaSP>/src/vasp/simulations <output.png>
 """
 
 import sys
@@ -9,7 +9,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pulsatile_bcs import WomersleyProfile, cosine_ramp, fourier_series, read_fourier_coefficients  # noqa: E402
 
 source, output = Path(sys.argv[1]), sys.argv[2]

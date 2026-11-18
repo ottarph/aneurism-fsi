@@ -40,7 +40,7 @@ The quantities are those that VaSP's turtleFSI problems print (``simulation_comm
   the fluid mesh motion and the solid displacement.
 - ``ramp_factor``: the dimensionless ramp of the interface pressure, with VaSP's label ``m^3/s``.
 
-docs/vasp-integration/measurement-caveats.md lists where these measure something other than their label.
+4778c49:docs/vasp-integration/measurement-caveats.md lists where these measure something other than their label.
 """
 
 import dolfinx

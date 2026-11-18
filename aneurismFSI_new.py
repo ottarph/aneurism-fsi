@@ -16,18 +16,14 @@ import ufl
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
-
 from xfsi_solver.fsi.forms import FSIForms
 from xfsi_solver.mesh_motion import (
     biharmonic_c0ip_mesh_motion,
     default_mesh_motion_solver_options,
     harmonic_mesh_motion,
 )
-from xfsi_solver.petsc_options.fsi3d import (
-    DEFAULT_DIRECT_SOLVER_OPTIONS,
-    DEFAULT_ITERATIVE_SOLVER_OPTIONS,
-    MUMPS_ON_SOLID,
-)
+from xfsi_solver.petsc_options import fsi3d
+from xfsi_solver.petsc_options.fsi3d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
@@ -41,7 +37,25 @@ from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 from xfsi_solver.tools.vtkhdf import VTKHDFWriter
 
 from aneurysm_qoi import ANEURYSM_QOI_HEADER, ANEURYSM_QOI_LABELS, aneurysm_qois, append_row
-from boundary_tags import CellTag, FacetTag
+from boundary_tags import SPHERE_CENTER, SPHERE_RADIUS, CellTag, FacetTag
+
+# Jacobi on v_r, the velocity dofs on the solid cells away from the aneurysm sphere, in MUMPS_ON_SOLID below.
+# Outside the sphere, the wall is clamped on both faces, by RIGID on the outer surface and NO_SLIP on the
+# interface, so only the dofs inside the wall, at most a few cells from a clamped face, are free. Their block
+# has no soft modes and needs no coarse grid, nor an exact solve.
+DEFAULT_V_R_OPTIONS = {
+    "ksp_type": "preonly",
+    "pc_type": "jacobi",
+}
+# MUMPS_ON_SOLID of xfsi_solver.petsc_options.fsi3d, the Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS
+# with the velocity block split again, multiplicatively, here into three: the solid dofs (with the
+# interface) near the aneurysm sphere, s, solved exactly by MUMPS LU, the other solid dofs, r, by
+# DEFAULT_V_R_OPTIONS, and the fluid dofs, f, by block Jacobi with ILU(0), as upstream. The solid rows near
+# the sphere are dominated by the stiffness of the free wall, where the SOR smoothing of GAMG, which is
+# Jacobi between ranks, depends on the partition; an exact solve does not. The fluid rows are dominated by
+# the mass. Needs requires_v_sub_IS=True in solve, which sets the inner ISes; mumps_sphere_margin there sets
+# how far past the sphere the exact solve reaches.
+MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
 
 
 def solve(
@@ -84,6 +98,7 @@ def solve(
     mesh_motion_max_quadrature_degree=8,
     det_F_lattice_degree=4,
     requires_v_sub_IS=False,
+    mumps_sphere_margin=1.0e-3,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -102,10 +117,12 @@ def solve(
     ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The (v, p) solve is set by ``solver_options``:
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
-    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells,
-    by MUMPS LU, and the fluid dofs, by block Jacobi with ILU(0). The mesh at ``mesh_path`` is the XDMF file
-    from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those of
-    ``threeDfsi_simplified.solve``.
+    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
+    within ``mumps_sphere_margin`` (in metres) of the aneurysm sphere of boundary_tags.py, by MUMPS LU, the
+    dofs on the other solid cells, by Jacobi, and the fluid dofs, by block Jacobi with ILU(0). With the
+    default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
+    the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py. The other arguments are those
+    of ``threeDfsi_simplified.solve``.
 
     As in threeDfsi_simplified, with ``predict_displacements=True``, the default, the displacements are
     predicted from the velocity of the previous step, u_s = u_s_old + dt * v_old and the same on the FSI
@@ -522,17 +539,31 @@ def solve(
                 opts[key] = value
         opts.prefixPop()
 
-        # The solid (with the interface) and fluid dofs of v, in the numbering of the v block, which the
-        # outer fieldsplit takes from the nest as is: V's own global numbering, not the nest's.
+        # The solid dofs (with the interface) within mumps_sphere_margin of the aneurysm sphere, the other
+        # solid dofs and the fluid dofs of v, in the numbering of the v block, which the outer fieldsplit
+        # takes from the nest as is: V's own global numbering, not the nest's. The nodes are split by
+        # their own distance to the sphere center; any split gives a valid preconditioner.
         bs = V.dofmap.index_map_bs
         num_owned_nodes = V.dofmap.index_map.size_local
         solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
-        in_solid = np.zeros(bs * num_owned_nodes, dtype=bool)
-        in_solid[(bs * solid_nodes[:, None] + np.arange(bs)).ravel()] = True
+        node_distance = np.linalg.norm(
+            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(SPHERE_CENTER), axis=1
+        )
+        near_sphere = node_distance <= SPHERE_RADIUS + mumps_sphere_margin
+        solid_split = np.full(num_owned_nodes, "f")
+        solid_split[solid_nodes] = np.where(near_sphere[solid_nodes], "s", "r")
+        split_of_dof = np.repeat(solid_split, bs)
         offset = bs * V.dofmap.index_map.local_range[0]
-        is_v_s = PETSc.IS().createGeneral((offset + np.flatnonzero(in_solid)).astype(PETSc.IntType), comm=comm)
-        is_v_f = PETSc.IS().createGeneral((offset + np.flatnonzero(~in_solid)).astype(PETSc.IntType), comm=comm)
+        is_v_s, is_v_r, is_v_f = (
+            PETSc.IS().createGeneral((offset + np.flatnonzero(split_of_dof == name)).astype(PETSc.IntType), comm=comm)
+            for name in ("s", "r", "f")
+        )
+        if requires_v_sub_IS:
+            PETSc.Sys.Print(
+                f"Velocity split: {is_v_s.getSize()} solid dofs within {mumps_sphere_margin * 1e3:g} mm of the "
+                f"sphere (MUMPS), {is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
+            )
         # With GAMG on v_f (DEFAULT_V_OPTIONS), GAMG aggregates per node, with the translations as
         # near-nullspace.
         is_v_f.setBlockSize(bs)
@@ -560,7 +591,11 @@ def solve(
                 f"      {smoothing_description('fieldsplit_v_0_')}"
             )
         else:
-            s_prefix, f_prefix = "fieldsplit_v_0_fieldsplit_s_", "fieldsplit_v_0_fieldsplit_f_"
+            s_prefix, r_prefix, f_prefix = (
+                "fieldsplit_v_0_fieldsplit_s_",
+                "fieldsplit_v_0_fieldsplit_r_",
+                "fieldsplit_v_0_fieldsplit_f_",
+            )
             if options[f_prefix + "pc_type"] == "gamg":
                 f_description = (
                     f"one V-cycle of GAMG\n      (translations as near-nullspace), {smoothing_description(f_prefix)}"
@@ -572,8 +607,11 @@ def solve(
                 f_description = f"{f_pc_name} with {options[f_prefix + 'sub_pc_type'].upper()} on each rank"
             v_pc_description = (
                 f"a {options['fieldsplit_v_0_pc_fieldsplit_type']} fieldsplit of A into the velocity dofs on\n"
-                f"      solid cells (with the interface), by {options[s_prefix + 'pc_factor_mat_solver_type'].upper()} "
-                f"{options[s_prefix + 'pc_type'].upper()}, and the fluid dofs, by {f_description}"
+                f"      solid cells (with the interface) within {mumps_sphere_margin * 1e3:g} mm of the aneurysm "
+                f"sphere, by {options[s_prefix + 'pc_factor_mat_solver_type'].upper()} "
+                f"{options[s_prefix + 'pc_type'].upper()},\n"
+                f"      the other solid dofs, by {options[r_prefix + 'pc_type']}, "
+                f"and the fluid dofs, by {f_description}"
             )
         p_pc_description = options["fieldsplit_p_1_pc_type"]
         if p_pc_description == "hypre":
@@ -631,7 +669,7 @@ def solve(
             ksp.setOperators(J, P)
             ksp.getPC().setUp()
             ksp_v, _ = ksp.getPC().getFieldSplitSubKSP()
-            ksp_v.getPC().setFieldSplitIS(("s", is_v_s), ("f", is_v_f))
+            ksp_v.getPC().setFieldSplitIS(("s", is_v_s), ("r", is_v_r), ("f", is_v_f))
             jacobian_state["inner_split_set"] = True
 
     solver.setJacobian(wrapped_jacobian, J_mat, P_mat)

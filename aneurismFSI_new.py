@@ -4,6 +4,7 @@
 #
 # Building from threeDfsi_simplified.py, see that file for provenance.
 
+import contextlib
 import sys
 import warnings
 from timeit import default_timer as timer
@@ -74,6 +75,34 @@ DEFAULT_V_R_OPTIONS = {
 # took 1 or 2 more FGMRES iterations in the first solve of each step, where the free wall meets the clamped
 # one.
 MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
+
+
+@contextlib.contextmanager
+def log_stage(stage: PETSc.Log.Stage):
+    """Log the PETSc events in the block under ``stage`` in -log_view. Stages nest: an inner stage takes the
+    time of its block from the outer one."""
+    stage.push()
+    try:
+        yield
+    finally:
+        stage.pop()
+
+
+def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
+    """Print min, mean and max over the ranks of each count of owned entities, with max/mean and the rank of
+    the max. A rank with max/mean well above 1 makes the others wait at the next collective operation."""
+    gathered = comm.gather(counts, root=0)
+    if comm.rank != 0:
+        return
+    lines = ["Partition over the ranks (min / mean / max, max/mean, rank of the max):"]
+    for name in counts:
+        values = np.array([c[name] for c in gathered])
+        mean = values.mean()
+        lines.append(
+            f"  {name}: {values.min()} / {mean:.0f} / {values.max()}, "
+            f"{values.max() / mean if mean > 0 else np.nan:.2f}, rank {values.argmax()}"
+        )
+    print("\n".join(lines), flush=True)
 
 
 def solve(
@@ -695,6 +724,24 @@ def solve(
         # near-nullspace.
         is_v_f.setBlockSize(bs)
 
+    # The mesh is partitioned by the number of cells, but a solid cell costs more to assemble than a fluid
+    # cell, the residual runs the Jacobian kernels again on the cells with a Dirichlet dof of v (in the lifting
+    # of dolfinx's assemble_residual), and only the ranks with dofs in the MUMPS block factorize and solve it.
+    is_v_bc_dof = np.zeros(V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts, dtype=bool)
+    is_v_bc_dof[noslip_bc_dofs] = True
+    is_v_bc_dof[inflow_bc_dofs] = True
+    num_owned_cells = mesh.topology.index_map(mesh.topology.dim).size_local
+    rank_counts = {
+        "fluid cells": int(np.sum(owned_cell_tag_values == CellTag.FLUID)),
+        "solid cells": int(np.sum(owned_cell_tag_values == CellTag.SOLID)),
+        "cells with a Dirichlet dof of v": int(np.sum(is_v_bc_dof[V.dofmap.list[:num_owned_cells]].any(axis=1))),
+        "v dofs": V.dofmap.index_map.size_local * V.dofmap.index_map_bs,
+        "p dofs": P.dofmap.index_map.size_local,
+    }
+    if use_fieldsplit and requires_v_sub_IS:
+        rank_counts["v dofs in the MUMPS block"] = is_v_s.getLocalSize()
+    print_rank_balance(comm, rank_counts)
+
     # The linear solve for the end-of-run summary, built here so that options without the keys it
     # reads fail before the time loop, not after it
     options = solver_options
@@ -770,6 +817,23 @@ def solve(
     solver = problem.solver
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
+    # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
+    # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
+    # ranks waiting there for the slowest one, so it locates the load imbalance. The time step stage holds
+    # SNESSolve; the residual, Jacobian and mesh motion stages are nested in it and take their own time from
+    # it, so what is left in it is the linear solve (KSPSolve, with the PCSetUp of a new Jacobian) and the
+    # Newton update. The mesh motion runs in the post-solve hook of the KSP, so KSPSolve includes it.
+    stages = {
+        name: PETSc.Log.Stage(name) for name in ("Time step solve", "Residual", "Jacobian", "Mesh motion", "Output")
+    }
+    residual_vec, (fem_residual, res_args, res_kargs) = solver.getFunction()
+
+    def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+        with log_stage(stages["Residual"]):
+            fem_residual(snes, x, b, *res_args, **res_kargs)
+
+    solver.setFunction(staged_residual, residual_vec)
+
     # State of the Jacobian reuse in wrapped_jacobian_approximate. previous_norm is the
     # residual norm at the previous Newton iterate of the current time step.
     jacobian_state = {
@@ -790,13 +854,15 @@ def solve(
         reuse = gamma_reassemble is not None and jacobian_state["assembled"]
         if reuse and (previous_norm is None or norm <= gamma_reassemble * previous_norm):
             return
-        fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
+        with log_stage(stages["Jacobian"]):
+            fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
         if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
+            # Once, in the time step solve stage, where the PCSetUp of later Jacobians runs too.
             ksp = snes.getKSP()
             ksp.setOperators(J, P)
             ksp.getPC().setUp()
@@ -873,16 +939,17 @@ def solve(
     def update_displacements() -> None:
         """Set u_s and the interface values of u_f from v by the kinematic relation, node by node, and u_f
         by the mesh motion."""
-        # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
-        # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
-        u_s.x.array[:] = u_s_old.x.array + dt_val * (
-            theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
-        )
-        u_s_bc.set(u_s.x.array)
-        u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
-            theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
-        )
-        mesh_motion.solve()
+        with log_stage(stages["Mesh motion"]):
+            # u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old), at the owned and ghost dofs. The
+            # Dirichlet values hold already, since v and v_old vanish there, and are set again exactly.
+            u_s.x.array[:] = u_s_old.x.array + dt_val * (
+                theta_val * v.x.array[v_dof_of_u_s] + (1.0 - theta_val) * v_old.x.array[v_dof_of_u_s]
+            )
+            u_s_bc.set(u_s.x.array)
+            u_f_bc_func.x.array[interface_u_f] = u_f_old.x.array[interface_u_f] + dt_val * (
+                theta_val * v.x.array[interface_v] + (1.0 - theta_val) * v_old.x.array[interface_v]
+            )
+            mesh_motion.solve()
 
     def post_velocity_solve_update(ksp: PETSc.KSP, b: PETSc.Vec, x: PETSc.Vec) -> None:
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
@@ -1016,7 +1083,8 @@ def solve(
         if newton_log_path is not None:
             newton_log.start_step(t)
         num_assemblies_before = jacobian_state["num_assemblies"]
-        problem.solve()
+        with log_stage(stages["Time step solve"]):
+            problem.solve()
         step_newton_iterations = solver.getIterationNumber()
         step_linear_iterations = solver.getLinearSolveIterations()
         num_newton_iterations += step_newton_iterations
@@ -1046,35 +1114,39 @@ def solve(
             )
             if step == window_start_step:
                 u_s_window_start = u_s.x.array.copy()
-        if vasp_log and step % vasp_log_every == 0:
-            vasp_log_start = timer()
-            displacement.gather()  # u, for the minimum Jacobian
-            vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
-            vasp_log_time += timer() - vasp_log_start
-        J_solid, J_fluid = write_output(t, step)
-        J_solid_per_step.append(J_solid)
-        J_fluid_per_step.append(J_fluid)
-        if solid_material == "mooney_rivlin_3":
-            (J_s_min, J_s_max), (J_f_min, J_f_max) = J_solid, J_fluid
-            PETSc.Sys.Print(f"  J: solid [{J_s_min:.6f}, {J_s_max:.6f}], fluid mesh [{J_f_min:.6f}, {J_f_max:.6f}]")
-        if J_solid[0] <= 0.0 or J_fluid[0] <= 0.0:
-            # A solid with det(F) <= 0 has passed through itself, and a fluid mesh with det(F) <= 0 has inverted
-            # cells, on which the ALE terms change sign without failing. Close the output so it stays readable.
-            for writer in writers:
-                writer.close()
-            raise RuntimeError(
-                f"At t = {t:.4f}, the smallest det(F) is not positive: {J_solid[0]:g} in the solid, "
-                f"{J_fluid[0]:g} on the fluid mesh"
-            )
+        with log_stage(stages["Output"]):
+            if vasp_log and step % vasp_log_every == 0:
+                vasp_log_start = timer()
+                displacement.gather()  # u, for the minimum Jacobian
+                vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
+                vasp_log_time += timer() - vasp_log_start
+            J_solid, J_fluid = write_output(t, step)
+            J_solid_per_step.append(J_solid)
+            J_fluid_per_step.append(J_fluid)
+            if solid_material == "mooney_rivlin_3":
+                (J_s_min, J_s_max), (J_f_min, J_f_max) = J_solid, J_fluid
+                PETSc.Sys.Print(
+                    f"  J: solid [{J_s_min:.6f}, {J_s_max:.6f}], fluid mesh [{J_f_min:.6f}, {J_f_max:.6f}]"
+                )
+            if J_solid[0] <= 0.0 or J_fluid[0] <= 0.0:
+                # A solid with det(F) <= 0 has passed through itself, and a fluid mesh with det(F) <= 0 has
+                # inverted cells, on which the ALE terms change sign without failing. Close the output so it
+                # stays readable.
+                for writer in writers:
+                    writer.close()
+                raise RuntimeError(
+                    f"At t = {t:.4f}, the smallest det(F) is not positive: {J_solid[0]:g} in the solid, "
+                    f"{J_fluid[0]:g} on the fluid mesh"
+                )
 
-        restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
-        if snapshots.due(step) or restart_checkpoint_due:
-            displacement.gather()
-        # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
-        if snapshots.due(step):
-            snapshots.write(checkpoint_fields, t, step, dt_val, t0)
-        if restart_checkpoint_due:
-            checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
+            restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
+            if snapshots.due(step) or restart_checkpoint_due:
+                displacement.gather()
+            # The snapshot goes first, so that every snapshot up to the step of a restart checkpoint is complete
+            if snapshots.due(step):
+                snapshots.write(checkpoint_fields, t, step, dt_val, t0)
+            if restart_checkpoint_due:
+                checkpointer.write(checkpoint_fields, t, step, dt_val, t0)
 
     end = timer()
     if log_steady_state:

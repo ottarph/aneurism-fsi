@@ -15,25 +15,28 @@ import dolfinx.fem.forms
 import dolfinx.fem.petsc
 import numpy as np
 import ufl
-from dolfinx.fem.bcs import bcs_by_block
-from dolfinx.fem.forms import extract_function_spaces
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
+from xfsi_solver.fsi.forms import FSIForms
 from xfsi_solver.mesh_motion import (
     biharmonic_c0ip_mesh_motion,
     default_mesh_motion_solver_options,
     harmonic_mesh_motion,
 )
+from xfsi_solver.petsc_options import fsi3d
+from xfsi_solver.petsc_options.fsi3d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.scripts.plot_qois import plot_run_qois
+from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
-from xfsi_solver.tools.parameters import lame_lambda, theta_value
-from xfsi_solver.tools.qoi import init_qoi_file
+from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
+from xfsi_solver.tools.qoi import DET_F_COLUMNS, deformation_jacobian_range, init_qoi_file
 from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
+from xfsi_solver.tools.vtkhdf import VTKHDFWriter
 
 from aneurysm_qoi import (
     ANEURYSM_QOI_HEADER,
@@ -47,151 +50,32 @@ from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
-DEFAULT_SOLVER_OPTIONS = {
-    # SNES options
-    "snes_linesearch_type": "none",
-    "snes_max_it": 20,
-    "snes_atol": 1.0e-7,
-    "snes_rtol": 1.0e-12,
-    "snes_stol": 0.0,
-    # Turn off errors, catch manually instead.
-    "snes_error_if_not_converged": False,
-    "ksp_error_if_not_converged": False,
-    # Print to console.
-    # "snes_monitor": None,
-    "snes_converged_reason": None,
-}
-DEFAULT_DIRECT_SOLVER_OPTIONS = DEFAULT_SOLVER_OPTIONS | {
-    # KSP options
-    "ksp_type": "preonly",
-    "pc_type": "lu",
-    "pc_factor_mat_solver_type": "mumps",
-    "mat_mumps_cntl_1": 1e-4,
-}
-DEFAULT_V_OPTIONS = {
-    # One GAMG V-cycle on v, with the near-nullspace and block size attached to is_v.
-    "ksp_type": "preonly",
-    "pc_type": "gamg",
-    "pc_gamg_threshold": 0.01,
-    "pc_gamg_reuse_interpolation": True,
-    # GAMG smoothing with three steps of under-relaxed SOR per level. In parallel, PETSc's SOR is
-    # Gauss-Seidel within each rank and Jacobi between ranks, which can diverge where the coupling
-    # across a rank boundary is strong, such as in the thin, stiff beam: with omega = 1, GAMG
-    # diverged for some partitions of the 3d mesh in threeDfsi_c0ip. There, on the fine mesh with
-    # 64 ranks, three steps took a third fewer FGMRES iterations than PETSc's two, and omega = 0.4
-    # fewer than 0.3, 0.5 and 0.6 (notes/fsi3d/implementation-log.md).
-    "mg_levels_ksp_type": "richardson",
-    "mg_levels_ksp_max_it": 3,
-    "mg_levels_pc_type": "sor",
-    "mg_levels_pc_sor_omega": 0.4,
-    # "ksp_converged_reason": None,
-}
-DEFAULT_P_OPTIONS = {
-    # One BoomerAMG V-cycle on \hat S.
-    "ksp_type": "preonly",
-    "pc_type": "hypre",
-    "pc_hypre_type": "boomeramg",
-    # hypre's recommendation for 3d problems; its default, 0.25, suits 2d.
-    "pc_hypre_boomeramg_strong_threshold": 0.5,
-    # "ksp_converged_reason": None,
-}
-# The K_c options of threeDfsi_c0ip, with a BoomerAMG strong threshold of 0.5.
-DEFAULT_ITERATIVE_SOLVER_OPTIONS = (
-    DEFAULT_SOLVER_OPTIONS
-    | {
-        "ksp_converged_reason": None,
-        # "ksp_monitor": None,
-        "ksp_type": "fgmres",
-        # On the medium mesh, rtol 1e-4 kept the Newton iterations of 1e-5 with a fifth fewer FGMRES
-        # iterations (notes/fsi3d/implementation-log.md).
-        "ksp_rtol": 1e-4,
-        "ksp_atol": 1e-8,
-        "ksp_max_it": 200,
-        #
-        "pc_type": "fieldsplit",
-        "pc_fieldsplit_type": "schur",
-        "pc_fieldsplit_schur_fact_type": "upper",
-        # The pressure Schur complement S = -B A^{-1} G is dense and only applied as an operator, so it
-        # is preconditioned by the sparse approximation \hat S = -B diag(A)^{-1} G. The pressure term
-        # gives G = -B^T (up to quadrature, by the Piola identity), so \hat S = B diag(A)^{-1} B^T is a
-        # divergence of a gradient: close to a pressure Laplacian, scaled by about dt / rho_f, since the
-        # inertia term rho_f / dt dominates diag(A) at small time steps.
-        "pc_fieldsplit_schur_precondition": "selfp",
-    }
-    | {f"fieldsplit_v_0_{k}": v for k, v in DEFAULT_V_OPTIONS.items()}
-    | {f"fieldsplit_p_1_{k}": v for k, v in DEFAULT_P_OPTIONS.items()}
-)
-# The velocity block of MUMPS_ON_SOLID, split into the dofs on solid cells (with the interface) near the
-# aneurysm sphere, s, the dofs on the other solid cells, r, and the fluid dofs, f.
-DEFAULT_V_S_OPTIONS = {
-    # MUMPS LU on v_s.
-    "ksp_type": "preonly",
-    "pc_type": "lu",
-    "pc_factor_mat_solver_type": "mumps",
-}
-# Block Jacobi on v_r, one block per rank, with ILU(0) on each block. Outside the sphere, the wall is
-# clamped on both faces, by RIGID on the outer surface and NO_SLIP on the interface, so only the dofs
-# inside the wall, at most a few cells from a clamped face, are free, and they couple to no dofs but
-# those of v_s (p lives on the fluid only). Their block has no soft modes and needs no coarse grid, but
-# one sweep of pointwise Jacobi, which leaves out the coupling of the three components of a node
-# (nu_s = 0.45), was too weak: at a margin of 1 mm it took about 45% more FGMRES iterations than MUMPS on
-# all of the solid. With ILU(0), or SOR, every solve took as many iterations as with MUMPS on all of the
-# solid, in 10% (100k) and 13% (200k) less time per step, on 16 ranks of eX3's rome16q, in 10 steps from
-# the t = 1 checkpoints (jobs/margin_test.sh). A separate MUMPS LU on v_r took as long as MUMPS on all of
-# the solid.
+# Block Jacobi on v_r, the velocity dofs on the solid cells away from the aneurysm sphere, in MUMPS_ON_SOLID
+# below, one block per rank, with ILU(0) on each block. Outside the sphere, the wall is clamped on both faces,
+# by RIGID on the outer surface and NO_SLIP on the interface, so only the dofs inside the wall, at most a few
+# cells from a clamped face, are free, and they couple to no dofs but those of v_s (p lives on the fluid
+# only). Their block has no soft modes and needs no coarse grid, but one sweep of pointwise Jacobi, which
+# leaves out the coupling of the three components of a node (nu_s = 0.45), was too weak: at a margin of 1 mm
+# it took about 45% more FGMRES iterations than MUMPS on all of the solid. With ILU(0), or SOR, every solve
+# took as many iterations as with MUMPS on all of the solid, in 10% (100k) and 13% (200k) less time per step,
+# on 16 ranks of eX3's rome16q, in 10 steps from the t = 1 checkpoints (jobs/margin_test.sh). A separate
+# MUMPS LU on v_r took as long as MUMPS on all of the solid.
 DEFAULT_V_R_OPTIONS = {
     "ksp_type": "preonly",
     "pc_type": "bjacobi",
     "sub_pc_type": "ilu",
 }
-# Block Jacobi on v_f, one block per rank, with ILU(0) on each block. The fluid rows are dominated by
-# the mass, rho_f / dt M, and couple only neighbouring dofs, so they need no coarse grid: on the medium
-# and the fine mesh with dt = 0.004, block Jacobi took twice the FGMRES iterations of one GAMG V-cycle
-# (DEFAULT_V_OPTIONS, with the block size attached to is_v_f), but 17% and 22% less time per step
-# (notes/fsi3d/implementation-log.md). Where the viscous term, nu dt / h^2, or the convection, U dt / h,
-# outgrows the mass, at larger dt or on finer meshes, use DEFAULT_V_OPTIONS here instead.
-DEFAULT_V_F_OPTIONS = {
-    "ksp_type": "preonly",
-    "pc_type": "bjacobi",
-    "sub_pc_type": "ilu",
-}
-# The Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS, with the velocity block split again,
-# multiplicatively, into the solid dofs near the aneurysm sphere, solved exactly, and the other solid
-# dofs and the fluid dofs, each by block Jacobi with ILU(0). The solid rows near the sphere are
-# dominated by the stiffness of the free wall, where the SOR smoothing of GAMG, which is Jacobi between
-# ranks, depends on the partition; an exact solve does not. The fluid rows are dominated by the mass.
-# Needs requires_v_sub_IS=True in solve, which sets the inner ISes; mumps_sphere_margin there sets how
-# far past the sphere the exact solve reaches. With ILU(0) on v_r, 0.5 mm did as well as the default of
-# 1 mm on 100k and 200k, and 0 mm took 1 or 2 more FGMRES iterations in the first solve of each step,
-# where the free wall meets the clamped one.
-MUMPS_ON_SOLID = (
-    DEFAULT_SOLVER_OPTIONS
-    | {
-        "ksp_converged_reason": None,
-        "ksp_type": "fgmres",
-        # As in DEFAULT_ITERATIVE_SOLVER_OPTIONS, here with a quarter fewer FGMRES iterations than 1e-5;
-        # 1e-3 and looser took more Newton iterations.
-        "ksp_rtol": 1e-4,
-        "ksp_atol": 1e-8,
-        "ksp_max_it": 200,
-        #
-        "pc_type": "fieldsplit",
-        "pc_fieldsplit_type": "schur",
-        "pc_fieldsplit_schur_fact_type": "upper",
-        # The selfp approximation of the Schur complement, as in DEFAULT_ITERATIVE_SOLVER_OPTIONS.
-        "pc_fieldsplit_schur_precondition": "selfp",
-        #
-        # v split again, multiplicatively, into its solid dofs (with the interface) near the sphere, its
-        # other solid dofs and its fluid dofs.
-        "fieldsplit_v_0_ksp_type": "preonly",
-        "fieldsplit_v_0_pc_type": "fieldsplit",
-        "fieldsplit_v_0_pc_fieldsplit_type": "multiplicative",
-    }
-    | {f"fieldsplit_v_0_fieldsplit_s_{k}": v for k, v in DEFAULT_V_S_OPTIONS.items()}
-    | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
-    | {f"fieldsplit_v_0_fieldsplit_f_{k}": v for k, v in DEFAULT_V_F_OPTIONS.items()}
-    | {f"fieldsplit_p_1_{k}": v for k, v in DEFAULT_P_OPTIONS.items()}
-)
+# MUMPS_ON_SOLID of xfsi_solver.petsc_options.fsi3d, the Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS
+# with the velocity block split again, multiplicatively, here into three: the solid dofs (with the
+# interface) near the aneurysm sphere, s, solved exactly by MUMPS LU, and the other solid dofs, r, and the
+# fluid dofs, f, each by block Jacobi with ILU(0). The solid rows near the sphere are dominated by the
+# stiffness of the free wall, where the SOR smoothing of GAMG, which is Jacobi between ranks, depends on the
+# partition; an exact solve does not. The fluid rows are dominated by the mass. Needs requires_v_sub_IS=True
+# in solve, which sets the inner ISes; mumps_sphere_margin there sets how far past the sphere the exact
+# solve reaches. With ILU(0) on v_r, 0.5 mm did as well as the default of 1 mm on 100k and 200k, and 0 mm
+# took 1 or 2 more FGMRES iterations in the first solve of each step, where the free wall meets the clamped
+# one.
+MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
 
 
 @contextlib.contextmanager
@@ -203,32 +87,6 @@ def log_stage(stage: PETSc.Log.Stage):
         yield
     finally:
         stage.pop()
-
-
-def assemble_residual_lifting_only(
-    snes: PETSc.SNES,
-    x: PETSc.Vec,
-    b: PETSc.Vec,
-    u: list[dolfinx.fem.Function],
-    residual: list[dolfinx.fem.Form],
-    jacobian: list[list[dolfinx.fem.Form]],
-    bcs: list[dolfinx.fem.DirichletBC],
-    lift_bcs: list[dolfinx.fem.DirichletBC],
-    _blocks=None,
-) -> None:
-    """dolfinx's assemble_residual, with the lifting by lift_bcs only, and the rows of the dofs of all of bcs
-    set to x - g, as there.
-
-    The lifting of a condition adds J (g - x) to the residual, on the columns of its dofs. It runs the Jacobian
-    kernels on every cell with one of its dofs, so it costs about as much as assembling the Jacobian on those
-    cells. Leaving a condition out of lift_bcs gives the same residual while x = g on its dofs."""
-    dolfinx.fem.petsc.assemble_residual(
-        snes, x, b, u=u, residual=residual, jacobian=jacobian, bcs=lift_bcs, _blocks=_blocks
-    )
-    other_bcs = [bc for bc in bcs if not any(bc is lifted for lifted in lift_bcs)]
-    dolfinx.fem.petsc.set_bc(b, bcs_by_block(extract_function_spaces(residual), other_bcs), x0=x, alpha=-1.0)
-    for b_sub in b.getNestSubVecs() if b.getType() == PETSc.Vec.Type.NEST else [b]:
-        b_sub.ghostUpdate(addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
 
 
 def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
@@ -253,9 +111,7 @@ def solve(
     T,
     dt_val,
     output_path,
-    output_path_p,
     qoi_path,
-    output_path_cell_tags=None,
     elements={  # noqa: B006
         "U": ("P", 2, (3,)),
         "V": ("P", 2, (3,)),
@@ -269,6 +125,10 @@ def solve(
     mu_s=1.0e6 / (2.0 * (1.0 + 0.45)),  # E = 1 MPa, nu_s = 0.45
     nu_s=0.45,
     lambda_s=None,
+    solid_material="stvk",
+    mooney_rivlin_3=None,
+    robin_k_s=0.0,
+    robin_c_s=0.0,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
     p_in_max=5333.0,  # (40 mmHg)
@@ -279,7 +139,7 @@ def solve(
     relative_theta_shift=None,
     checkpoint_dir=None,
     checkpoint_every=None,
-    vtx_save_every=None,
+    output_every=None,
     restart=False,
     initial_state_dir=None,
     snapshot_dir=None,
@@ -288,9 +148,11 @@ def solve(
     max_quadrature_degree=8,
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
+    det_F_lattice_degree=4,
     requires_v_sub_IS=False,
     mumps_sphere_margin=1.0e-3,
     predict_displacements=True,
+    skip_dirichlet_lifting=True,
     newton_log_path=None,
     vasp_log=True,
     vasp_log_every=1,
@@ -328,10 +190,8 @@ def solve(
     default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
     the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py and any number of outlets, from
     any VaSP mesh. The FSI sphere and the dome of the QoIs are read from the ``*_tags.json`` file that
-    make_tagged_mesh.py writes next to it; without one, they are those of the ICA aneurysm. With ``vtx_save_every``, the
-    cell tags are written once to ``output_path_cell_tags``, by default ``output_path`` with ``_cell_tags``
-    added to its name, for splitting the VTX output into fluid and solid in ParaView. The other arguments are
-    those of ``threeDfsi_simplified.solve``.
+    make_tagged_mesh.py writes next to it; without one, they are those of the ICA aneurysm. The other
+    arguments are those of ``threeDfsi_simplified.solve``.
 
     As in threeDfsi_simplified, with ``predict_displacements=True``, the default, the displacements are
     predicted from the velocity of the previous step, u_s = u_s_old + dt * v_old and the same on the FSI
@@ -386,11 +246,43 @@ def solve(
     the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
     jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
 
+    VaSP's ``predeform.py`` also has another wall, which the main run need not share (measurement caveat 16):
+
+    - ``solid_material="mooney_rivlin_3"``: the compressible three-term Mooney-Rivlin solid of
+      ``xfsi_solver.fsi.materials.Solid.MR3_piola``, with the coefficients ``mooney_rivlin_3``, a dict of
+      ``"C10"``, ``"C01"`` and ``"C11"`` in Pa and optionally ``"D1"`` in 1/Pa. Without ``"D1"``, the bulk
+      modulus 2 / D1 is lambda_s + 2 mu_s / 3, as in turtleFSI's ``W_Mooney_Rivlin``, whose energy this is.
+      ``predeform.py`` has C10 = 0, C01 = 0.02 MPa and C11 = 1.8 MPa. The default, ``"stvk"``, is the
+      St. Venant-Kirchhoff wall of ``mu_s`` and ``lambda_s`` (or ``nu_s``).
+    - ``robin_k_s`` and ``robin_c_s``: a Robin condition on the free outer surface of the wall
+      (``FacetTag.OUTER_FREE``, which is VaSP's outer wall inside the FSI sphere), the traction
+      -(k_s u_s + c_s v) of an elastic and viscous support (Moireau et al., Biomech. Model. Mechanobiol. 11,
+      2012), in Pa/m and Pa s/m, with the theta weighting of the solid stress, as in turtleFSI's
+      ``solid.py``. ``predeform.py`` has k_s = 1e5 and c_s = 10; the default, 0 and 0, is traction free.
+
+    The output, the restart checkpoints and the snapshots are VTKHDF files (``xfsi_solver.tools.vtkhdf``):
+    u, v and p at the nodes of the mesh, with the cell tags and the owning rank of each cell, p being 0 on
+    the solid cells. With ``output_every``, the state is written to ``output_path`` every ``output_every``
+    steps; a restart writes to ``output_path`` renamed by
+    ``xfsi_solver.tools.checkpoint.restart_output_path``. Checkpoints and snapshots of earlier runs, as
+    io4dolfinx ``.bp`` files, are read as well.
+
     With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is also
     kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, by
     ``xfsi_solver.tools.checkpoint.SnapshotWriter``, from which a run starts with ``initial_state_dir``.
     A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
-    to the step it resumes from. ``solve`` returns the Newton statistics of the run, as
+    to the step it resumes from.
+
+    With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
+    Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
+    ``xfsi_solver.tools.skip_dirichlet_lifting``; the lifting by the no-slip condition, exactly zero, cost
+    about a Jacobian assembly on the wall in every residual. The iterates differ from those with the
+    lifting only in the first Newton step of a time step, and agree to the Newton tolerance.
+
+    Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
+    (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
+    ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
+    ``solve`` returns the Newton statistics of the run and these ranges per step, as
     ``threeDfsi_simplified.solve`` does.
     """
     if inflow not in ("parabolic", "womersley"):
@@ -428,6 +320,7 @@ def solve(
         )
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
     lambda_s_val = lame_lambda(mu_s, nu_s, lambda_s)
+    mooney_rivlin_3 = solid_material_coefficients(solid_material, mooney_rivlin_3, mu_s, lambda_s_val)
 
     if solver_options is None:
         solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
@@ -520,9 +413,21 @@ def solve(
     fluid_entities, solid_entities = idata[:, :2], idata[:, 2:]
 
     new_measure_fluid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_fluid, fluid_entities.flatten())])
-    new_measure_solid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_solid, solid_entities.flatten())])
+    # The exterior facets of the free outer surface of the wall, as (cell, local facet) pairs, for the Robin
+    # condition: a form takes the subdomain data of one measure per integral type, so they join the solid
+    # side of the interface in one.
+    new_tag_outer = 103
+    outer_entities = dolfinx.fem.compute_integration_domains(
+        dolfinx.fem.IntegralType.exterior_facet, mesh.topology, facet_tags.find(FacetTag.OUTER_FREE)
+    )
+    new_measure_solid = ufl.Measure(
+        "ds",
+        domain=mesh,
+        subdomain_data=[(new_tag_solid, solid_entities.flatten()), (new_tag_outer, outer_entities.flatten())],
+    )
     ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
     ds_fsi_solid = new_measure_solid(new_tag_solid)
+    ds_outer_free = new_measure_solid(new_tag_outer)
 
     gdim = mesh.geometry.dim
 
@@ -532,6 +437,10 @@ def solve(
     rho_s = dolfinx.fem.Constant(mesh, rho_s)
     mu_s = dolfinx.fem.Constant(mesh, mu_s)
     lambda_s = dolfinx.fem.Constant(mesh, lambda_s_val)
+    if mooney_rivlin_3 is not None:
+        mooney_rivlin_3_constants = {name: dolfinx.fem.Constant(mesh, value) for name, value in mooney_rivlin_3.items()}
+    else:
+        mooney_rivlin_3_constants = None
     p_in = dolfinx.fem.Constant(mesh, 0.0)
 
     t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
@@ -540,12 +449,11 @@ def solve(
     theta = dolfinx.fem.Constant(mesh, theta_val)
 
     num_steps = round((T - t0) / dt_val)
-    if vtx_save_every is not None and num_steps < vtx_save_every:
+    if output_every is not None and num_steps < output_every:
         warnings.warn(
-            f"vtx_save_every ({vtx_save_every}) is larger than the total number of time "
-            f"steps ({num_steps}); at most one VTX snapshot will be written to "
-            f"{output_path!r} or {output_path_p!r}, which is not a usable time "
-            f"series in ParaView.",
+            f"output_every ({output_every}) is larger than the total number of time "
+            f"steps ({num_steps}); at most one time will be written to "
+            f"{output_path!r}, which is not a usable time series in ParaView.",
             stacklevel=2,
         )
 
@@ -569,7 +477,7 @@ def solve(
     dv, dp = ufl.TestFunctions(W)
 
     # The displacement on the parent mesh, u_s on the solid cells and u_f on the fluid cells, which
-    # the checkpoints and the VTX output hold in place of u_s and u_f. The checkpoints hold no other
+    # the checkpoints and the output hold in place of u_s and u_f. The checkpoints hold no other
     # field of the mesh motion: every mesh motion solve computes those again from u_s, so the state
     # is (u, v, p) whichever mesh motion is used, as in the other 3d solvers.
     u = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, elements["U"]), name="u")
@@ -580,9 +488,8 @@ def solve(
     # Set up output, checkpointing, and qoi tracking.
 
     # (t, step) are the time and number of completed steps of the current state
-    if output_path_cell_tags is None:
-        output_path_cell_tags = str(Path(output_path).with_name(f"{Path(output_path).stem}_cell_tags.bp"))
-    t, step, checkpointer, (output_path, output_path_p, output_path_cell_tags) = load_start_state(
+    submeshes = [(fluid_mesh, fluid_cell_map)]
+    t, step, checkpointer, (output_path,) = load_start_state(
         mesh,
         checkpoint_fields,
         t0=t0,
@@ -593,40 +500,32 @@ def solve(
         checkpoint_dir=checkpoint_dir,
         checkpoint_every=checkpoint_every,
         initial_state_dir=initial_state_dir,
-        submeshes=[(fluid_mesh, fluid_cell_map)],
-        output_paths=[output_path, output_path_p, output_path_cell_tags],
-        write_vtx=vtx_save_every is not None,
+        submeshes=submeshes,
+        output_paths=[output_path],
+        write_vtx=output_every is not None,
+        file_format="vtkhdf",
+        cell_tags=cell_tags,
     )
     displacement.scatter()  # u_s, u_f <- u, which is 0 on a new run from rest
     snapshots = SnapshotWriter(
         snapshot_dir,
         mesh,
-        [(fluid_mesh, fluid_cell_map)],
+        submeshes,
         snapshot_times,
         t0=t0,
         dt=dt_val,
         num_steps=num_steps,
         step=step,
         restart=restart,
+        file_format="vtkhdf",
+        cell_tags=cell_tags,
     )
 
-    # The mesh does not move (the displacement is the field u), so it is written once and not in every
-    # snapshot, where it took about two thirds of the space. BP4, which the ParaView in use reads.
+    # One VTKHDF file of u, v and p, with the cell tags and owning ranks; the mesh does not move (the
+    # displacement is the field u), so it is written once, with the first time.
     writers = []
-    if vtx_save_every is not None:
-        writers = [
-            dolfinx.io.VTXWriter(comm, path, functions, engine="BP4", mesh_policy=dolfinx.io.VTXMeshPolicy.reuse)
-            for path, functions in [(output_path, [u, v]), (output_path_p, [p])]
-        ]
-
-        # The cell tags as a DG0 function, written once at the start time in a file of their own, which
-        # ParaView shows at every time. Its cells are those of the (u, v) file, ghosts included and in the
-        # same order, since both come from the same mesh, so Append Attributes joins them for a Threshold.
-        tag = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("DG", 0)), name="cell_tags")
-        tag.x.array[tag.function_space.dofmap.list[cell_tags.indices, 0]] = cell_tags.values
-        tag.x.scatter_forward()
-        with dolfinx.io.VTXWriter(comm, output_path_cell_tags, [tag], engine="BP4") as tag_writer:
-            tag_writer.write(t)
+    if output_every is not None:
+        writers = [VTKHDFWriter(output_path, mesh, checkpoint_fields, submeshes, cell_tags)]
 
     # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
     measure_qois = aneurysm_qois(
@@ -647,14 +546,22 @@ def solve(
         dome_normal=DOME_NORMAL if tag_info.dome_normal is None else tag_info.dome_normal,
     )
 
+    # The range of det(F) on the solid and on the fluid mesh, sampled at the points of a lattice on each cell
+    solid_J_range = deformation_jacobian_range(u_s, all_cells(solid_mesh), det_F_lattice_degree)
+    fluid_J_range = deformation_jacobian_range(u_f, all_cells(fluid_mesh), det_F_lattice_degree)
+
     def write_output(t, step):
-        """Write the QoI row, and every vtx_save_every steps the VTX snapshot, of the state at time t."""
-        if vtx_save_every is not None and step % vtx_save_every == 0:
+        """Write the QoI row, and every output_every steps the output, of the state at time t. Return the
+        (minimum, maximum) of det(F) on the solid and on the fluid mesh, which the row holds."""
+        if output_every is not None and step % output_every == 0:
             displacement.gather()  # u is written with v
             for writer in writers:
                 writer.write(t)
 
-        append_row(qoi_path, comm, t, measure_qois())
+        values = measure_qois()  # on rank 0 only
+        J_solid, J_fluid = solid_J_range(), fluid_J_range()
+        append_row(qoi_path, comm, t, None if values is None else [*values, *J_solid, *J_fluid])
+        return J_solid, J_fluid
 
     # create Dirichlet boundary condition
 
@@ -784,90 +691,47 @@ def solve(
     # SOLID: Homogeneous Dirichlet on the end rings and the outer surface outside the aneurysm sphere,
     #        pressure load on the FSI interface, traction free on the rest of the outer surface
 
-    from xfsi_solver.fsi.materials import Fluid, Solid
-
     # create residual form with u condensed out.
-
-    def A_T_mesh_transport(v, v_old, u_f, u_f_old):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-
-        residual = -rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * ((u_f - u_f_old) / dt), dv) * dx_fluid
-
-        return residual
-
-    def A_T_mass(v, v_old, u_f, u_f_old):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-        F_old = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f_old)
-        J_old = ufl.det(F_old)
-        J_mid = 0.5 * (J + J_old)
-
-        residual = rho_f * J_mid * ufl.inner((v - v_old) / dt, dv) * dx_fluid
-
-        residual += rho_s * ufl.inner((v - v_old) / dt, dv) * dx_solid
-
-        return residual
-
-    def A_T(v, v_old, u_f, u_f_old):
-        return A_T_mass(v, v_old, u_f, u_f_old) + A_T_mesh_transport(v, v_old, u_f, u_f_old)
-
-    def A_I(v, u_f):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-
-        residual = ufl.div(J * ufl.inv(F) * v) * dp * dx_fluid
-
-        return residual
-
-    def A_E_fluid_viscous(v, u_f):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-
-        residual = ufl.inner(J * Fluid.NS_velocity(u_f, v, nu_f, rho_f) * ufl.inv(F).T, ufl.grad(dv)) * dx_fluid
-
-        return residual
-
-    def A_E_fluid_transport(v, u_f):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-
-        residual = rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * v, dv) * dx_fluid
-
-        return residual
-
-    def A_E_fluid(v, u_f):
-
-        return A_E_fluid_viscous(v, u_f) + A_E_fluid_transport(v, u_f)
-
-    def A_E_solid(u_s):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_s)
-        J = ufl.det(F)
-
-        residual = ufl.inner(J * Solid.STVK(u_s, lambda_s, mu_s) * ufl.inv(F).T, ufl.grad(dv)) * dx_solid
-
-        return residual
-
-    def A_P(p, u_f):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
-        J = ufl.det(F)
-
-        residual = J * ufl.inner(Fluid.NS_pressure(p) * ufl.inv(F).T, ufl.grad(dv)) * dx_fluid
-
-        return residual
-
-    residual = A_T(v, v_old, u_f, u_f_old)
-    residual += A_I(v, u_f)
-    residual += A_P(p, u_f)
-    residual += theta * A_E_fluid(v, u_f)
-    residual += (1.0 - theta) * A_E_fluid(v_old, u_f_old)
-
+    forms = FSIForms(
+        dv=dv,
+        dp=dp,
+        dx_fluid=dx_fluid,
+        dx_solid=dx_solid,
+        rho_f=rho_f,
+        nu_f=nu_f,
+        rho_s=rho_s,
+        mu_s=mu_s,
+        lambda_s=lambda_s,
+        dt=dt,
+        theta=theta,
+        solid_material=solid_material,
+        mooney_rivlin_3=mooney_rivlin_3_constants,
+    )
+    # The residual of FSIForms.build_residual without its factor dt on the momentum equation: the residual of
+    # aneurismFSI.py before upstream's forms module, so that snes_atol, ksp_atol and the Newton log keep their
+    # meaning and the QoIs of earlier runs stay comparable. With the factor, the default snes_atol of 1e-7 would
+    # hold the momentum residual to 1e-7 / dt, 1e-3 at dt = 1e-4; how far that moves the QoIs was measured only
+    # on FSI2 (2D). Every term added below is a momentum term, on the same scale.
     u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
-    residual += theta * A_E_solid(u_s_condensed)
-    residual += (1.0 - theta) * A_E_solid(u_s_old)
+    residual = forms.A_T(v, v_old, u_f, u_f_old)
+    residual += forms.A_I(v, u_f)
+    residual += forms.A_P(p, u_f)
+    residual += theta * forms.A_E_fluid(v, u_f)
+    residual += (1.0 - theta) * forms.A_E_fluid(v_old, u_f_old)
+    residual += theta * forms.A_E_solid(u_s_condensed)
+    residual += (1.0 - theta) * forms.A_E_solid(u_s_old)
 
     # Pressure load driving solid
     residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+
+    if robin_k_s != 0.0 or robin_c_s != 0.0:
+        # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
+        # by theta as the solid stress is, with u_s condensed in v, as turtleFSI's solid.py writes it with the
+        # displacement unknown.
+        k_s = dolfinx.fem.Constant(mesh, float(robin_k_s))
+        c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
+        residual += theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
+        residual += (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -1038,29 +902,28 @@ def solve(
     stages = {
         name: PETSc.Log.Stage(name) for name in ("Time step solve", "Residual", "Jacobian", "Mesh motion", "Output")
     }
-    # The residual is lifted by the inflow condition only. noslip_bc holds v = 0 on the whole wall outside the
-    # sphere (NO_SLIP and RIGID), whose thin solid has a dof of it in almost every cell. v is 0 there from the
-    # start, and stays so: the residual rows of those dofs are v - 0 = 0, and the Jacobian has the identity in
-    # their rows and columns, which the preconditioner keeps apart, so the Newton update is 0 on them. Their
-    # lifting, J (0 - v), is then 0, but cost about a Jacobian assembly on those cells in every residual, on
-    # the ranks that hold the wall only, while the other ranks waited. On 100k with 4 ranks, lifting by both
-    # conditions took 1.91 s per residual (0.42 to 1.91 s of work per rank, from 0 to 11215 cells with a dof
-    # of noslip_bc), and by the inflow only 0.47 s, with the same Newton iterates to 7 digits.
-    #
-    # The inflow is lifted only in the first two residuals of a time step, the two that SNES evaluates at
-    # iteration number 0: it counts an iteration only after its line search, which evaluates the residual at
-    # the updated iterate. The inflow values change every time step, so in the first residual v is still the
-    # previous inflow on the inlet. In the second, g - v there is what the first linear solve left of it, to
-    # the tolerance of FGMRES, which does not make it exactly 0 as on the wall. From then on, g - v on the
-    # inlet shrinks with the Newton iterations, and so does its lifting, while the rows of the inlet dofs keep
-    # v - g in the residual. At 800k on 56 ranks, the inlet cells all lie on ranks 0 and 1, which spent about
-    # 55 ms more per residual than the others on lifting the inflow, while the others waited.
-    residual_vec, (_, _, res_kargs) = solver.getFunction()
+    residual_vec, (fem_residual, res_args, res_kargs) = solver.getFunction()
+
+    # Without lifting, the residual runs no Jacobian kernels. dolfinx's assemble_residual lifts it by every
+    # Dirichlet condition, J (g - x), on each cell with a dof of one. noslip_bc holds v = 0 on the whole wall
+    # outside the sphere (NO_SLIP and RIGID), whose thin solid has such a dof in almost every cell, so the
+    # lifting, exactly zero there, cost about a Jacobian assembly on those cells in every residual, on the
+    # ranks that hold the wall only, while the others waited: on 100k with 4 ranks, 1.91 s per residual
+    # against 0.47 s with the inflow lifted alone, and on 800k (qg) with 56 ranks, 0.50 s against 0.13 s,
+    # 30% of the time step, with the same Newton iterates (11b5c89, 0bad80b, which lifted the inflow only, at
+    # SNES iteration 0). The hooks hold every iterate at the Dirichlet values, the inflow of the step included,
+    # so nothing is lifted. They need dolfinx's residual on the SNES, before the staged wrapper replaces it.
+    lifting_hooks = dirichlet_lifting.skip_dirichlet_lifting(problem) if skip_dirichlet_lifting else None
+    if lifting_hooks is not None:
+        assemble_residual = lifting_hooks["residual"]
+    else:
+
+        def assemble_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+            fem_residual(snes, x, b, *res_args, **res_kargs)
 
     def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
-        lift_bcs = [inflow_bc] if snes.getIterationNumber() == 0 else []
         with log_stage(stages["Residual"]):
-            assemble_residual_lifting_only(snes, x, b, **res_kargs, lift_bcs=lift_bcs)
+            assemble_residual(snes, x, b)
 
     solver.setFunction(staged_residual, residual_vec)
 
@@ -1177,6 +1040,10 @@ def solve(
         """Update the displacements to the next Newton iterate. Called at the end of the linear solve,
         where x is the Newton update Y of (v, p) and v still holds the current iterate, before SNES
         sets the next iterate to v - Y and evaluates the residual there."""
+        if lifting_hooks is not None:
+            # Zero the update on the Dirichlet dofs before v is updated with it: the line-search pre-check
+            # that does so comes after this hook.
+            lifting_hooks["set_dirichlet_update"](solver.getSolution(), x)
         # The owned v rows come first in x, or are its first block if x is a nest vector.
         x_v = x.getNestSubVecs()[0] if x.getType() == PETSc.Vec.Type.NEST else x
         v.x.array[:num_v] -= x_v.getArray(readonly=True)[:num_v]
@@ -1188,13 +1055,24 @@ def solve(
     # check_converged reports.
     solver.getKSP().setPostSolve(post_velocity_solve_update)
 
-    if predict_displacements:
-        # SNES calls this once per solve, before it evaluates the residual of the initial guess, when v is
-        # still v_old, so the displacements become u_s_old + dt * v_old and the same on the interface.
-        solver.setInitialGuess(lambda snes, x: update_displacements())
+    if lifting_hooks is not None:
+        solver.setLineSearchPreCheck(lifting_hooks["set_dirichlet_update"])
+
+    def initial_guess(snes: PETSc.SNES, x: PETSc.Vec) -> None:
+        """SNES calls this once per solve, before it evaluates the residual of the initial guess x, when v
+        is still v_old."""
+        if lifting_hooks is not None:
+            # The Dirichlet values of v of the new step, in x.
+            lifting_hooks["set_dirichlet_values"](snes, x)
+        if predict_displacements:
+            # The displacements become u_s_old + dt * v_old, and the same on the interface.
+            update_displacements()
+
+    if lifting_hooks is not None or predict_displacements:
+        solver.setInitialGuess(initial_guess)
 
     # Open qoi file on fresh runs, discard entries after the restart time if a restarted run.
-    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=ANEURYSM_QOI_HEADER)
+    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=ANEURYSM_QOI_HEADER + DET_F_COLUMNS)
     if newton_log_path is not None:
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
         solver.setMonitor(newton_log)
@@ -1213,6 +1091,10 @@ def solve(
             "rho_s": float(rho_s.value),
             "mu_s": float(mu_s.value),
             "lambda_s": float(lambda_s.value),
+            "solid_material": solid_material,
+            "mooney_rivlin_3": mooney_rivlin_3,
+            "robin_k_s": robin_k_s,
+            "robin_c_s": robin_c_s,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1223,7 +1105,7 @@ def solve(
             "inlet_area": inlet_area,
             "fsi_region": [*tag_info.fsi_center, tag_info.fsi_radius],
             "outlet_tags": outlet_tags,
-            "vtx_save_every": vtx_save_every,
+            "output_every": output_every,
             "checkpoint_every": checkpoint_every,
             "vasp_log_every": vasp_log_every,
             "num_ranks": comm.size,
@@ -1297,6 +1179,7 @@ def solve(
     num_linear_iterations = 0
     # Newton iterations, Jacobian assemblies, linear iterations and wall time of each time step of this run
     iterations_per_step, assemblies_per_step, linear_iterations_per_step, step_times = [], [], [], []
+    J_solid_per_step, J_fluid_per_step = [], []
     start = timer()
     while step < num_steps:
         step_start = timer()
@@ -1361,7 +1244,22 @@ def solve(
                 displacement.gather()  # u, for the minimum Jacobian
                 vasp_logger.print_step(step, t, step_times[-1], float(p_in.value), ramp_p)
                 vasp_log_time += timer() - vasp_log_start
-            write_output(t, step)
+            J_solid, J_fluid = write_output(t, step)
+            J_solid_per_step.append(J_solid)
+            J_fluid_per_step.append(J_fluid)
+            if solid_material == "mooney_rivlin_3":
+                (J_s_min, J_s_max), (J_f_min, J_f_max) = J_solid, J_fluid
+                PETSc.Sys.Print(f"  J: solid [{J_s_min:.6f}, {J_s_max:.6f}], fluid mesh [{J_f_min:.6f}, {J_f_max:.6f}]")
+            if J_solid[0] <= 0.0 or J_fluid[0] <= 0.0:
+                # A solid with det(F) <= 0 has passed through itself, and a fluid mesh with det(F) <= 0 has
+                # inverted cells, on which the ALE terms change sign without failing. Close the output so it
+                # stays readable.
+                for writer in writers:
+                    writer.close()
+                raise RuntimeError(
+                    f"At t = {t:.4f}, the smallest det(F) is not positive: {J_solid[0]:g} in the solid, "
+                    f"{J_fluid[0]:g} on the fluid mesh"
+                )
 
             restart_checkpoint_due = checkpoint_every is not None and step % checkpoint_every == 0
             if snapshots.due(step) or restart_checkpoint_due:
@@ -1396,6 +1294,26 @@ def solve(
         initial_guess_description = "the previous step, with the displacements predicted from dt * v_old"
     else:
         initial_guess_description = "the previous step"
+    if solid_material == "mooney_rivlin_3":
+        solid_description = "compressible three-term Mooney-Rivlin, P = dW/dF by UFL, " + ", ".join(
+            f"{name} = {value:g}" for name, value in mooney_rivlin_3.items()
+        )
+    else:
+        solid_description = f"St. Venant-Kirchhoff, mu_s = {float(mu_s.value):g}, lambda_s = {lambda_s_val:g}"
+    if robin_k_s != 0.0 or robin_c_s != 0.0:
+        solid_description += f"; Robin outer wall, k_s = {robin_k_s:g} Pa/m, c_s = {robin_c_s:g} Pa s/m"
+    if J_solid_per_step:
+        J_description = (
+            f"solid [{min(r[0] for r in J_solid_per_step):.6f}, {max(r[1] for r in J_solid_per_step):.6f}], "
+            f"fluid mesh [{min(r[0] for r in J_fluid_per_step):.6f}, {max(r[1] for r in J_fluid_per_step):.6f}]"
+        )
+    else:
+        J_description = "no time steps"
+    if skip_dirichlet_lifting:
+        initial_guess_description += ", with the Dirichlet values of the step set in it"
+        dirichlet_description = "skipped, since every Newton iterate holds the values exactly"
+    else:
+        dirichlet_description = "in every residual evaluation (dolfinx's assemble_residual)"
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -1410,6 +1328,8 @@ def solve(
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
+            f"  Solid material: {solid_description}\n"
+            f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
@@ -1417,6 +1337,7 @@ def solve(
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Mesh motion quadrature degree: {quadrature_description(mesh_motion_max_quadrature_degree)}\n"
             f"  Initial guess: {initial_guess_description}\n"
+            f"  Lifting of the Dirichlet conditions of v: {dirichlet_description}\n"
             f"  Jacobian reuse: {reuse_description}\n"
             f"  Jacobian assemblies: {jacobian_state['num_assemblies']} in {num_newton_iterations} Newton iterations "
             f"over {step - first_step} time steps\n"
@@ -1443,6 +1364,8 @@ def solve(
         "assemblies_per_step": assemblies_per_step,
         "linear_iterations_per_step": linear_iterations_per_step,
         "step_times": step_times,
+        "J_solid_per_step": J_solid_per_step,
+        "J_fluid_per_step": J_fluid_per_step,
     }
 
 
@@ -1462,8 +1385,7 @@ def main():
     dt_val = 0.0001
     T = 1.0 + 4 * dt_val
     T = 0.0 + 4 * dt_val
-    output_path = f"output/pv/{run_name}.bp"
-    output_path_p = f"output/pv/{run_name}_p.bp"
+    output_path = f"output/pv/{run_name}.vtkhdf"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
     vasp_log_path = f"output/qoi/{run_name}_vasp_log.txt"
@@ -1473,7 +1395,7 @@ def main():
     snapshot_times = args.snapshot_times
     snapshot_dir = f"output/snapshots/{run_name}" if snapshot_times else None
     checkpoint_every = 250
-    vtx_save_every = None
+    output_every = None
     gamma_reassemble = 0.1  # Default 0.1.
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
@@ -1487,7 +1409,6 @@ def main():
         T=T,
         dt_val=dt_val,
         output_path=output_path,
-        output_path_p=output_path_p,
         qoi_path=qoi_path,
         newton_log_path=newton_log_path,
         vasp_log_path=vasp_log_path,
@@ -1495,7 +1416,7 @@ def main():
         checkpoint_every=checkpoint_every,
         snapshot_dir=snapshot_dir,
         snapshot_times=snapshot_times,
-        vtx_save_every=vtx_save_every,
+        output_every=output_every,
         gamma_reassemble=gamma_reassemble,
         max_quadrature_degree=max_quadrature_degree,
         mesh_motion_max_quadrature_degree=mesh_motion_max_quadrature_degree,

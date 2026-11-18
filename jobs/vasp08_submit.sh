@@ -104,7 +104,7 @@ declare -A PD_HOURS=([vasp08_200k]=2 [vasp08_400k]=3 [vasp08_800k]=6)
 declare -A RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=56)
 declare -A TIME=([vasp08_200k]=0-08:00:00 [vasp08_400k]=0-16:00:00 [vasp08_800k]=1-12:00:00)
 declare -A PD_SETTINGS=([qv]=GAMMA_REASSEMBLE=0.2
-    [qg]=GAMMA_REASSEMBLE=None,DT=0.0025,VTX_SAVE_EVERY=40,CHECKPOINT_EVERY=200)
+    [qg]=GAMMA_REASSEMBLE=None,DT=0.0025,OUTPUT_EVERY=40,CHECKPOINT_EVERY=200)
 declare -A PD_TIME_FACTOR=([qv]=1 [qg]=3)
 declare -A PD MAIN
 for scale in $SCALES; do
@@ -119,14 +119,14 @@ for scale in $SCALES; do
     done
 done
 
-main_run() {  # name scale dt vtx_save_every checkpoint_every extra sbatch arguments...
+main_run() {  # name scale dt output_every checkpoint_every extra sbatch arguments...
     local name=$1 scale=$2 dt=$3 vtx=$4 checkpoint=$5
     shift 5
     local n=${RANKS[$name]} run=${name}_${scale}_dt$dt
     local mesh=$RUNS/predeform_${name}_${scale}_iterations/it1/${name}_predeformed_tagged.xdmf
     local id
     id=$(submit -p xeonmaxq --exclusive --ntasks="$n" --ntasks-per-socket=$((n / 2)) -J "v08-${name#vasp08_}-$scale-$dt" \
-        --export=ALL,BCS=vasp,T=1.902,DT="$dt",SOLVER=mumps_on_solid,VTX_SAVE_EVERY="$vtx",CHECKPOINT_EVERY="$checkpoint",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",MESH="$mesh",RUN_NAME="$run" \
+        --export=ALL,BCS=vasp,T=1.902,DT="$dt",SOLVER=mumps_on_solid,OUTPUT_EVERY="$vtx",CHECKPOINT_EVERY="$checkpoint",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",MESH="$mesh",RUN_NAME="$run" \
         "$@" jobs/aneurismFSI.sh)
     echo "$run: $id" >&2
     echo "$id"

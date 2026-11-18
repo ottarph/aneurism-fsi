@@ -725,16 +725,10 @@ def solve(
         is_v_f.setBlockSize(bs)
 
     # The mesh is partitioned by the number of cells, but a solid cell costs more to assemble than a fluid
-    # cell, the residual runs the Jacobian kernels again on the cells with a Dirichlet dof of v (in the lifting
-    # of dolfinx's assemble_residual), and only the ranks with dofs in the MUMPS block factorize and solve it.
-    is_v_bc_dof = np.zeros(V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts, dtype=bool)
-    is_v_bc_dof[noslip_bc_dofs] = True
-    is_v_bc_dof[inflow_bc_dofs] = True
-    num_owned_cells = mesh.topology.index_map(mesh.topology.dim).size_local
+    # cell, and only the ranks with dofs in the MUMPS block factorize and solve it.
     rank_counts = {
         "fluid cells": int(np.sum(owned_cell_tag_values == CellTag.FLUID)),
         "solid cells": int(np.sum(owned_cell_tag_values == CellTag.SOLID)),
-        "cells with a Dirichlet dof of v": int(np.sum(is_v_bc_dof[V.dofmap.list[:num_owned_cells]].any(axis=1))),
         "v dofs": V.dofmap.index_map.size_local * V.dofmap.index_map_bs,
         "p dofs": P.dofmap.index_map.size_local,
     }
@@ -828,9 +822,26 @@ def solve(
     }
     residual_vec, (fem_residual, res_args, res_kargs) = solver.getFunction()
 
+    # Without lifting, the residual runs no Jacobian kernels. dolfinx's assemble_residual lifts it by every
+    # Dirichlet condition, J (g - x), on each cell with a dof of one. noslip_bc holds v = 0 on the whole wall
+    # outside the sphere (NO_SLIP and RIGID), whose thin solid has such a dof in almost every cell, so the
+    # lifting, exactly zero there, cost about a Jacobian assembly on those cells in every residual, on the
+    # ranks that hold the wall only, while the others waited: on 100k with 4 ranks, 1.91 s per residual
+    # against 0.47 s with the inflow lifted alone, and on 800k (qg) with 56 ranks, 0.50 s against 0.13 s,
+    # 30% of the time step, with the same Newton iterates (11b5c89, 0bad80b, which lifted the inflow only, at
+    # SNES iteration 0). The hooks hold every iterate at the Dirichlet values, the inflow of the step included,
+    # so nothing is lifted. They need dolfinx's residual on the SNES, before the staged wrapper replaces it.
+    lifting_hooks = dirichlet_lifting.skip_dirichlet_lifting(problem) if skip_dirichlet_lifting else None
+    if lifting_hooks is not None:
+        assemble_residual = lifting_hooks["residual"]
+    else:
+
+        def assemble_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+            fem_residual(snes, x, b, *res_args, **res_kargs)
+
     def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
         with log_stage(stages["Residual"]):
-            fem_residual(snes, x, b, *res_args, **res_kargs)
+            assemble_residual(snes, x, b)
 
     solver.setFunction(staged_residual, residual_vec)
 
@@ -970,9 +981,7 @@ def solve(
     # check_converged reports.
     solver.getKSP().setPostSolve(post_velocity_solve_update)
 
-    lifting_hooks = dirichlet_lifting.skip_dirichlet_lifting(problem) if skip_dirichlet_lifting else None
     if lifting_hooks is not None:
-        solver.setFunction(lifting_hooks["residual"], problem.b)
         solver.setLineSearchPreCheck(lifting_hooks["set_dirichlet_update"])
 
     def initial_guess(snes: PETSc.SNES, x: PETSc.Vec) -> None:

@@ -35,6 +35,25 @@
 # within MUMPS_SPHERE_MARGIN metres of the aneurysm sphere, by MUMPS LU, and the other solid dofs and
 # the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True).
 #
+# BCS=predeform with PREDEFORM_SOLID=vasp inflates with the wall of predeform.py instead of ours (measurement
+# caveat 16): VaSP's compressible three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the
+# bulk modulus of our mu_s and lambda_s) and its Robin outer wall (k_s = 1e5 Pa/m, c_s = 10 Pa s/m on the free
+# outer surface). SOLID_MATERIAL, MOONEY_RIVLIN_3, ROBIN_K_S and ROBIN_C_S set either part on its own, with any
+# BCS. MOONEY_RIVLIN_3 is a Python dict, whose commas end a variable of --export, so set it outside:
+#   MOONEY_RIVLIN_3='{"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}' sbatch --export=ALL,SOLID_MATERIAL=mooney_rivlin_3 ...
+#
+# OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
+# cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
+# works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
+# earlier runs, in .bp files, are still read for restarts and INITIAL_STATE_RUN. The old VTX output converts
+# with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. VTKHDF needs io4dolfinx >= 1.5.1.
+# A run from before then cannot be restarted (RESTART=True): its QoI file lacks the det(F) columns, which
+# solve() refuses to append to. Continue it as a new run from its checkpoints, with INITIAL_STATE_RUN.
+#
+# SKIP_DIRICHLET_LIFTING=True, the default, assembles the residual without lifting the Dirichlet conditions of
+# v, whose lifting by the no-slip wall cost about a Jacobian assembly on the wall in every residual; False
+# lifts by every condition, as dolfinx does.
+#
 # PREDICT_DISPLACEMENTS sets the displacements from dt * v_old before each Newton solve, the default
 # upstream; on 100k and 200k it saved at most 2 of about 36 Newton iterations in 10 steps at full load.
 # GAMMA_REASSEMBLE=None reassembles the Jacobian in every Newton iteration. Its default here stays
@@ -47,7 +66,7 @@
 #
 # BCS=predeform runs VaSP's pre-deformation (predeform.py, sub-project 06) with our solid and the mean loads
 # of BCS=vasp (see BCS below): a pseudo-transient inflation of the imaged mesh to the steady state, by
-# default with DT=0.01 to T=1, VTX every 10 steps and checkpoints every 50. Each step prints max |u_s| and
+# default with DT=0.01 to T=1, output every 10 steps and checkpoints every 50. Each step prints max |u_s| and
 # its change, and the end the change over the last 10 steps. On 100k, SOLVER=mumps_on_solid took 6.7 FGMRES
 # iterations per solve at this DT and agreed with direct to 1e-9 m, in a third of its time. Then subtract the
 # last displacement from the mesh with VaSP's vasp-predeform-mesh, which reads it in turtleFSI's save_deg=1
@@ -64,10 +83,12 @@
 # run's pv/ to the workstation, and the predeformed mesh h5 and its tagged mesh (.xdmf, .h5, _tags.json)
 # back. The main run then starts from the predeformed mesh, which the mean load inflates back to about the
 # imaged geometry, only roughly: on 100k to within 34% of the inflation at worst and 10% in the mean over
-# the FSI wall (4778c49:docs/vasp-integration/06-predeformation.md). A second step, from the inflation of that mesh,
-# gets to 28% and 7.5% (jobs/predeform_iterate.sh, 4778c49:docs/vasp-integration/07-iterative-predeformation.md).
-# That loop writes X_2 and its tagged mesh to $RUNS/<RUN_PREFIX>_iterations/it2/, not to new_meshes/; set
-# MESH to the tagged mesh there, or copy it to new_meshes/ as below:
+# the FSI wall (4778c49:docs/vasp-integration/06-predeformation.md). We keep to VaSP's one step: a second step,
+# from the inflation of that mesh, got to 28% and 7.5% (4778c49:docs/vasp-integration/07-iterative-predeformation.md),
+# but inflating the predeformed mesh folds a fluid cell at the FSI wall (det F < 0 from t = 0.57 to 0.69 on 100k
+# with the harmonic mesh motion), where solve() now stops. jobs/predeform_iterate.sh runs the one step on eX3 and
+# writes X_1 and its tagged mesh to $RUNS/<RUN_PREFIX>_iterations/it1/, not to new_meshes/; set MESH to the
+# tagged mesh there, or copy it to new_meshes/ as below:
 #   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
 #       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
 #
@@ -79,8 +100,9 @@
 # in the job log instead, as before. Plot them in the VaSP environment with
 #   vasp-log-plotter <VASP_LOG_FILE> --plot-all --save --output-directory <dir>
 #
-# Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs, the Newton
-# log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots, VTX
+# Each run gets its own directory, RUN_DIR, in ~/aneurismFSI/runs, which holds the QoIs (with the range of
+# det(F) in the solid and on the fluid mesh in the last four columns; a run stops where it is not positive),
+# the Newton log (one row per Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots,
 # output, QoI figures and a record of the code version and arguments. The job log goes to
 # ~/aneurismFSI/logs, which Slurm does not create: make it before the first submission,
 #   mkdir -p ~/aneurismFSI/logs
@@ -133,20 +155,45 @@ SNAPSHOT_TIMES=${SNAPSHOT_TIMES:-}
 # Arguments of solve(). BCS (see below) sets the defaults of some of them.
 BCS=${BCS:-steady}
 if [[ $BCS == predeform ]]; then
-    # VaSP's predeform.py: dt = 0.01 to T = 1, VTX every 10 steps (its save_step), checkpoints every 50
+    # VaSP's predeform.py: dt = 0.01 to T = 1, output every 10 steps (its save_step), checkpoints every 50
     # and no snapshots: the inflation only needs its last state
-    DEFAULT_DT=0.01 DEFAULT_VTX_SAVE_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
+    DEFAULT_DT=0.01 DEFAULT_OUTPUT_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
 else
-    DEFAULT_DT=0.0001 DEFAULT_VTX_SAVE_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
+    DEFAULT_DT=0.0001 DEFAULT_OUTPUT_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
 fi
+# The wall: ours, or with BCS=predeform and PREDEFORM_SOLID=vasp, that of VaSP's predeform.py
+PREDEFORM_SOLID=${PREDEFORM_SOLID:-main}
+case $PREDEFORM_SOLID in
+    main)
+        DEFAULT_SOLID_MATERIAL=stvk DEFAULT_MOONEY_RIVLIN_3=None DEFAULT_ROBIN_K_S=0.0 DEFAULT_ROBIN_C_S=0.0
+        ;;
+    vasp)
+        if [[ $BCS != predeform ]]; then
+            echo "PREDEFORM_SOLID=vasp is for BCS=predeform; set SOLID_MATERIAL and the rest for BCS=$BCS" >&2
+            exit 1
+        fi
+        DEFAULT_SOLID_MATERIAL=mooney_rivlin_3
+        DEFAULT_MOONEY_RIVLIN_3='{"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}'
+        DEFAULT_ROBIN_K_S=1.0e5 DEFAULT_ROBIN_C_S=10.0
+        ;;
+    *)
+        echo "PREDEFORM_SOLID must be main or vasp, not $PREDEFORM_SOLID" >&2
+        exit 1
+        ;;
+esac
+SOLID_MATERIAL=${SOLID_MATERIAL:-$DEFAULT_SOLID_MATERIAL}
+MOONEY_RIVLIN_3=${MOONEY_RIVLIN_3:-$DEFAULT_MOONEY_RIVLIN_3}
+ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
+ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
-VTX_SAVE_EVERY=${VTX_SAVE_EVERY:-$DEFAULT_VTX_SAVE_EVERY}
+OUTPUT_EVERY=${OUTPUT_EVERY:-${VTX_SAVE_EVERY:-$DEFAULT_OUTPUT_EVERY}}
 NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-$DEFAULT_NUM_SNAPSHOTS}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
+SKIP_DIRICHLET_LIFTING=${SKIP_DIRICHLET_LIFTING:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
 SOLVER=${SOLVER:-direct}
@@ -338,13 +385,16 @@ solve(
     mesh_path="$MESH",
     T=$T,
     dt_val=$DT,
-    output_path="$RUN_DIR/pv/$RUN_NAME.bp",
-    output_path_p="$RUN_DIR/pv/${RUN_NAME}_p.bp",
+    output_path="$RUN_DIR/pv/$RUN_NAME.vtkhdf",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
 $REQUIRES_V_SUB_IS_ARG
 $BCS_ARGS
+    solid_material="$SOLID_MATERIAL",
+    mooney_rivlin_3=$MOONEY_RIVLIN_3,
+    robin_k_s=$ROBIN_K_S,
+    robin_c_s=$ROBIN_C_S,
     t_ramp_u=$T_RAMP_U,
     t_ramp_p=$T_RAMP_P,
     t_start_p=$T_START_P,
@@ -352,13 +402,14 @@ $BCS_ARGS
     log_steady_state=$LOG_STEADY_STATE,
     checkpoint_dir="$RUN_DIR/checkpoints",
     checkpoint_every=$CHECKPOINT_EVERY,
-    vtx_save_every=$VTX_SAVE_EVERY,
+    output_every=$OUTPUT_EVERY,
     restart=$RESTART,
     initial_state_dir=$INITIAL_STATE_DIR,
     snapshot_dir=$SNAPSHOT_DIR,
     snapshot_times=$SNAPSHOT_TIMES_TUPLE,
     gamma_reassemble=$GAMMA_REASSEMBLE,
     predict_displacements=$PREDICT_DISPLACEMENTS,
+    skip_dirichlet_lifting=$SKIP_DIRICHLET_LIFTING,
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
     mesh_motion_options=$MESH_MOTION_OPTIONS,
     mesh_motion_max_quadrature_degree=$MESH_MOTION_MAX_QUADRATURE_DEGREE,

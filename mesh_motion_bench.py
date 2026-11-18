@@ -35,6 +35,7 @@ from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
 from xfsi_solver.mesh_motion import harmonic_mesh_motion
+from xfsi_solver.tools import vtkhdf
 from xfsi_solver.tools.submesh import all_cells
 
 from boundary_tags import CellTag
@@ -67,11 +68,18 @@ def norm(array):
 
 
 def read_checkpoint(path, u):
-    """Read u from the checkpoint file at path, at the one time it holds, and return that time."""
-    times = io4dolfinx.read_timestamps(path, comm, u.name)
+    """Read u from the checkpoint file at path, at the one time it holds, and return that time. The file is a
+    VTKHDF checkpoint (checkpoint_<i>.vtkhdf), or an io4dolfinx one of runs before them (checkpoint_<i>.bp)."""
+    if path.suffix == vtkhdf.SUFFIX:
+        times = vtkhdf.output_times(path, comm)
+    else:
+        times = io4dolfinx.read_timestamps(path, comm, u.name)
     if len(times) != 1:
         raise ValueError(f"{path} holds {u.name} at {len(times)} times, not one")
-    io4dolfinx.read_function(path, u, time=times[0], name=u.name)
+    if path.suffix == vtkhdf.SUFFIX:
+        vtkhdf.read_functions(path, [u], float(times[0]), u.function_space.mesh)
+    else:
+        io4dolfinx.read_function(path, u, time=times[0], name=u.name)
     return float(times[0])
 
 
@@ -107,7 +115,9 @@ def main():
     # which is exact, as in Checkpointer.read
     u = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ELEMENT_U), name="u")
     checkpoints = []
-    for path in sorted(p for p in Path(args.checkpoint_dir).glob("checkpoint_*.bp") if p.is_dir()):
+    paths = [p for p in Path(args.checkpoint_dir).glob("checkpoint_*.bp") if p.is_dir()]
+    paths += list(Path(args.checkpoint_dir).glob(f"checkpoint_*{vtkhdf.SUFFIX}"))
+    for path in sorted(paths):
         t = read_checkpoint(path, u)
         u_f_checkpoint = dolfinx.fem.Function(U_f)
         u_f_checkpoint.interpolate(u, cells0=parent_cells, cells1=fluid_cells)

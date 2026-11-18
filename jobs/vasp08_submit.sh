@@ -1,7 +1,8 @@
 #!/bin/bash -l
 # Submit the run matrix of sub-project 08 (4778c49:docs/vasp-integration/08-full-pipeline.md) on eX3: for each of the
 # three meshes of jobs/vasp_generate_meshes.sh and each of two flow scales, the one-step pre-deformation
-# (jobs/predeform_iterate.sh with N_ITER=2, so that X_1 is tagged and inflated once more to measure its error),
+# (jobs/predeform_iterate.sh with its default N_ITER=1, which tags X_1; 08 ran N_ITER=2, inflating X_1 once more to
+# measure its error, which now stops where the inflation folds a fluid cell, see jobs/predeform_iterate.sh),
 # then the two-cycle BCS=vasp run on X_1 at dt = 1e-3; and the 200k run at the generator's scale at dt = 1e-4.
 # Run it on the login node, from the workstation:
 #
@@ -104,7 +105,7 @@ declare -A PD_HOURS=([vasp08_200k]=2 [vasp08_400k]=3 [vasp08_800k]=6)
 declare -A RANKS=([vasp08_200k]=32 [vasp08_400k]=32 [vasp08_800k]=56)
 declare -A TIME=([vasp08_200k]=0-08:00:00 [vasp08_400k]=0-16:00:00 [vasp08_800k]=1-12:00:00)
 declare -A PD_SETTINGS=([qv]=GAMMA_REASSEMBLE=0.2
-    [qg]=GAMMA_REASSEMBLE=None,DT=0.0025,VTX_SAVE_EVERY=40,CHECKPOINT_EVERY=200)
+    [qg]=GAMMA_REASSEMBLE=None,DT=0.0025,OUTPUT_EVERY=40,CHECKPOINT_EVERY=200)
 declare -A PD_TIME_FACTOR=([qv]=1 [qg]=3)
 declare -A PD MAIN
 for scale in $SCALES; do
@@ -113,20 +114,20 @@ for scale in $SCALES; do
         n=${PD_RANKS[$name]}
         PD[$name.$scale]=$(SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' submit -p defq --exclusive \
             --ntasks="$n" --ntasks-per-socket=$((n / 2)) -t "$((PD_HOURS[$name] * PD_TIME_FACTOR[$scale])):00:00" -J "pd08-${name#vasp08_}-$scale" \
-            --export=ALL,SOLVER=mumps_on_solid,"${PD_SETTINGS[$scale]}",N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
+            --export=ALL,SOLVER=mumps_on_solid,"${PD_SETTINGS[$scale]}",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
             jobs/predeform_iterate.sh)
         echo "$prefix: ${PD[$name.$scale]}"
     done
 done
 
-main_run() {  # name scale dt vtx_save_every checkpoint_every extra sbatch arguments...
+main_run() {  # name scale dt output_every checkpoint_every extra sbatch arguments...
     local name=$1 scale=$2 dt=$3 vtx=$4 checkpoint=$5
     shift 5
     local n=${RANKS[$name]} run=${name}_${scale}_dt$dt
     local mesh=$RUNS/predeform_${name}_${scale}_iterations/it1/${name}_predeformed_tagged.xdmf
     local id
     id=$(submit -p xeonmaxq --exclusive --ntasks="$n" --ntasks-per-socket=$((n / 2)) -J "v08-${name#vasp08_}-$scale-$dt" \
-        --export=ALL,BCS=vasp,T=1.902,DT="$dt",SOLVER=mumps_on_solid,VTX_SAVE_EVERY="$vtx",CHECKPOINT_EVERY="$checkpoint",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",MESH="$mesh",RUN_NAME="$run" \
+        --export=ALL,BCS=vasp,T=1.902,DT="$dt",SOLVER=mumps_on_solid,OUTPUT_EVERY="$vtx",CHECKPOINT_EVERY="$checkpoint",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",MESH="$mesh",RUN_NAME="$run" \
         "$@" jobs/aneurismFSI.sh)
     echo "$run: $id" >&2
     echo "$id"

@@ -1,7 +1,8 @@
 #!/bin/bash -l
 # Submit the run matrix of sub-project 08 (4778c49:docs/vasp-integration/08-full-pipeline.md) on eX3: for each of the
 # three meshes of jobs/vasp_generate_meshes.sh and each of two flow scales, the one-step pre-deformation
-# (jobs/predeform_iterate.sh with N_ITER=2, so that X_1 is tagged and inflated once more to measure its error),
+# (jobs/predeform_iterate.sh with its default N_ITER=1, which tags X_1; 08 ran N_ITER=2, inflating X_1 once more to
+# measure its error, which now stops where the inflation folds a fluid cell, see jobs/predeform_iterate.sh),
 # then the two-cycle BCS=vasp run on X_1 at dt = 1e-3; and the 200k run at the generator's scale at dt = 1e-4.
 # Run it on the login node, from the workstation:
 #
@@ -113,7 +114,7 @@ for scale in $SCALES; do
         n=${PD_RANKS[$name]}
         PD[$name.$scale]=$(SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' submit -p defq --exclusive \
             --ntasks="$n" --ntasks-per-socket=$((n / 2)) -t "$((PD_HOURS[$name] * PD_TIME_FACTOR[$scale])):00:00" -J "pd08-${name#vasp08_}-$scale" \
-            --export=ALL,SOLVER=mumps_on_solid,"${PD_SETTINGS[$scale]}",N_ITER=2,Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
+            --export=ALL,SOLVER=mumps_on_solid,"${PD_SETTINGS[$scale]}",Q_MEAN="${Q[$scale]}",VASP_FC_DIR="$VASP_FC_DIR",IMAGED="$REPO/meshes/vasp08/$name/$name.h5",IMAGED_TAGGED="$REPO/new_meshes/${name}_tagged.xdmf",RUN_PREFIX="$prefix" \
             jobs/predeform_iterate.sh)
         echo "$prefix: ${PD[$name.$scale]}"
     done

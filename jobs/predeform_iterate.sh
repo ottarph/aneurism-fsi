@@ -2,7 +2,14 @@
 # Iterated pre-deformation (sub-project 07, 4778c49:docs/vasp-integration/07-iterative-predeformation.md): the
 # fixed-point iteration X_{k+1} = X_k + OMEGA (x - X_k - u_k) for the zero-pressure geometry, from X_0 = x,
 # the imaged mesh, where u_k is the steady inflation of X_k under the mean load (BCS=predeform of
-# jobs/aneurismFSI.sh). One step with OMEGA = 1 is VaSP's pre-deformation (vasp-predeform-mesh).
+# jobs/aneurismFSI.sh). One step with OMEGA = 1 is VaSP's pre-deformation (vasp-predeform-mesh), and the default,
+# N_ITER=1: it inflates x and writes X_1, tagged and checked, without inflating X_1 again.
+#
+# Inflating a predeformed mesh X_k (k > 0) folds a fluid cell at the FSI wall: on 100k, every inflation of X_1,
+# with our StVK wall or VaSP's Mooney-Rivlin one, reached det F < 0 on the fluid mesh between t = 0.57 and 0.69
+# with the harmonic mesh motion, where solve() stops. The pointwise fold is what made the 400k main run of
+# sub-project 08 at the generator's flow stall at one cell (det F down to -0.30), which the cell averages of the
+# VaSP log did not show. More iterations (N_ITER > 1) need a mesh motion that keeps those cells valid.
 #
 # Each iteration k runs, in WORK/it<k>:
 #   - make_tagged_mesh.py on X_k (k > 0; X_0 is the tagged imaged mesh IMAGED_TAGGED),
@@ -15,7 +22,7 @@
 # output of vasp-predeform-mesh. Its residual is printed in iteration k, after the inflation of X_k.
 #
 #   SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' sbatch -p xeonmaxq --exclusive \
-#       --export=ALL,SOLVER=mumps_on_solid,N_ITER=3,\
+#       --export=ALL,SOLVER=mumps_on_solid,\
 #       IMAGED=/home/hellanottar/code/aneurism-fsi/meshes/final_mesh_200k.h5,\
 #       IMAGED_TAGGED=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
 #       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_PREFIX=predeform_200k \
@@ -51,7 +58,7 @@ IMAGED=${IMAGED:-$REPO/meshes/final_mesh_100k.h5}
 IMAGED_TAGGED=${IMAGED_TAGGED:-$REPO/new_meshes/$(basename "${IMAGED%.h5}")_tagged.xdmf}
 RUN_PREFIX=${RUN_PREFIX:-predeform_$(basename "${IMAGED%.h5}")}
 WORK=${WORK:-$RUNS/${RUN_PREFIX}_iterations}
-N_ITER=${N_ITER:-3}
+N_ITER=${N_ITER:-1}
 OMEGA=${OMEGA:-1.0}
 START=${START:-0}
 START_MESH=${START_MESH:-$IMAGED}
@@ -124,6 +131,14 @@ for ((k = START; k < START + N_ITER; k++)); do
     python -u predeform_iterate.py update "$IMAGED" "$mesh" "$dir/vasp" "$WORK/it$((k + 1))/${STEM}_predeformed.h5" \
         --omega "$OMEGA" ${FIRST:+--first "$FIRST"} --tagged-mesh "$IMAGED_TAGGED"
 done
+
+# The last mesh, X_{START + N_ITER}, which the loop wrote but did not tag: tagged and checked here, for the main run
+last=$WORK/it$((START + N_ITER))
+if [[ ! -f $last/${STEM}_predeformed_tagged.xdmf ]]; then
+    python -u make_tagged_mesh.py "$last/${STEM}_predeformed.h5" "$last/${STEM}_predeformed_tagged.xdmf"
+fi
+python -u predeform_check.py quality "$IMAGED" "$last/${STEM}_predeformed.h5"
+echo "=== X_$((START + N_ITER)) for the main run: $last/${STEM}_predeformed_tagged.xdmf"
 
 # A login shell runs ~/.bash_logout at exit, which fails without a terminal on eX3 (see jobs/aneurismFSI.sh)
 set +e

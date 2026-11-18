@@ -127,6 +127,8 @@ def solve(
     lambda_s=None,
     solid_material="stvk",
     mooney_rivlin_3=None,
+    robin_k_s=0.0,
+    robin_c_s=0.0,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
     p_in_max=5333.0,  # (40 mmHg)
@@ -244,11 +246,43 @@ def solve(
     the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
     jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
 
+    VaSP's ``predeform.py`` also has another wall, which the main run need not share (measurement caveat 16):
+
+    - ``solid_material="mooney_rivlin_3"``: the compressible three-term Mooney-Rivlin solid of
+      ``xfsi_solver.fsi.materials.Solid.MR3_piola``, with the coefficients ``mooney_rivlin_3``, a dict of
+      ``"C10"``, ``"C01"`` and ``"C11"`` in Pa and optionally ``"D1"`` in 1/Pa. Without ``"D1"``, the bulk
+      modulus 2 / D1 is lambda_s + 2 mu_s / 3, as in turtleFSI's ``W_Mooney_Rivlin``, whose energy this is.
+      ``predeform.py`` has C10 = 0, C01 = 0.02 MPa and C11 = 1.8 MPa. The default, ``"stvk"``, is the
+      St. Venant-Kirchhoff wall of ``mu_s`` and ``lambda_s`` (or ``nu_s``).
+    - ``robin_k_s`` and ``robin_c_s``: a Robin condition on the free outer surface of the wall
+      (``FacetTag.OUTER_FREE``, which is VaSP's outer wall inside the FSI sphere), the traction
+      -(k_s u_s + c_s v) of an elastic and viscous support (Moireau et al., Biomech. Model. Mechanobiol. 11,
+      2012), in Pa/m and Pa s/m, with the theta weighting of the solid stress, as in turtleFSI's
+      ``solid.py``. ``predeform.py`` has k_s = 1e5 and c_s = 10; the default, 0 and 0, is traction free.
+
+    The output, the restart checkpoints and the snapshots are VTKHDF files (``xfsi_solver.tools.vtkhdf``):
+    u, v and p at the nodes of the mesh, with the cell tags and the owning rank of each cell, p being 0 on
+    the solid cells. With ``output_every``, the state is written to ``output_path`` every ``output_every``
+    steps; a restart writes to ``output_path`` renamed by
+    ``xfsi_solver.tools.checkpoint.restart_output_path``. Checkpoints and snapshots of earlier runs, as
+    io4dolfinx ``.bp`` files, are read as well.
+
     With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is also
     kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, by
     ``xfsi_solver.tools.checkpoint.SnapshotWriter``, from which a run starts with ``initial_state_dir``.
     A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
-    to the step it resumes from. ``solve`` returns the Newton statistics of the run, as
+    to the step it resumes from.
+
+    With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
+    Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
+    ``xfsi_solver.tools.skip_dirichlet_lifting``; the lifting by the no-slip condition, exactly zero, cost
+    about a Jacobian assembly on the wall in every residual. The iterates differ from those with the
+    lifting only in the first Newton step of a time step, and agree to the Newton tolerance.
+
+    Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
+    (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
+    ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
+    ``solve`` returns the Newton statistics of the run and these ranges per step, as
     ``threeDfsi_simplified.solve`` does.
     """
     if inflow not in ("parabolic", "womersley"):
@@ -379,9 +413,21 @@ def solve(
     fluid_entities, solid_entities = idata[:, :2], idata[:, 2:]
 
     new_measure_fluid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_fluid, fluid_entities.flatten())])
-    new_measure_solid = ufl.Measure("ds", domain=mesh, subdomain_data=[(new_tag_solid, solid_entities.flatten())])
+    # The exterior facets of the free outer surface of the wall, as (cell, local facet) pairs, for the Robin
+    # condition: a form takes the subdomain data of one measure per integral type, so they join the solid
+    # side of the interface in one.
+    new_tag_outer = 103
+    outer_entities = dolfinx.fem.compute_integration_domains(
+        dolfinx.fem.IntegralType.exterior_facet, mesh.topology, facet_tags.find(FacetTag.OUTER_FREE)
+    )
+    new_measure_solid = ufl.Measure(
+        "ds",
+        domain=mesh,
+        subdomain_data=[(new_tag_solid, solid_entities.flatten()), (new_tag_outer, outer_entities.flatten())],
+    )
     ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
     ds_fsi_solid = new_measure_solid(new_tag_solid)
+    ds_outer_free = new_measure_solid(new_tag_outer)
 
     gdim = mesh.geometry.dim
 
@@ -677,6 +723,15 @@ def solve(
 
     # Pressure load driving solid
     residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+
+    if robin_k_s != 0.0 or robin_c_s != 0.0:
+        # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
+        # by theta as the solid stress is, with u_s condensed in v, as turtleFSI's solid.py writes it with the
+        # displacement unknown.
+        k_s = dolfinx.fem.Constant(mesh, float(robin_k_s))
+        c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
+        residual += theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
+        residual += (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -1036,6 +1091,10 @@ def solve(
             "rho_s": float(rho_s.value),
             "mu_s": float(mu_s.value),
             "lambda_s": float(lambda_s.value),
+            "solid_material": solid_material,
+            "mooney_rivlin_3": mooney_rivlin_3,
+            "robin_k_s": robin_k_s,
+            "robin_c_s": robin_c_s,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1241,6 +1300,8 @@ def solve(
         )
     else:
         solid_description = f"St. Venant-Kirchhoff, mu_s = {float(mu_s.value):g}, lambda_s = {lambda_s_val:g}"
+    if robin_k_s != 0.0 or robin_c_s != 0.0:
+        solid_description += f"; Robin outer wall, k_s = {robin_k_s:g} Pa/m, c_s = {robin_c_s:g} Pa s/m"
     if J_solid_per_step:
         J_description = (
             f"solid [{min(r[0] for r in J_solid_per_step):.6f}, {max(r[1] for r in J_solid_per_step):.6f}], "

@@ -325,6 +325,8 @@ def solve(
         cell_tags=cell_tags,
     )
 
+    # One VTKHDF file of u, v and p, with the cell tags and owning ranks; the mesh does not move (the
+    # displacement is the field u), so it is written once, with the first time.
     writers = []
     if output_every is not None:
         writers = [VTKHDFWriter(output_path, mesh, checkpoint_fields, submeshes, cell_tags)]
@@ -763,6 +765,9 @@ def solve(
     PETSc.Sys.Print()
     mesh.comm.barrier()
 
+    # Decimals of t in the step print: those of dt, so that every step shows a different time
+    t_decimals = len(np.format_float_positional(dt_val, trim="-").partition(".")[2])
+
     first_step = step
     num_newton_iterations = 0
     num_linear_iterations = 0
@@ -781,7 +786,7 @@ def solve(
         u_s_old.x.array[:] = u_s.x.array[:]
         u_f_old.x.array[:] = u_f.x.array[:]
 
-        PETSc.Sys.Print(f"\n{t = :.3f}")
+        PETSc.Sys.Print(f"\nt = {t:.{t_decimals}f}")
 
         if newton_log_path is not None:
             newton_log.start_step(t)
@@ -921,10 +926,11 @@ def main():
     )
     args = parser.parse_args()
 
-    mesh_path = "data/meshes/fsi3d/mesh_sec_medium.xdmf"
-    run_name = "threeDfsi_simplified_medium"
-    dt_val = 0.004
-    T = 10.0 + 8 * dt_val
+    mesh_path = "new_meshes/final_mesh_100k_tagged.xdmf"
+    run_name = "aneurismFSI_final_mesh_100k"
+    dt_val = 0.0001
+    T = 1.0 + 4 * dt_val
+    T = 0.0 + 4 * dt_val
     output_path = f"output/pv/{run_name}.vtkhdf"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
@@ -939,13 +945,10 @@ def main():
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
-    # requires_v_sub_IS = False
-    solver_options = MUMPS_ON_SOLID
-    requires_v_sub_IS = True
-    restart = args.restart
-    initial_state_dir = args.initial_state_dir
-    if not initial_state_dir:
-        initial_state_dir = "output/checkpoints/threeDfsi_mixed_medium"
+    # solver_options = MUMPS_ON_SOLID
+    # requires_v_sub_IS = True
+    solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
+    requires_v_sub_IS = False
     solve(
         mesh_path=mesh_path,
         T=T,
@@ -963,8 +966,8 @@ def main():
         mesh_motion_max_quadrature_degree=mesh_motion_max_quadrature_degree,
         solver_options=solver_options,
         requires_v_sub_IS=requires_v_sub_IS,
-        restart=restart,
-        initial_state_dir=initial_state_dir,
+        restart=args.restart,
+        initial_state_dir=args.initial_state_dir,
     )
 
     if MPI.COMM_WORLD.rank == 0:

@@ -2,10 +2,13 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Tests of vasp_export.py on tiny VTX files, written by dolfinx on one and on two ranks in a subprocess.
+"""Tests of vasp_export.py on tiny output files, written on one and on two ranks in a subprocess: VTX files by
+dolfinx, as aneurismFSI.py wrote them before fenicsx_fsi_solver 4b538e0, and VTKHDF files by
+xfsi_solver.tools.vtkhdf.VTKHDFWriter, as it writes them since.
 
 Run serially, ``python -m pytest test_vasp_export.py``; the tests start the MPI writers themselves. This
-file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.bp> <t> ...``.
+file is also the writer: ``python test_vasp_export.py <mesh.h5> <out.bp> <out_p.bp> <offset> <t> ...``, or
+with ``<out.vtkhdf> none`` in place of the two VTX files. The VTKHDF writer needs io4dolfinx >= 1.5.1.
 """
 
 import json
@@ -27,6 +30,7 @@ from vasp_export import (
     padding_times,
     parse_run_info,
     read_legacy_mesh,
+    vtkhdf_steps,
     vtx_steps,
 )
 
@@ -115,15 +119,65 @@ def write_vtx(mesh_path, out, out_p, times, offset=0.0):
             writer_p.write(t)
 
 
+def write_vtkhdf(mesh_path, out, times, offset=0.0):
+    """Write u, v (P2, parent mesh) and p (P1, fluid submesh) to one VTKHDF file, as aneurismFSI.solve does."""
+    import dolfinx
+    from mpi4py import MPI
+    from xfsi_solver.tools.vtkhdf import VTKHDFWriter
+
+    comm = MPI.COMM_WORLD
+    mesh, cell_tags = read_dolfinx_mesh(mesh_path, comm)
+    fluid_mesh, fluid_cell_map, _, _ = dolfinx.mesh.create_submesh(mesh, 3, cell_tags.find(FLUID))
+    V = dolfinx.fem.functionspace(mesh, ("Lagrange", 2, (3,)))
+    P = dolfinx.fem.functionspace(fluid_mesh, ("Lagrange", 1))
+    u, v, p = dolfinx.fem.Function(V, name="u"), dolfinx.fem.Function(V, name="v"), dolfinx.fem.Function(P, name="p")
+    writer = VTKHDFWriter(out, mesh, [u, v, p], [(fluid_mesh, fluid_cell_map)], cell_tags)
+    for t in times:
+        u.interpolate(lambda x, t=t: u_exact(x, t) + offset)
+        v.interpolate(lambda x, t=t: v_exact(x, t) + offset)
+        p.interpolate(lambda x, t=t: p_exact(x, t) + offset)
+        writer.write(t)
+
+
+def read_dolfinx_mesh(mesh_path, comm):
+    """The legacy mesh as a dolfinx mesh, read from an XDMF file as aneurismFSI.solve reads its mesh, and its cell
+    tags (FLUID, SOLID)."""
+    import basix.ufl
+    import dolfinx
+    import ufl
+
+    with h5py.File(mesh_path, "r") as f:
+        x = f["mesh/coordinates"][:] if comm.rank == 0 else np.zeros((0, 3))
+        cells = f["mesh/topology"][:] if comm.rank == 0 else np.zeros((0, 4), dtype=np.int64)
+        domains = f["domains/values"][:]
+    element = ufl.Mesh(basix.ufl.element("Lagrange", "tetrahedron", 1, shape=(3,)))
+    created = dolfinx.mesh.create_mesh(comm, cells=cells, x=x, e=element)
+    n_local = created.topology.index_map(3).size_local
+    original = created.topology.original_cell_index[:n_local]
+    tags = dolfinx.mesh.meshtags(created, 3, np.arange(n_local, dtype=np.int32), domains[original].astype(np.int32))
+    created.name = "mesh"
+    tags.name = "cell_tags"
+    xdmf = Path(mesh_path).with_suffix(f".{comm.size}.xdmf")
+    with dolfinx.io.XDMFFile(comm, xdmf, "w") as f:
+        f.write_mesh(created)
+        f.write_meshtags(tags, created.geometry)
+    with dolfinx.io.XDMFFile(comm, xdmf, "r") as f:
+        mesh = f.read_mesh(name="mesh")
+        cell_tags = f.read_meshtags(mesh, name="cell_tags")
+    return mesh, cell_tags
+
+
 def run_writer(mesh_path, out, out_p, times, nproc, offset=0.0):
     mpiexec = Path(sys.base_prefix) / "bin" / "mpiexec"
     command = [str(mpiexec) if mpiexec.exists() else "mpiexec", "-n", str(nproc), sys.executable, __file__]
-    command += [str(mesh_path), str(out), str(out_p), str(offset)] + [repr(t) for t in times]
+    command += [str(mesh_path), str(out), str(out_p or "none"), str(offset)] + [repr(t) for t in times]
     # One thread per rank: otherwise each rank's BLAS starts threads of its own
     env = os.environ | {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
-    # The script runs from tests/, so put the repository root, with vasp_export.py, on its path
-    root = str(Path(__file__).parent.parent)
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+    # The script runs from tests/, so put the repository root, with vasp_export.py, and the pinned
+    # fenicsx_fsi_solver, for the VTKHDF writer, on its path, as conftest.py does for the tests
+    root = Path(__file__).parent.parent
+    paths = [str(root), str(root / "external" / "fenicsx_fsi_solver" / "src"), env.get("PYTHONPATH")]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, paths))
     subprocess.run(command, check=True, env=env)
 
 
@@ -335,7 +389,7 @@ def test_run_dir(tmp_path, mesh_path):
     out = tmp_path / "vasp"
     assert export(tmp_path, mesh_path, out) == [0.1, 0.2, 0.3]
     variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
-    assert (variables["dt"], variables["solver_dt"], variables["vtx_save_every"]) == (0.1, 0.05, 2)
+    assert (variables["dt"], variables["solver_dt"], variables["output_every"]) == (0.1, 0.05, 2)
     # The tagged mesh of the run record is not here: the sphere of the ICA meshes
     assert variables["fsi_region"] == FSI_REGION
     # No fluid in the run record: solve()'s defaults
@@ -396,6 +450,94 @@ def test_wrong_mesh(tmp_path, mesh_path):
         export(tmp_path / "run.bp", other, tmp_path / "vasp")
 
 
+# --- VTKHDF output -------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("nproc", [1, 2])
+def test_export_vtkhdf(tmp_path, mesh_path, nproc):
+    """VTKHDF output, each node once and p at every node (0 outside the fluid), exports as VTX output does."""
+    times = [0.1, 0.2, 0.3]
+    run_writer(mesh_path, tmp_path / "run.vtkhdf", None, times, nproc)
+    mesh = read_legacy_mesh(mesh_path)
+    _, (points, _), _ = next(vtkhdf_steps(tmp_path / "run.vtkhdf", []))
+    assert len(points) == len(mesh.p2_points)
+    for save_deg in (1, 2):
+        out = tmp_path / f"vasp{save_deg}"
+        assert export(tmp_path / "run.vtkhdf", mesh_path, out, save_deg=save_deg) == times
+        n_written = len(mesh.coordinates) if save_deg == 1 else len(mesh.p2_points)
+        for k, t in enumerate(times):
+            x, u = read_step(out, "displacement", k)
+            _, v = read_step(out, "velocity", k)
+            assert len(x) == n_written
+            np.testing.assert_allclose(u, u_exact(x.T, t).T, atol=1e-13)
+            np.testing.assert_allclose(v, v_exact(x.T, t).T, atol=1e-13)
+            xp, p = read_step(out, "pressure", k)
+            np.testing.assert_array_equal(xp, mesh.coordinates)
+            fluid = np.zeros(len(xp), dtype=bool)
+            fluid[mesh.vertices_of(FLUID)] = True
+            np.testing.assert_allclose(p[fluid, 0], p_exact(xp[fluid].T, t), atol=1e-13)
+            np.testing.assert_array_equal(p[~fluid, 0], 0.0)
+
+
+def test_export_vtkhdf_matches_vtx(tmp_path, mesh_path):
+    """The VaSP folders of the same fields written as VTX and as VTKHDF are the same."""
+    times = [0.1, 0.2]
+    run_writer(mesh_path, tmp_path / "run.bp", tmp_path / "run_p.bp", times, 2)
+    run_writer(mesh_path, tmp_path / "run.vtkhdf", None, times, 2)
+    export(tmp_path / "run.bp", mesh_path, tmp_path / "a")
+    export(tmp_path / "run.vtkhdf", mesh_path, tmp_path / "b")
+    for field in ["displacement", "velocity", "pressure"]:
+        for k in range(len(times)):
+            xa, a = read_step(tmp_path / "a", field, k)
+            xb, b = read_step(tmp_path / "b", field, k)
+            np.testing.assert_array_equal(xa, xb)
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-13)
+
+
+def test_join_restart_vtkhdf(tmp_path, mesh_path):
+    """A VTKHDF restart file, <stem>_from_t<t>.vtkhdf, takes over from its first step."""
+    run_writer(mesh_path, tmp_path / "run.vtkhdf", None, [0.1, 0.2, 0.3, 0.4], 1)
+    offset = 100.0
+    run_writer(mesh_path, tmp_path / "run_from_t0.3000.vtkhdf", None, [0.4, 0.5], 2, offset)
+    written = export(tmp_path / "run.vtkhdf", mesh_path, tmp_path / "vasp", pad=False)
+    assert written == [0.1, 0.2, 0.3, 0.4, 0.5]
+    for k, t in enumerate(written):
+        x, v = read_step(tmp_path / "vasp", "velocity", k)
+        np.testing.assert_allclose(v, v_exact(x.T, t).T + (offset if t > 0.35 else 0.0), atol=1e-12)
+
+
+def test_run_dir_vtkhdf(tmp_path, mesh_path):
+    """A run directory of jobs/aneurismFSI.sh since VTKHDF: <run>.vtkhdf in pv/, output_every in run_info.txt,
+    and a Mooney-Rivlin solid with a Robin wall, which default_variables.json names as turtleFSI does."""
+    name = "aneurismFSI_tiny"
+    (tmp_path / "pv").mkdir()
+    run_writer(mesh_path, tmp_path / "pv" / f"{name}.vtkhdf", None, [0.1, 0.2, 0.3], 1)
+    run_info = (
+        RUN_INFO.format(name=name, tagged="/home/x/mesh_tagged.xdmf")
+        .replace(f"{name}/pv/{name}.bp", f"{name}/pv/{name}.vtkhdf")
+        .replace(f'    output_path_p="/home/x/runs/{name}/pv/{name}_p.bp",\n', "")
+        .replace("    vtx_save_every=2,", "    output_every=2,")
+        .replace(
+            "    restart=False,",
+            '    solid_material="mooney_rivlin_3",\n'
+            '    mooney_rivlin_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6},\n'
+            "    robin_k_s=1.0e5,\n    robin_c_s=10.0,\n    restart=False,",
+        )
+    )
+    (tmp_path / "run_info.txt").write_text(run_info)
+    out = tmp_path / "vasp"
+    assert export(tmp_path, mesh_path, out) == [0.1, 0.2, 0.3]
+    variables = json.loads((out / "Checkpoint" / "default_variables.json").read_text())
+    assert (variables["dt"], variables["solver_dt"], variables["output_every"]) == (0.1, 0.05, 2)
+    solid = variables["solid_properties"][0]
+    assert solid["material_model"] == "MooneyRivlin"
+    assert (solid["C01"], solid["C10"], solid["C11"]) == (0.02e6, 0.0, 1.8e6)
+    assert (variables["robin_bc"], variables["k_s"], variables["c_s"]) == (True, [1.0e5], [10.0])
+
+
 if __name__ == "__main__":
     mesh_arg, out_arg, out_p_arg, offset_arg, *times_arg = sys.argv[1:]
-    write_vtx(mesh_arg, out_arg, out_p_arg, [float(t) for t in times_arg], float(offset_arg))
+    if Path(out_arg).suffix == ".vtkhdf":
+        write_vtkhdf(mesh_arg, out_arg, [float(t) for t in times_arg], float(offset_arg))
+    else:
+        write_vtx(mesh_arg, out_arg, out_p_arg, [float(t) for t in times_arg], float(offset_arg))

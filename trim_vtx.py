@@ -1,5 +1,8 @@
 """Copy the time steps in [t_min, t_max] of a VTX (ADIOS2 BP) file of dolfinx to a new, smaller BP4 file.
 
+For the VTX output of runs before fenicsx_fsi_solver 4b538e0; aneurismFSI.py now writes VTKHDF, which this
+does not read.
+
 A file written with VTXMeshPolicy.reuse, as by aneurismFSI.py, has the mesh only in its first step, so
 the last mesh before t_min is written into the first copied step. The blocks of the writing ranks are
 kept as they are, so ParaView reads the copy as the original. Run in serial, e.g.

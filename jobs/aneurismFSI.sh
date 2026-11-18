@@ -47,6 +47,8 @@
 # works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
 # earlier runs, in .bp files, are still read for restarts and INITIAL_STATE_RUN. The old VTX output converts
 # with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. VTKHDF needs io4dolfinx >= 1.5.1.
+# A run from before then cannot be restarted (RESTART=True): its QoI file lacks the det(F) columns, which
+# solve() refuses to append to. Continue it as a new run from its checkpoints, with INITIAL_STATE_RUN.
 #
 # SKIP_DIRICHLET_LIFTING=True, the default, assembles the residual without lifting the Dirichlet conditions of
 # v, whose lifting by the no-slip wall cost about a Jacobian assembly on the wall in every residual; False

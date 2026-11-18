@@ -1,4 +1,4 @@
-"""Convert the VTX output of an aneurismFSI.py run into a VaSP run folder.
+"""Convert the output of an aneurismFSI.py run, VTKHDF or VTX, into a VaSP run folder.
 
 VaSP's post-processing (https://github.com/KVSlab/VaSP, v1.1, from ``vasp-refine-mesh`` on) reads the
 output of turtleFSI. This script writes our output in that layout, so those commands run on it unchanged:
@@ -17,16 +17,21 @@ coordinates of the mesh (sub-project 06):
     python vasp_export.py <predeform run_dir> meshes/final_mesh_100k.h5 <out> --save-deg 1
     vasp-predeform-mesh --folder <out> --mesh-path meshes/final_mesh_100k.h5   # in VaSP's environment
 
-Usage, in our environment (it needs adios2, h5py, numpy and scipy; VaSP's environment has no adios2):
+Usage, in our environment (it needs h5py, numpy and scipy, and adios2 for VTX files; VaSP's environment has
+no adios2):
 
     python vasp_export.py <run_dir> meshes/final_mesh_100k.h5 ~/aneurismFSI_vasp/100k
-    python vasp_export.py run.bp meshes/final_mesh_100k.h5 out --p run_p.bp [--t-min 0.9 --t-max 1 --stride 2]
+    python vasp_export.py run.vtkhdf meshes/final_mesh_100k.h5 out [--t-min 0.9 --t-max 1 --stride 2]
+    python vasp_export.py run.bp meshes/final_mesh_100k.h5 out --p run_p.bp
 
-``<run_dir>`` is a run directory of jobs/aneurismFSI.sh, with the VTX files in ``pv/`` and ``run_info.txt``.
-A ``.bp`` path is the (u, v) file instead, with the p file next to it as ``<stem>_p.bp`` or given by
-``--p``; ``--p none`` skips the pressure. Restarted runs wrote ``<stem>_from_t<t>.bp`` next to the first
-file (``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the later file taking over
-from its first time.
+``<run_dir>`` is a run directory of jobs/aneurismFSI.sh, with the output in ``pv/`` and ``run_info.txt``.
+Since fenicsx_fsi_solver 4b538e0 the output is one VTKHDF file, ``<run>.vtkhdf``, of u, v and p at the P2
+nodes, each node once. Runs before it wrote VTX files: u and v in ``<run>.bp`` and p in ``<run>_p.bp``, each
+block of a rank with its ghost nodes. A ``.vtkhdf`` or ``.bp`` path is the (u, v) file instead of a run
+directory; p is read from the same VTKHDF file, or from the VTX file next to it as ``<stem>_p.bp``, or from the
+file given by ``--p``; ``--p none`` skips the pressure. Restarted runs wrote ``<stem>_from_t<t>.vtkhdf`` (or
+``.bp``) next to the first file (``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the
+later file taking over from its first time.
 
 VaSP's ``fsi_region``, the sphere its spectra sample in, comes from the ``<tagged>_tags.json`` that
 make_tagged_mesh.py writes next to the run's tagged mesh: that given by ``--tagged-mesh``, or else the
@@ -52,36 +57,34 @@ and z components.
 
 Point order: the points of velocity.h5 and displacement.h5 are the vertices of the legacy mesh, in its
 order, then the midpoints of its edges, (a + b) / 2 as dolfin's refine() computes them. On the 100k mesh,
-vasp-refine-mesh finds its refined mesh numbered as velocity.h5 already, with equal coordinates. The VTX
-points (our P2 dofs, block by rank, with ghosts) are matched to these by coordinates, which differ by
-rounding, about 1e-17 m, once per VTX file. The points of pressure.h5 are the vertices of the legacy mesh,
-as turtleFSI writes a P1 pressure with save_deg = 2: our pressure lives on the fluid submesh, so it is 0 at
-the vertices of the solid only.
+vasp-refine-mesh finds its refined mesh numbered as velocity.h5 already, with equal coordinates. The points
+of the output (our P2 nodes: in VTKHDF each once, in VTX block by rank, with ghosts) are matched to these by
+coordinates, which differ by rounding, about 1e-17 m, once per file. The points of pressure.h5 are the
+vertices of the legacy mesh, as turtleFSI writes a P1 pressure with save_deg = 2: our pressure lives on the
+fluid submesh, so it is 0 at the vertices of the solid only.
 
 Time steps: VaSP assumes the series starts at t = dt * save_step and is evenly spaced, and its h5py tools
 (vasp-create-spectrum and the others) index the series by t / dt. So ``dt`` in default_variables.json is
-the time between the written steps and ``save_step`` is 1; the solver's own dt and VTX interval are kept
-as ``solver_dt`` and ``vtx_save_every`` when the run record has them. A series that starts later, such as
-a window t in [0.9, 1], gets padding entries in the XDMF files from t = dt on, pointing to
-``<field>_padding.h5``, which reads as NaN and takes no space; ParaView shows NaN before t0.
+the time between the written steps and ``save_step`` is 1; the solver's own dt and output interval are kept
+as ``solver_dt`` and ``output_every`` (``vtx_save_every`` before VTKHDF) when the run record has them. A
+series that starts later, such as a window t in [0.9, 1], gets padding entries in the XDMF files from t = dt
+on, pointing to ``<field>_padding.h5``, which reads as NaN and takes no space; ParaView shows NaN before t0.
 vasp-create-hdf5 starts at index int(st / dt) - 1, which with ``-st t0`` can round down to the padding
 step before t0 (0.3 / 0.1 = 2.9999999999999996): hence ``-st t0 + dt/2``. Without ``-st`` it starts at
 the padding and writes NaN.
 """
 
 import argparse
+import ast
 import json
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-import adios2
 import h5py
 import numpy as np
 from scipy.spatial import cKDTree
-
-from trim_vtx import read_variable
 
 # Parameters of aneurismFSI.solve (its defaults) that VaSP's post-processing reads. rho_f and mu_f are taken
 # from the run record instead when it has them (BCS=vasp runs have rho_f = 1000, see parse_run_info).
@@ -183,13 +186,67 @@ def match_points(points, targets, priority=None, rtol=1e-9):
     return src
 
 
-# --- VTX input ---------------------------------------------------------------------------------------------
+# --- Run output: VTKHDF and VTX ----------------------------------------------------------------------------
+
+VTKHDF_SUFFIX = ".vtkhdf"
+VTKHDF_GRID = "VTKHDF/mesh"
+
+
+def series_steps(path, fields, want=lambda t: True):
+    """Yield (t, mesh, values) for each step of an output file, by its suffix: VTKHDF or VTX."""
+    if Path(path).suffix == VTKHDF_SUFFIX:
+        return vtkhdf_steps(path, fields, want)
+    return vtx_steps(path, fields, want)
+
+
+def series_times(path):
+    """The times of the steps of an output file, VTKHDF or VTX."""
+    if Path(path).suffix == VTKHDF_SUFFIX:
+        return vtkhdf_times(path)
+    return vtx_times(path)
+
+
+def vtkhdf_times(path):
+    """The times of the steps of a VTKHDF file of xfsi_solver.tools.vtkhdf."""
+    with h5py.File(path, "r") as f:
+        return [float(t) for t in f[f"{VTKHDF_GRID}/Steps/Values"][:]]
+
+
+def vtkhdf_steps(path, fields, want=lambda t: True):
+    """Yield (t, mesh, values) for each step of a VTKHDF file of xfsi_solver.tools.vtkhdf, as vtx_steps does:
+    ``mesh`` is (points, None) at the first step and where the points change (they do not, the mesh being
+    fixed), else None. Each node is stored once, so there are no ghosts."""
+    with h5py.File(path, "r") as f:
+        grid = f[VTKHDF_GRID]
+        steps = grid["Steps"]
+        times = steps["Values"][:]
+        point_offsets = steps["PointOffsets"][:]
+        num_points = grid["NumberOfPoints"][:]
+        for i, t in enumerate(times):
+            t = float(t)
+            mesh = None
+            if i == 0 or point_offsets[i] != point_offsets[i - 1]:
+                mesh = (grid["Points"][point_offsets[i] : point_offsets[i] + num_points[i]], None)
+            if not want(t):
+                yield t, mesh, None
+                continue
+            values = {}
+            for name in fields:
+                if name not in grid["PointData"]:
+                    raise KeyError(f"{path} has no point data {name}, only {sorted(grid['PointData'])}")
+                start = steps["PointDataOffsets"][name][i]
+                values[name] = grid["PointData"][name][start : start + num_points[i]].reshape(num_points[i], -1)
+            yield t, mesh, values
 
 
 def vtx_steps(path, fields, want=lambda t: True):
     """Yield (t, mesh, values) for each step of a VTX file: ``values`` maps each of ``fields`` to an array
     of all blocks, or is None where ``want(t)`` is false, and ``mesh`` is (geometry, ghost) of all blocks
     when the step holds the mesh, else None."""
+    import adios2
+
+    from trim_vtx import read_variable
+
     adios = adios2.Adios()
     io = adios.declare_io("vasp_export")
     reader = io.open(str(path), adios2.bindings.Mode.Read)
@@ -224,6 +281,10 @@ def vtx_steps(path, fields, want=lambda t: True):
 
 def vtx_times(path):
     """The times of the steps of a VTX file, read without the fields."""
+    import adios2
+
+    from trim_vtx import read_variable
+
     adios = adios2.Adios()
     io = adios.declare_io("vasp_export_times")
     reader = io.open(str(path), adios2.bindings.Mode.Read)
@@ -238,20 +299,20 @@ def vtx_times(path):
 
 
 def restart_files(path):
-    """``path`` and the files ``<stem>_from_t<t>.bp`` of its restarts next to it."""
+    """``path`` and the files ``<stem>_from_t<t><suffix>`` of its restarts next to it."""
     path = Path(path)
-    pattern = re.compile(re.escape(path.stem) + r"_from_t[0-9.eE+-]+\.bp$")
+    pattern = re.compile(re.escape(path.stem) + r"_from_t[0-9.eE+-]+" + re.escape(path.suffix) + "$")
     return [path] + sorted(p for p in path.parent.iterdir() if pattern.fullmatch(p.name))
 
 
 def join_series(files, t_min=-np.inf, t_max=np.inf, stride=1, tol=1e-9):
-    """The steps to write from the VTX ``files`` of one run and its restarts, as a list of (file, times).
+    """The steps to write from the output ``files`` of one run and its restarts, as a list of (file, times).
 
     The files are ordered by their first time, and each is used up to the first time of the next, so a
     restart replaces the steps that the run before it wrote after the checkpoint it restarted from. Of
     the steps in [t_min, t_max], every ``stride``-th is kept.
     """
-    series = sorted(((vtx_times(f), Path(f)) for f in files), key=lambda s: s[0][0] if s[0] else np.inf)
+    series = sorted(((series_times(f), Path(f)) for f in files), key=lambda s: s[0][0] if s[0] else np.inf)
     series = [(times, f) for times, f in series if times]
     selected = []
     for i, (times, f) in enumerate(series):
@@ -347,9 +408,10 @@ class SeriesWriter:
 
 
 def convert_series(plan, fields, writers, targets, fill=None, check_coverage=None, num_written=None):
-    """Write the steps of ``plan`` (from join_series) of each VTX ``fields`` name with ``writers[name]``.
+    """Write the steps of ``plan`` (from join_series) of each ``fields`` name with ``writers[name]``.
 
-    The VTX points are matched to ``targets`` once per file, from its first step, which holds the mesh.
+    The points of the output files (VTKHDF or VTX) are matched to ``targets`` once per file, from its first
+    step, which holds the mesh.
     Targets with no point get ``fill``; ``check_coverage(src)`` may check which targets have one. With
     ``num_written``, only the values at the first ``num_written`` targets are written.
     """
@@ -361,7 +423,7 @@ def convert_series(plan, fields, writers, targets, fill=None, check_coverage=Non
         def want(t, wanted=wanted):
             return abs(t - wanted[0]) <= 1e-9
 
-        for t, mesh, values in vtx_steps(path, fields, want):
+        for t, mesh, values in series_steps(path, fields, want):
             if mesh is not None:
                 geometry, ghost = mesh
                 src = match_points(geometry, targets, priority=ghost)
@@ -403,14 +465,17 @@ def parse_run_info(path):
     written as a quotient, as the job script writes ``nu_f=3.5e-3 / 1000.0``."""
     text = Path(path).read_text()
     found = {}
-    keys = ["mesh_path", "output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "p_in_max", "U_in"]
-    for key in keys + ["rho_f", "nu_f"]:
+    keys = ["mesh_path", "output_path", "output_path_p", "T", "dt_val", "vtx_save_every", "output_every"]
+    keys += ["p_in_max", "U_in", "rho_f", "nu_f", "solid_material", "mooney_rivlin_3", "robin_k_s", "robin_c_s"]
+    for key in keys:
         values = re.findall(rf"^\s*{key}=(.+?),?$", text, flags=re.MULTILINE)
         if values:
             value = values[-1].strip().strip('"')
             try:
-                if key in ("mesh_path", "output_path", "output_path_p"):
+                if key in ("mesh_path", "output_path", "output_path_p", "solid_material"):
                     found[key] = value
+                elif key == "mooney_rivlin_3":
+                    found[key] = ast.literal_eval(value)
                 elif (quotient := re.fullmatch(r"(\S+)\s*/\s*(\S+)", value)) is not None:
                     found[key] = float(quotient[1]) / float(quotient[2])
                 else:
@@ -481,18 +546,39 @@ def default_variables(interval, t_end, run_info, fsi_region, save_deg=2):
         "converted_by": "aneurism-fsi vasp_export.py",
         "pressure_on_solid": "0 (our pressure lives on the fluid only)",
     }
+    if run_info.get("solid_material") == "mooney_rivlin_3" and isinstance(run_info.get("mooney_rivlin_3"), dict):
+        # turtleFSI's MooneyRivlin, whose energy is that of the run, with the bulk modulus of mu_s and lambda_s
+        # unless the run gave D1
+        coefficients = run_info["mooney_rivlin_3"]
+        variables["solid_properties"][0].update(
+            {"material_model": "MooneyRivlin", **{c: coefficients[c] for c in ("C01", "C10", "C11")}}
+        )
+        if "D1" in coefficients:
+            variables["solid_properties"][0]["D1"] = coefficients["D1"]
+    if isinstance(run_info.get("robin_k_s"), float) and (run_info["robin_k_s"] or run_info.get("robin_c_s")):
+        variables.update({"robin_bc": True, "k_s": [run_info["robin_k_s"]], "c_s": [run_info.get("robin_c_s", 0.0)]})
     if "dt_val" in run_info:
         variables["solver_dt"] = run_info["dt_val"]
-    if isinstance(run_info.get("vtx_save_every"), float):
-        variables["vtx_save_every"] = int(run_info["vtx_save_every"])
+    every = output_every(run_info)
+    if every is not None:
+        variables["output_every"] = every
     return variables
 
 
+def output_every(run_info):
+    """The output interval of the run record, in steps: output_every, or vtx_save_every before VTKHDF."""
+    for key in ("output_every", "vtx_save_every"):
+        if isinstance(run_info.get(key), float):
+            return int(run_info[key])
+    return None
+
+
 def find_inputs(source, p_arg):
-    """The (u, v) VTX file, the p VTX file or None, and the run record (or {}) of a run dir or a .bp path."""
+    """The (u, v) output file, the p file or None, and the run record (or {}) of a run dir or of an output file.
+    The p file of a VTKHDF file is the file itself."""
     source = Path(source).expanduser()
     run_info = {}
-    if source.suffix == ".bp":
+    if source.suffix in (".bp", VTKHDF_SUFFIX):
         uv = source
         if (source.parent.parent / "run_info.txt").exists():
             run_info = parse_run_info(source.parent.parent / "run_info.txt")
@@ -504,14 +590,16 @@ def find_inputs(source, p_arg):
         else:
             candidates = [
                 p
-                for p in sorted((source / "pv").glob("*.bp"))
-                if not re.search(r"(_p|_cell_tags|_from_t[0-9.eE+-]+)\.bp$", p.name)
+                for p in sorted([*(source / "pv").glob("*.bp"), *(source / "pv").glob(f"*{VTKHDF_SUFFIX}")])
+                if not re.search(r"(_p|_cell_tags|_from_t[0-9.eE+-]+)\.(bp|vtkhdf)$", p.name)
             ]
             if len(candidates) != 1:
-                raise FileNotFoundError(f"Expected one (u, v) VTX file in {source / 'pv'}, found {candidates}")
+                raise FileNotFoundError(f"Expected one (u, v) output file in {source / 'pv'}, found {candidates}")
             uv = candidates[0]
     if p_arg is not None:
         p = None if p_arg.lower() == "none" else Path(p_arg).expanduser()
+    elif uv.suffix == VTKHDF_SUFFIX:
+        p = uv
     else:
         p = uv.with_name(f"{uv.stem}_p.bp")
         if not p.exists():
@@ -556,10 +644,10 @@ def export(
         times = [t for _, ts in uv_plan for t in ts]
     if np.any(np.abs(steps - interval) > 1e-6 * interval):
         print(f"Warning: uneven time steps between {steps.min()} and {steps.max()}")
-    if "dt_val" in run_info and isinstance(run_info.get("vtx_save_every"), float):
-        expected = run_info["dt_val"] * run_info["vtx_save_every"] * stride
+    if "dt_val" in run_info and output_every(run_info) is not None:
+        expected = run_info["dt_val"] * output_every(run_info) * stride
         if abs(expected - interval) > 1e-6 * interval:
-            print(f"Warning: steps {interval} apart, but dt_val * vtx_save_every * stride = {expected}")
+            print(f"Warning: steps {interval} apart, but dt_val * output_every * stride = {expected}")
     padding = padding_times(times[0], interval) if pad else []
 
     (out / "Mesh").mkdir(parents=True, exist_ok=True)
@@ -567,7 +655,7 @@ def export(
     (out / "Checkpoint").mkdir(exist_ok=True)
     shutil.copyfile(mesh_path, out / "Mesh" / "mesh.h5")
 
-    # The VTX points are matched to all P2 nodes; with save_deg = 1, only those at the vertices are written,
+    # The points of the output are matched to all P2 nodes; with save_deg = 1, only those at the vertices are written,
     # which come first
     p2_points = mesh.p2_points
     if save_deg == 2:
@@ -591,16 +679,29 @@ def export(
     if p_path is not None:
         fluid_vertices = mesh.vertices_of(FLUID_ID)
 
-        def fluid_vertices_only(src):
-            if not np.array_equal(np.flatnonzero(src >= 0), fluid_vertices):
-                raise ValueError(f"The points of {p_path} are not the vertices of the fluid cells")
+        if p_path.suffix == VTKHDF_SUFFIX:
+            # p is stored at every P2 node, 0 outside the fluid: match all of them, and write the vertices,
+            # which come first
+            p_targets, p_num_written = p2_points, len(mesh.coordinates)
+
+            def p_coverage(src):
+                if np.any(src < 0):
+                    raise ValueError(f"{np.count_nonzero(src < 0)} P2 nodes of the mesh have no point in {p_path}")
+
+        else:
+            # A VTX file of p holds the vertices of the fluid cells only
+            p_targets, p_num_written = mesh.coordinates, None
+
+            def p_coverage(src):
+                if not np.array_equal(np.flatnonzero(src >= 0), fluid_vertices):
+                    raise ValueError(f"The points of {p_path} are not the vertices of the fluid cells")
 
         writer = SeriesWriter(out / "Visualization", "pressure", mesh.coordinates, mesh.cells, 1)
         writer.pad(padding)
         p_plan = join_series(restart_files(p_path), times[0], times[-1])
         p_plan = [(f, [t for t in ts if np.min(np.abs(np.array(times) - t)) < 1e-9]) for f, ts in p_plan]
         p_written = convert_series(
-            [s for s in p_plan if s[1]], ["p"], {"p": writer}, mesh.coordinates, 0.0, fluid_vertices_only
+            [s for s in p_plan if s[1]], ["p"], {"p": writer}, p_targets, 0.0, p_coverage, p_num_written
         )
         writer.close()
         if len(p_written) != len(written) or not np.allclose(p_written, written, rtol=0, atol=1e-9):
@@ -618,10 +719,12 @@ def export(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("source", help="run directory of jobs/aneurismFSI.sh, or the (u, v) VTX file")
+    parser.add_argument("source", help="run directory of jobs/aneurismFSI.sh, or its .vtkhdf or (u, v) .bp file")
     parser.add_argument("mesh", help="legacy mesh.h5 the run's mesh was made from")
     parser.add_argument("out", help="VaSP run folder to write")
-    parser.add_argument("--p", help="pressure VTX file (default: <stem>_p.bp next to the (u, v) file), or none")
+    parser.add_argument(
+        "--p", help="pressure file (default: the .vtkhdf file itself, or <stem>_p.bp next to a .bp file), or none"
+    )
     parser.add_argument("--t-min", type=float, default=-np.inf)
     parser.add_argument("--t-max", type=float, default=np.inf)
     parser.add_argument("--stride", type=int, default=1, help="write every stride-th step")

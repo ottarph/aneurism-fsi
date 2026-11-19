@@ -28,9 +28,12 @@ Printed per domain, before and after: the smallest dihedral angle, the cells wit
   sign of a cell volume says nothing about inversion.)
 
 The ``_tags.json`` of the input (FSI sphere, dome, probes) holds for the output too and is copied. Serial only.
-On vasp08_800k the smallest fluid dihedral angle goes from 3.7 to 10.3 degrees in about 30 s; the solid's thin
-inner wall sublayer (7.1 degrees) is not improved, since its flat cells have a vertex on the interface and the
-middle layer is held by the outer one. Refining the result with refine_tagged_mesh.py keeps the angles.
+On vasp08_800k (workstation, 28 s, 0.9 GB) the smallest fluid dihedral angle goes from 3.7 to 10.8 degrees and
+the fluid cells below 15 degrees from 2.09% to 0.06%; the solid's thin inner wall sublayer (7.1 degrees) is not
+improved, since its flat cells have a vertex on the interface and the middle layer is held by the outer one.
+Refining the result with refine_tagged_mesh.py mostly keeps the angles (fluid 8.4 degrees at the smallest, 2 cells
+below 10). Optimizing the refined mesh again is not better: it removes the fluid's cells above 165 degrees but
+takes the solid's smallest angle from 7.1 to 3.9 degrees (4 min, 4.4 GB for 5.1M cells).
 """
 
 import argparse

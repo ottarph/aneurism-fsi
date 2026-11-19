@@ -49,7 +49,7 @@ def test_dihedral_angles_of_known_tetrahedra():
 def test_optimize_improves_angles_and_keeps_surfaces():
     mesh, ct, ft = distorted_box()
     before = angle_summary(mesh, ct)
-    assert all(s["inverted"] == 0 for s in before.values())
+    assert all(s["degenerate"] == 0 for s in before.values())
     # Both domains start with cells below 15 degrees (11.9 and 3.5 degrees at the smallest)
     assert all(s["<15"] > 0 for s in before.values())
     new_mesh, new_ct, new_ft = optimize(mesh, ct, ft, verbosity=0)

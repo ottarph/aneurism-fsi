@@ -23,7 +23,9 @@ Printed per domain, before and after: the smallest dihedral angle, the cells wit
 15 degrees and above 165, and the volume. The checks:
 
 - every input surface triangle is in the output, with the same tag, and the output has no other tagged facets;
-- the volume of each domain is unchanged, and no cell is inverted.
+- the volume of each domain (the sum of the cell volumes) is unchanged, which would not hold if cells folded
+  over each other, and no cell is degenerate. (The cells of VaSP's meshes are not consistently oriented, so the
+  sign of a cell volume says nothing about inversion.)
 
 The ``_tags.json`` of the input (FSI sphere, dome, probes) holds for the output too and is copied. Serial only.
 On vasp08_800k the smallest fluid dihedral angle goes from 3.7 to 10.3 degrees in about 30 s; the solid's thin
@@ -75,13 +77,14 @@ def _geometry(mesh):
 
 
 def angle_summary(mesh, cell_tags):
-    """Per cell tag: cells, smallest dihedral angle, cells below 5, 10 and 15 degrees and above 165, volume and
-    inverted cells (a volume of the other sign than most)."""
+    """Per cell tag: cells, smallest dihedral angle, cells below 5, 10 and 15 degrees and above 165, the sum of the
+    cell volumes, and degenerate cells (volume below 1e-12 of the median). The cells of VaSP's meshes are not
+    consistently oriented, so the sign of a volume says nothing; a fold shows as a larger sum of volumes."""
     x, cells = _geometry(mesh)
     low, high = dihedral_angles(x, cells)
     a, b, c, d = (x[cells[:, i]] for i in range(4))
-    volume = np.einsum("ij,ij->i", b - a, np.cross(c - a, d - a)) / 6.0
-    sign = np.sign(np.median(volume))
+    volume = np.abs(np.einsum("ij,ij->i", b - a, np.cross(c - a, d - a))) / 6.0
+    tiny = 1e-12 * np.median(volume)
     values = cell_values(mesh, cell_tags)
     summary = {}
     for tag in np.unique(values):
@@ -89,7 +92,7 @@ def angle_summary(mesh, cell_tags):
         summary[int(tag)] = {
             "cells": int(sel.sum()), "min_angle": low[sel].min(), "<5": int((low[sel] < 5).sum()),
             "<10": int((low[sel] < 10).sum()), "<15": int((low[sel] < 15).sum()), ">165": int((high[sel] > 165).sum()),
-            "volume": np.abs(volume[sel]).sum(), "inverted": int((np.sign(volume[sel]) != sign).sum()),
+            "volume": volume[sel].sum(), "degenerate": int((volume[sel] < tiny).sum()),
         }
     return summary
 
@@ -196,8 +199,8 @@ def check_optimized(mesh, cell_tags, facet_tags, new_mesh, new_cell_tags, new_fa
     for tag in s0.keys() & s1.keys():
         if abs(s1[tag]["volume"] - s0[tag]["volume"]) > rtol * s0[tag]["volume"]:
             failures.append(f"cell tag {tag}: volume {s0[tag]['volume']} -> {s1[tag]['volume']}")
-        if s1[tag]["inverted"]:
-            failures.append(f"cell tag {tag}: {s1[tag]['inverted']} inverted cells")
+        if s1[tag]["degenerate"]:
+            failures.append(f"cell tag {tag}: {s1[tag]['degenerate']} degenerate cells")
     return failures
 
 
@@ -208,7 +211,7 @@ def print_angles(label, mesh, cell_tags):
         print(
             f"  cell tag {tag}: {s['cells']} cells; min dihedral {s['min_angle']:.2f} deg; < 5: {s['<5']}, "
             f"< 10: {s['<10']}, < 15: {s['<15']} ({100 * s['<15'] / s['cells']:.2f}%); > 165: {s['>165']}; "
-            f"volume {s['volume']:.6e}; inverted {s['inverted']}"
+            f"volume {s['volume']:.6e}; degenerate {s['degenerate']}"
         )
 
 
@@ -242,7 +245,7 @@ def main():
     write_xdmf(args.optimized, new_mesh, new_ft, new_ct)
     if tag_info_path(args.source).exists():
         shutil.copy(tag_info_path(args.source), tag_info_path(args.optimized))
-    print(f"wrote {args.optimized}; checked: tagged surfaces unchanged, domain volumes unchanged, no inverted cells")
+    print(f"wrote {args.optimized}; checked: tagged surfaces unchanged, domain volumes unchanged, no degenerate cells")
 
 
 if __name__ == "__main__":

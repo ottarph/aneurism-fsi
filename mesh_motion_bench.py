@@ -36,6 +36,7 @@ from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
 from xfsi_solver.mesh_motion import harmonic_mesh_motion
 from xfsi_solver.tools import vtkhdf
+from xfsi_solver.tools.checkpoint import BP_BACKEND
 from xfsi_solver.tools.submesh import all_cells
 
 from boundary_tags import CellTag
@@ -73,13 +74,13 @@ def read_checkpoint(path, u):
     if path.suffix == vtkhdf.SUFFIX:
         times = vtkhdf.output_times(path, comm)
     else:
-        times = io4dolfinx.read_timestamps(path, comm, u.name)
+        times = io4dolfinx.read_timestamps(path, comm, u.name, backend=BP_BACKEND)
     if len(times) != 1:
         raise ValueError(f"{path} holds {u.name} at {len(times)} times, not one")
     if path.suffix == vtkhdf.SUFFIX:
         vtkhdf.read_functions(path, [u], float(times[0]), u.function_space.mesh)
     else:
-        io4dolfinx.read_function(path, u, time=times[0], name=u.name)
+        io4dolfinx.read_function(path, u, time=times[0], name=u.name, backend=BP_BACKEND)
     return float(times[0])
 
 

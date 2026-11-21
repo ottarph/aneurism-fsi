@@ -160,6 +160,8 @@ def aneurysm_qois(
     max_quadrature_degree: int | None = None,
     dome_point: np.ndarray = DOME_POINT,
     dome_normal: np.ndarray = DOME_NORMAL,
+    force_u: ufl.core.expr.Expr | None = None,
+    force_v: ufl.core.expr.Expr | None = None,
 ) -> Callable[[], np.ndarray | None]:
     """The QoIs of the columns of ``ANEURYSM_QOI_HEADER`` after ``t``, of the FSI wall of the sac, which
     ``ds_fsi_fluid`` and ``ds_fsi_solid`` integrate over from the fluid and the solid side, with ``u_f`` the
@@ -185,11 +187,25 @@ def aneurysm_qois(
     configuration, with dA in place of the current da = det(F) |F^{-T} N| dA: the wall displacements are of
     nm to um, so that the relative difference is of order 1e-4 or smaller.
 
+    The force is computed from the displacement ``force_u`` and the velocity ``force_v`` (UFL expressions, by
+    default ``u_f`` and ``v``) and from ``p``. The pressure of a theta-scheme step approximates the pressure at
+    t^{n+theta}, not at t^{n+1}, so the force from v, u_f and p of the new time level is only first order in time;
+    with the theta averages ``theta * u_f + (1 - theta) * u_f_old`` and ``theta * v + (1 - theta) * v_old`` it is
+    the force at t^{n+theta}, and second order, as the drag and lift of ``drag_lift_forms``. The other QoIs are
+    those of ``u_f``, ``u_s``, ``v`` and ``p`` as they are.
+
     The QoIs are reduced over the ranks in one collective call.
     """
     comm = mesh.comm
     traction, F, N = piola_traction(mesh, u_f, v, p, nu_f, rho_f)
     J = ufl.det(F)
+    if force_u is None and force_v is None:
+        force_traction, force_J = traction, J
+    else:
+        force_u = u_f if force_u is None else force_u
+        force_v = v if force_v is None else force_v
+        force_traction, force_F, _ = piola_traction(mesh, force_u, force_v, p, nu_f, rho_f)
+        force_J = ufl.det(force_F)
 
     # Current unit normal, along F^{-T} N by Nanson's formula, and the Cauchy traction sigma n
     n_scale = ufl.sqrt(ufl.dot(ufl.dot(ufl.inv(F.T), N), ufl.dot(ufl.inv(F.T), N)))
@@ -216,7 +232,7 @@ def aneurysm_qois(
         print(f"FSI area: {area_fluid:.12e} m^2 (fluid side), {area_solid:.12e} (solid side), {area_mesh:.12e} (mesh)")
 
     # The force on the wall is minus that on the fluid.
-    sum_forms = [form(-J * traction[i] * ds_fsi_fluid) for i in range(mesh.geometry.dim)]
+    sum_forms = [form(-force_J * force_traction[i] * ds_fsi_fluid) for i in range(mesh.geometry.dim)]
     sum_forms += [form(p * ds_fsi_fluid), form(wss * ds_fsi_fluid), form(ufl.dot(u_f, N) * ds_fsi_fluid)]
 
     # |tau| at the P2 nodes of the reference facet

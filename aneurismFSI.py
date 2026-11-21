@@ -544,6 +544,11 @@ def solve(
         max_quadrature_degree=max_quadrature_degree,
         dome_point=DOME_POINT if tag_info.dome_point is None else tag_info.dome_point,
         dome_normal=DOME_NORMAL if tag_info.dome_normal is None else tag_info.dome_normal,
+        # The force at t^{n+theta}: the pressure of a step approximates that at t^{n+theta}, and with v and u_f of
+        # t^{n+1} the force would be only first order in time, so it is taken from the theta averages of v and u_f.
+        # v_old and u_f_old hold the previous step when the row of a step is written.
+        force_u=theta * u_f + (1.0 - theta) * u_f_old,
+        force_v=theta * v + (1.0 - theta) * v_old,
     )
 
     # The range of det(F) on the solid and on the fluid mesh, sampled at the points of a lattice on each cell
@@ -1155,6 +1160,9 @@ def solve(
     vasp_log_time = 0.0
 
     if not restart:
+        # The start state has no previous step: its force is that of the start state
+        v_old.x.array[:] = v.x.array
+        u_f_old.x.array[:] = u_f.x.array
         write_output(t, step)
         if snapshots.due(step):
             snapshots.write(checkpoint_fields, t, step, dt_val, t0)  # u holds the start state

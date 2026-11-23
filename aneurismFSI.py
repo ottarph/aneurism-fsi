@@ -223,6 +223,9 @@ def solve(
       ``pressure_coefficients_path`` (``FC_Pressure``), ramped up by the cosine ramp over ``t_ramp_p``
       (VaSP: 0.2 s), in place of ``p_in_max``.
 
+    The interface pressure load of a step is theta-weighted between its values at t^n and t^{n+1}, as every
+    other term of the residual is, so that the scheme stays second order in time while the load changes.
+
     VaSP's aneurysm problem also has ``rho_f=1000``, ``nu_f=3.5e-6`` and a fixed theta = 0.501, which is
     ``absolute_theta_shift=0.001``. jobs/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
     the steady set-up.
@@ -441,7 +444,9 @@ def solve(
         mooney_rivlin_3_constants = {name: dolfinx.fem.Constant(mesh, value) for name, value in mooney_rivlin_3.items()}
     else:
         mooney_rivlin_3_constants = None
+    # The interface pressure at the new and the old time level of a step
     p_in = dolfinx.fem.Constant(mesh, 0.0)
+    p_in_old = dolfinx.fem.Constant(mesh, 0.0)
 
     t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
     dt = dolfinx.fem.Constant(mesh, dt_val)
@@ -666,6 +671,13 @@ def solve(
             f"{pressure_coefficients_path}"
         )
 
+    def interface_pressure_at(time: float) -> tuple[float, float]:
+        """The interface pressure and its ramp factor at the time ``time``."""
+        if interface_pressure in ("constant", "fourier_mean"):
+            ramp = steady_ramp(time, t_ramp_p, t_start_p)
+            return p_in_max * ramp, ramp
+        return fourier_pressure(time), fourier_pressure.ramp(time)
+
     # Create fluid ALE Dirichlet boundary condition
 
     u_f_bc_func = dolfinx.fem.Function(U_f)
@@ -728,8 +740,11 @@ def solve(
     residual += theta * forms.A_E_solid(u_s_condensed)
     residual += (1.0 - theta) * forms.A_E_solid(u_s_old)
 
-    # Pressure load driving solid
-    residual += p_in * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    # Pressure load driving solid, theta-weighted between the new and old time levels as the other terms are.
+    # With the load of the new time level only, the scheme is first order in time while the load changes, in
+    # the ramp and in pulsatile runs.
+    p_load = theta * p_in + (1.0 - theta) * p_in_old
+    residual += p_load * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
 
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
@@ -1201,12 +1216,9 @@ def solve(
             inflow_bc_func.x.array.reshape(-1, V.dofmap.index_map_bs)[inflow_bc_dofs] = cosine_ramp(
                 t, t_ramp_u
             ) * womersley.velocity(womersley_modes, t)
-        if interface_pressure in ("constant", "fourier_mean"):
-            ramp_p = steady_ramp(t, t_ramp_p, t_start_p)
-            p_in.value = p_in_max * ramp_p
-        else:
-            ramp_p = fourier_pressure.ramp(t)
-            p_in.value = fourier_pressure(t)
+        # From the times of the step, not the values of the previous step, so that a restart needs no state
+        p_in_old.value, _ = interface_pressure_at(t - dt_val)
+        p_in.value, ramp_p = interface_pressure_at(t)
 
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]

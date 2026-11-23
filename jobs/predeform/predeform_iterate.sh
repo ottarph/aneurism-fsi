@@ -2,7 +2,7 @@
 # Iterated pre-deformation (sub-project 07, 4778c49:docs/vasp-integration/07-iterative-predeformation.md): the
 # fixed-point iteration X_{k+1} = X_k + OMEGA (x - X_k - u_k) for the zero-pressure geometry, from X_0 = x,
 # the imaged mesh, where u_k is the steady inflation of X_k under the mean load (BCS=predeform of
-# jobs/aneurismFSI.sh). One step with OMEGA = 1 is VaSP's pre-deformation (vasp-predeform-mesh), and the default,
+# jobs/fsi/aneurismFSI.sh). One step with OMEGA = 1 is VaSP's pre-deformation (vasp-predeform-mesh), and the default,
 # N_ITER=1: it inflates x and writes X_1, tagged and checked, without inflating X_1 again.
 #
 # Inflating a predeformed mesh X_k (k > 0) folds a fluid cell at the FSI wall: on 100k, every inflation of X_1,
@@ -11,9 +11,13 @@
 # sub-project 08 at the generator's flow stall at one cell (det F down to -0.30), which the cell averages of the
 # VaSP log did not show. More iterations (N_ITER > 1) need a mesh motion that keeps those cells valid.
 #
+# This is stage 2 of jobs/pipeline.sh. When the tagged imaged mesh IMAGED_TAGGED does not exist, the job first
+# makes it with make_tagged_mesh.py (serially, before the inflation), since the meshing stage runs in VaSP's
+# environment, which has no dolfinx.
+#
 # Each iteration k runs, in WORK/it<k>:
 #   - make_tagged_mesh.py on X_k (k > 0; X_0 is the tagged imaged mesh IMAGED_TAGGED),
-#   - jobs/aneurismFSI.sh with BCS=predeform on it, as the run RUN_PREFIX_it<k> in RUNS,
+#   - jobs/fsi/aneurismFSI.sh with BCS=predeform on it, as the run RUN_PREFIX_it<k> in RUNS,
 #   - vasp_export.py --save-deg 1 of that run, into WORK/it<k>/vasp,
 #   - predeform_check.py quality of X_k against x,
 #   - predeform_iterate.py update: the residual |X_k + u_k - x| over the FSI wall and X_{k+1}.
@@ -26,14 +30,14 @@
 #       IMAGED=/home/hellanottar/code/aneurism-fsi/meshes/final_mesh_200k.h5,\
 #       IMAGED_TAGGED=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
 #       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_PREFIX=predeform_200k \
-#       -t 0-02:00:00 jobs/predeform_iterate.sh
+#       -t 0-02:00:00 jobs/predeform/predeform_iterate.sh
 #
 # (SOLVER_OPTIONS_UPDATE is set outside --export, which --export=ALL passes on, so that its JSON needs no
 # quoting inside the comma-separated list.) One inflation of the imaged 200k mesh took 202 s there (06).
 #
 # To continue an iteration, or to start from 06's one-step mesh, set START=k and START_MESH to the legacy mesh
 # of X_k, and FIRST to the export of the inflation of x (for max |u_0|; without it, the residuals are relative
-# to max |u_k| of each iteration). Every other variable of jobs/aneurismFSI.sh (SOLVER,
+# to max |u_k| of each iteration). Every other variable of jobs/fsi/aneurismFSI.sh (SOLVER,
 # SOLVER_OPTIONS_UPDATE, DT, ...) is passed on to it; SOLVER_OPTIONS_UPDATE='{"snes_atol": 1e-6}' saved
 # Newton iterations on 100k at no measurable cost (07).
 #SBATCH -J predeform-iterate
@@ -65,7 +69,7 @@ START_MESH=${START_MESH:-$IMAGED}
 FIRST=${FIRST:-}
 STEM=$(basename "${IMAGED%.h5}")
 
-for f in "$IMAGED" "$IMAGED_TAGGED" "$START_MESH"; do
+for f in "$IMAGED" "$START_MESH"; do
     if [[ ! -f $f ]]; then
         echo "$f not found" >&2
         exit 1
@@ -79,6 +83,13 @@ fi
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH=$REPO:$REPO/external/fenicsx_fsi_solver/src${PYTHONPATH:+:$PYTHONPATH}
 cd "$REPO"
+
+# The imaged mesh as the meshing stage left it, untagged (see the header)
+if [[ ! -f $IMAGED_TAGGED ]]; then
+    echo "=== Tagging $IMAGED as $IMAGED_TAGGED"
+    mkdir -p "$(dirname "$IMAGED_TAGGED")"
+    python -u make_tagged_mesh.py "$IMAGED" "$IMAGED_TAGGED"
+fi
 
 # WORK/it<k> with links to the VaSP files of the imaged mesh, for X_k = WORK/it<k>/<stem>_predeformed.h5
 make_dir() {  # k
@@ -114,7 +125,7 @@ for ((k = START; k < START + N_ITER; k++)); do
     # A finished inflation is not run again; an unfinished one stops the loop, since its run directory exists
     if ! grep -q "Steady state" "$dir/inflation.txt" 2>/dev/null; then
         if ! BCS=predeform MESH=$tagged RUN_NAME=$run REPO=$REPO RUNS=$RUNS \
-            bash "$REPO/jobs/aneurismFSI.sh" > "$dir/inflation.txt" 2>&1; then
+            bash "$REPO/jobs/fsi/aneurismFSI.sh" > "$dir/inflation.txt" 2>&1; then
             # On 100k, the Jacobian reuse failed once at t = 0.85 (iteration 4 with OMEGA=0.5), with either
             # solver; rerun with GAMMA_REASSEMBLE=None, or from a checkpoint with INITIAL_STATE_RUN, worked
             echo "The inflation of X_$k failed; see $dir/inflation.txt:" >&2
@@ -140,6 +151,6 @@ fi
 python -u predeform_check.py quality "$IMAGED" "$last/${STEM}_predeformed.h5"
 echo "=== X_$((START + N_ITER)) for the main run: $last/${STEM}_predeformed_tagged.xdmf"
 
-# A login shell runs ~/.bash_logout at exit, which fails without a terminal on eX3 (see jobs/aneurismFSI.sh)
+# A login shell runs ~/.bash_logout at exit, which fails without a terminal on eX3 (see jobs/fsi/aneurismFSI.sh)
 set +e
 exit 0

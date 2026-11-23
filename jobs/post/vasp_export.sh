@@ -1,28 +1,30 @@
 #!/bin/bash -l
-# Convert the VTX output of an aneurismFSI.py run (a run directory of jobs/aneurismFSI.sh) into a VaSP run
-# folder with vasp_export.py, for jobs/vasp_postprocess.sh. Serial and streaming: one step in memory at a
-# time. Runs under Slurm on eX3 or with bash on a workstation, e.g.
+# Convert the output of an aneurismFSI.py run (a run directory of jobs/fsi/aneurismFSI.sh: its VTKHDF file, or the
+# VTX files of runs before fenicsx_fsi_solver 4b538e0) into a VaSP run folder with vasp_export.py, for
+# jobs/post/vasp_postprocess.sh. The first job of stage 4 of jobs/pipeline.sh. Serial and streaming: one step in
+# memory at a time. Runs under Slurm on eX3 or with bash on a workstation, e.g.
 #
-#   sbatch --export=ALL,RUN=$HOME/aneurismFSI/runs/aneurismFSI_final_mesh_600k,T_MIN=0.2 jobs/vasp_export.sh
+#   sbatch --export=ALL,RUN=$HOME/aneurismFSI/runs/aneurismFSI_final_mesh_600k,T_MIN=0.2 jobs/post/vasp_export.sh
 #   RUN=~/aneurismFSI_trimmed/aneurismFSI_final_mesh_600k_t0.9-1.bp \
 #       P=~/aneurismFSI_trimmed/aneurismFSI_final_mesh_600k_p_t0.9-1.bp \
-#       MESH=meshes/final_mesh_600k.h5 OUT=~/aneurismFSI_vasp/600k bash jobs/vasp_export.sh
+#       MESH=meshes/final_mesh_600k.h5 OUT=~/aneurismFSI_vasp/600k bash jobs/post/vasp_export.sh
 #
 # Variables (each may be set at submission or in the environment):
-#   RUN          run directory (with pv/ and run_info.txt), or the (u, v) VTX file. Required.
+#   RUN          run directory (with pv/ and run_info.txt), or its .vtkhdf or (u, v) VTX file. Required.
 #   MESH         legacy mesh.h5 the run's tagged mesh was made from. Default: meshes/<name>.h5 of the
 #                checkout, with <name> the tagged mesh of the run record without "_tagged".
 #   OUT          VaSP run folder to write. Default: ~/aneurismFSI_vasp/<run name>. It is replaced.
-#   P            pressure VTX file, or none. Default: <stem>_p.bp next to the (u, v) file.
+#   P            pressure VTX file, or none. Default: p from the VTKHDF file, or <stem>_p.bp next to a VTX file.
 #   TAGGED_MESH  tagged XDMF mesh whose _tags.json gives VaSP's fsi_region. Default: from the run record.
 #   T_MIN, T_MAX, STRIDE   the window and the stride of the written steps. Default: all steps.
-#   PYTHON       Python with adios2, h5py, numpy and scipy. Default: python of the fenicsx-v011 Spack
+#   PYTHON       Python with h5py, numpy and scipy (and adios2 for VTX). Default: python of the fenicsx-v011 Spack
 #                environment under Slurm, else .venv/bin/python of the checkout if there is one.
 #
 # Time and disk use are appended to <OUT>/export_info.txt. Measured on a workstation (nvme disk) for the
 # trimmed windows t in [0.9, 1] (101 steps): 100k 2 s and 0.6 GB written; 600k 16 s and 3.8 GB; that is
 # 0.16 s and 35 MB per step on 600k. The full 600k run (1000 steps from t = 0.001) is then about 3-4 min
-# and 35 GB. VaSP's post-processing writes about as much again.
+# and 35 GB. VaSP's post-processing writes about as much again. On eX3 defq, a 952-step cycle of 800k took about
+# 20 min and wrote 44 GiB. All these are from VTX output; the export of VTKHDF output has not been timed.
 #SBATCH -J vasp-export
 #SBATCH -p defq
 #SBATCH -N 1
@@ -37,7 +39,7 @@ if [[ -n ${SLURM_JOB_ID:-} ]]; then
     spack env activate fenicsx-v011
     REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 else
-    REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+    REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 fi
 
 set -euo pipefail
@@ -57,7 +59,7 @@ if [[ -d $RUN ]]; then
     RUN_NAME=$(basename "$RUN")
     RECORD=$RUN/run_info.txt
 else
-    RUN_NAME=$(basename "$RUN" .bp)
+    RUN_NAME=$(basename "${RUN%.*}")
     RECORD=$(dirname "$(dirname "$RUN")")/run_info.txt
 fi
 if [[ -z ${MESH:-} ]]; then

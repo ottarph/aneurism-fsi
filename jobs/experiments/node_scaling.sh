@@ -25,14 +25,14 @@
 # factorisation, Jacobian), FGMRES per solve, and the events KSPSolve, KSPSolve_FS_*, MatSolve,
 # MatLUFactorNum, PCSetUp and VecScatterEnd (its max/min ratio for the imbalance).
 #
-#   bash jobs/node_scaling.sh             # print the sbatch commands
-#   SUBMIT=1 bash jobs/node_scaling.sh    # submit them
-#   ONLY="n128 n256" SUBMIT=1 bash jobs/node_scaling.sh
+#   bash jobs/experiments/node_scaling.sh             # print the sbatch commands
+#   SUBMIT=1 bash jobs/experiments/node_scaling.sh    # submit them
+#   ONLY="n128 n256" SUBMIT=1 bash jobs/experiments/node_scaling.sh
 #
 # Where other jobs hold some cores, PER_NODE sets the ranks per node (128 in the names above stands for
 # PER_NODE and 256 for twice it, also in the run names), NODELIST picks the nodes and EXCLUSIVE=0 shares
 # them. On n013 and n014, where GPU jobs held 6 cores of socket 0 on 2026-11-17:
-#   PER_NODE=116 NODELIST=n013,n014 EXCLUSIVE=0 ONLY="n128 n128_gamg n256_telescope2 ..." SUBMIT=1 bash jobs/node_scaling.sh
+#   PER_NODE=116 NODELIST=n013,n014 EXCLUSIVE=0 ONLY="n128 n128_gamg n256_telescope2 ..." SUBMIT=1 bash jobs/experiments/node_scaling.sh
 
 set -euo pipefail
 
@@ -96,7 +96,7 @@ submit() {
         sbatch -J "$PREFIX" -p "$PARTITION" ${nodelist:+-w "$nodelist"} $([[ $EXCLUSIVE == 1 ]] && echo --exclusive)
         -N "$nodes" --ntasks=$((nodes * per_node))
         --ntasks-per-node="$per_node" --ntasks-per-socket=$((per_node / 2)) --hint=nomultithread
-        --dependency=singleton -t "$TIME_LIMIT" --export=ALL "$REPO/jobs/aneurismFSI.sh"
+        --dependency=singleton -t "$TIME_LIMIT" --export=ALL "$REPO/jobs/fsi/aneurismFSI.sh"
     )
     if [[ $SUBMIT == 1 ]]; then
         "${cmd[@]}"

@@ -20,7 +20,10 @@ skills hold the procedures: `fsi-lookup` for looking things up, and `fsi-record-
 # Repository
 
 - The solver is pinned: `external/external_commits.txt` records the branch and commit of the
-  `fenicsx_fsi_solver` clone in `external/` (ignored by git), and `jobs/aneurismFSI.sh` refuses to run from any
+  `fenicsx_fsi_solver` clone in `external/` (ignored by git), and `jobs/fsi/aneurismFSI.sh` refuses to run from any
   other commit. Record both commits for every result.
+- `jobs/` is laid out by pipeline stage: `mesh/`, `predeform/`, `fsi/`, `post/` and `vis/`, with `jobs/pipeline.sh`
+  submitting a case (`jobs/cases/<case>.sh`) as Slurm jobs chained by dependencies; `jobs/aneurism_submit.sh` is the
+  case of the large run and submits it. One-off studies are in `jobs/experiments/`.
 - `envs/vasp-env-explicit.txt` is the exact package list of the conda environment `vasp` (VaSP v1.1), on the
   workstation and on eX3: `conda create -n vasp --file envs/vasp-env-explicit.txt`.

@@ -1,8 +1,8 @@
-"""Summarize the runs of jobs/margin_test.sh: per run, the velocity split (MUMPS on v_s and the
+"""Summarize the runs of jobs/experiments/margin_test.sh: per run, the velocity split (MUMPS on v_s and the
 preconditioner of v_r), the Newton and FGMRES iterations, the time per step, the memory from sacct,
 and the largest QoI difference from the direct run of the same mesh.
 
-    python jobs/margin_test_summary.py [--runs ~/aneurismFSI/runs] [--logs ~/aneurismFSI/logs] [--prefix mtest]
+    python jobs/experiments/margin_test_summary.py [--runs ~/aneurismFSI/runs] [--logs ~/aneurismFSI/logs] [--prefix mtest]
 
 The QoI difference of a column is max_t |q - q_direct| / max_t |q_direct| over the steps after the
 start time, so a column that passes through zero is not blown up. The time per step leaves out the

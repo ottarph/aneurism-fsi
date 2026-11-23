@@ -5,7 +5,7 @@
 """Checks of a mesh from ``vasp-predeform-mesh`` (sub-project 06), with h5py and numpy only.
 
 VaSP's pre-deformation inflates the imaged mesh to the steady state of the mean load (``BCS=predeform``
-of jobs/aneurismFSI.sh), and ``vasp-predeform-mesh`` subtracts the last displacement from the coordinates.
+of jobs/fsi/aneurismFSI.sh), and ``vasp-predeform-mesh`` subtracts the last displacement from the coordinates.
 The topology is that of the imaged mesh, so the two are compared cell by cell and vertex by vertex.
 
 **Cell quality**, of the predeformed mesh against the imaged one:

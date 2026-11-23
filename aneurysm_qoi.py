@@ -192,7 +192,10 @@ def aneurysm_qois(
     t^{n+theta}, not at t^{n+1}, so the force from v, u_f and p of the new time level is only first order in time;
     with the theta averages ``theta * u_f + (1 - theta) * u_f_old`` and ``theta * v + (1 - theta) * v_old`` it is
     the force at t^{n+theta}, and second order, as the drag and lift of ``drag_lift_forms``. The other QoIs are
-    those of ``u_f``, ``u_s``, ``v`` and ``p`` as they are.
+    those of ``u_f``, ``u_s``, ``v`` and ``p`` as they are, so ``p_mean`` is also the mean pressure at
+    t^{n+theta} = t - (1 - theta) dt, half a step before the time of its row, while the shear stress and the
+    displacements are those of t^{n+1}. Compare ``p_mean`` of runs with different dt, or with other codes, at
+    that time.
 
     The QoIs are reduced over the ranks in one collective call.
     """

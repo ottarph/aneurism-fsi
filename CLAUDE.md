@@ -17,6 +17,32 @@ skills hold the procedures: `fsi-lookup` for looking things up, and `fsi-record-
 - Don't edit the library's pages and don't commit there; a librarian merges the inbox.
 - Before running tests or MPI simulations, read the library's `infrastructure/running-simulations.md`.
 
+# Environment
+
+On the workstation the dependencies come from the conda environment `fenicsx-env`, built from the solver's
+`environment.yml` plus its `requirements-pip.txt` (installed with `pip install --no-deps`); see the solver's README.
+The solver clone is installed editable in a virtualenv `.venv/` in this checkout, made from `fenicsx-env`'s Python
+with `--system-site-packages`:
+
+```bash
+~/miniforge3/envs/fenicsx-env/bin/python -m venv --system-site-packages .venv
+.venv/bin/pip install --no-deps -e external/fenicsx_fsi_solver
+```
+
+Run commands through the conda environment with the venv's Python, so that `mpirun` and the environment's variables
+are those of `fenicsx-env`, for example:
+
+```bash
+conda run --no-capture-output -n fenicsx-env .venv/bin/python -m pytest
+conda run --no-capture-output -n fenicsx-env mpirun -n <ranks> .venv/bin/python -u aneurismFSI.py
+```
+
+- Each checkout and each git worktree has its own `.venv/` and its own solver clone in `external/`, at the pinned
+  commit. A worktree also needs links to the meshes (`meshes/`, `new_meshes/`) of the main checkout.
+- Never install anything else into `fenicsx-env` with pip, and always use `--no-deps`: h5py must stay conda's MPI
+  build. Ask the user before changing `fenicsx-env`; the solver repository uses it too.
+- VaSP's tools run in their own conda environment `vasp` (below), not in `fenicsx-env`.
+
 # Repository
 
 - The solver is pinned: `external/external_commits.txt` records the branch and commit of the

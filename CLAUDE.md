@@ -25,9 +25,13 @@ The solver clone is installed editable in a virtualenv `.venv/` in this checkout
 with `--system-site-packages`:
 
 ```bash
-~/miniforge3/envs/fenicsx-env/bin/python -m venv --system-site-packages .venv
+~/miniforge3/envs/fenicsx-env/bin/python -m venv --clear --system-site-packages .venv
 .venv/bin/pip install --no-deps -e external/fenicsx_fsi_solver
+readlink -f .venv/bin/python  # must be fenicsx-env's Python
 ```
+
+Always pass `--clear`: over an existing `.venv/`, `venv` without it rewrites `pyvenv.cfg` but keeps the old
+`bin/python` link, so the venv silently keeps running the interpreter it was first built on.
 
 Run commands through the conda environment with the venv's Python, so that `mpirun` and the environment's variables
 are those of `fenicsx-env`, for example:

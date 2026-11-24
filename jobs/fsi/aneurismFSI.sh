@@ -1,14 +1,14 @@
 #!/bin/bash -l
 # Run the aneurysm FSI problem with aneurismFSI.solve() on final_mesh_100k on one eX3 node, by default
 # up to t = 1 with dt = 1e-4 and the direct (MUMPS LU) solver. Based on jobs/threeDfsi_c0ip.sh of
-# fenicsx_fsi_solver.
+# fenicsx_fsi_solver. Stage 3 of jobs/pipeline.sh, and the inflation of stage 2 (jobs/predeform/predeform_iterate.sh).
 #
-#   sbatch jobs/aneurismFSI.sh
+#   sbatch jobs/fsi/aneurismFSI.sh
 #
 # The arguments of solve() are set below. Each can be overridden at submission without
 # editing this file, e.g. a restart, or a separate short run:
-#   sbatch --export=ALL,RESTART=True jobs/aneurismFSI.sh
-#   sbatch --export=ALL,RUN_NAME=aneurismFSI_100k_short,T=0.1 -t 0-01:00:00 jobs/aneurismFSI.sh
+#   sbatch --export=ALL,RESTART=True jobs/fsi/aneurismFSI.sh
+#   sbatch --export=ALL,RUN_NAME=aneurismFSI_100k_short,T=0.1 -t 0-01:00:00 jobs/fsi/aneurismFSI.sh
 # Values are inserted as Python expressions: True/False, None, numbers or arithmetic.
 #
 # With INITIAL_STATE_RUN, a new run starts from the latest checkpoint of that earlier run, with
@@ -19,7 +19,7 @@
 # RUN_DIR/snapshots/t<t>, named by the time reached (see xfsi_solver.tools.checkpoint.SnapshotWriter),
 # besides the restart checkpoints every CHECKPOINT_EVERY steps, which overwrite each other. Separate
 # the times by spaces, since sbatch ends a variable of --export at a comma:
-#   sbatch --export=ALL,SNAPSHOT_TIMES="0.2 0.4 0.6" jobs/aneurismFSI.sh
+#   sbatch --export=ALL,SNAPSHOT_TIMES="0.2 0.4 0.6" jobs/fsi/aneurismFSI.sh
 # A restart needs the same SNAPSHOT_TIMES to write the snapshots after its checkpoint. With
 # INITIAL_STATE_SNAPSHOT, e.g. t0.4000, a new run starts from that snapshot of INITIAL_STATE_RUN
 # instead of its latest checkpoint.
@@ -62,7 +62,7 @@
 #
 # BCS=vasp runs the pulsatile boundary data of VaSP's aneurysm problem (sub-project 05, see BCS below)
 # instead of the steady ones, e.g. two cycles of 0.951 s:
-#   sbatch --export=ALL,BCS=vasp,T=1.902,RUN_NAME=aneurismFSI_100k_vasp_bcs -t 1-00:00:00 jobs/aneurismFSI.sh
+#   sbatch --export=ALL,BCS=vasp,T=1.902,RUN_NAME=aneurismFSI_100k_vasp_bcs -t 1-00:00:00 jobs/fsi/aneurismFSI.sh
 #
 # BCS=predeform runs VaSP's pre-deformation (predeform.py, sub-project 06) with our solid and the mean loads
 # of BCS=vasp (see BCS below): a pseudo-transient inflation of the imaged mesh to the steady state, by
@@ -73,7 +73,7 @@
 # layout, and tag the result, e.g. for 200k:
 #   sbatch -p xeonmaxq --exclusive --export=ALL,BCS=predeform,SOLVER=mumps_on_solid,\
 #       MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_tagged.xdmf,\
-#       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_NAME=predeform_200k -t 0-02:00:00 jobs/aneurismFSI.sh
+#       VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc,RUN_NAME=predeform_200k -t 0-02:00:00 jobs/fsi/aneurismFSI.sh
 #   python vasp_export.py <runs>/predeform_200k meshes/final_mesh_200k.h5 <vasp_dir> --save-deg 1
 #   vasp-predeform-mesh --folder <vasp_dir> --mesh-path meshes/final_mesh_200k.h5   # VaSP env, workstation
 #   python make_tagged_mesh.py meshes/final_mesh_200k_predeformed.h5 new_meshes/final_mesh_200k_predeformed_tagged.xdmf
@@ -86,11 +86,11 @@
 # the FSI wall (4778c49:docs/vasp-integration/06-predeformation.md). We keep to VaSP's one step: a second step,
 # from the inflation of that mesh, got to 28% and 7.5% (4778c49:docs/vasp-integration/07-iterative-predeformation.md),
 # but inflating the predeformed mesh folds a fluid cell at the FSI wall (det F < 0 from t = 0.57 to 0.69 on 100k
-# with the harmonic mesh motion), where solve() now stops. jobs/predeform_iterate.sh runs the one step on eX3 and
+# with the harmonic mesh motion), where solve() now stops. jobs/predeform/predeform_iterate.sh runs the one step on eX3 and
 # writes X_1 and its tagged mesh to $RUNS/<RUN_PREFIX>_iterations/it1/, not to new_meshes/; set MESH to the
 # tagged mesh there, or copy it to new_meshes/ as below:
 #   sbatch --export=ALL,BCS=vasp,T=1.902,MESH=/home/hellanottar/code/aneurism-fsi/new_meshes/final_mesh_200k_predeformed_tagged.xdmf,\
-#       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/aneurismFSI.sh
+#       RUN_NAME=aneurismFSI_200k_vasp_bcs_predeformed jobs/fsi/aneurismFSI.sh
 #
 # With VASP_LOG=True, the default, the run writes the lines that VaSP's vasp-log-plotter parses (see
 # vasp_log.py): Newton iterations, and every VASP_LOG_EVERY steps the flow statistics, probes, the
@@ -205,16 +205,29 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
 # T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
 # theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT; THETA_SHIFT changes the
-# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55). The coefficient
+# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55; THETA_SHIFT=None gives 0.5 + DT, as jobs/pipeline.sh runs). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
 # BCS=predeform: VaSP's pre-deformation (predeform.py), the steady means of BCS=vasp, from the same
 # variables: a parabolic inflow of the flux Q_MEAN, cosine-ramped over [0, 0.2] s, and the interface
 # pressure of the cycle mean of that of BCS=vasp (FC_Pressure and P_MEAN; about 11320 Pa), cosine-ramped
 # over [T_START_P, T_RAMP_P] = [0.2, 0.9] s, with the fluid of BCS=vasp, theta = 1 (backward Euler), and
 # a line per step on the change of the solid displacement.
+# Q_MEAN is VaSP's 1.25e-6 m^3/s by default (qv). With MESH_INFO, the _info.json that vasp-generate-mesh wrote for
+# the mesh, and no Q_MEAN, it is the generator's flow instead (qg), as jobs/pipeline.sh runs by default: 0.31 m/s
+# times the inlet area of the surface, which _info.json gives in mm^2 (3.575e-6 m^3/s for the surface of the vasp08
+# meshes; measurement caveat 23, 4778c49:docs/vasp-integration/measurement-caveats.md).
 # The coefficient files and the mean flow and pressure of BCS=vasp and BCS=predeform
 if [[ $BCS == vasp || $BCS == predeform ]]; then
     VASP_FC_DIR=${VASP_FC_DIR:-$HOME/code/VaSP/src/vasp/simulations}
+    if [[ -z ${Q_MEAN:-} && -n ${MESH_INFO:-} ]]; then
+        if [[ ! -f $MESH_INFO ]]; then
+            echo "MESH_INFO $MESH_INFO not found" >&2
+            exit 1
+        fi
+        Q_MEAN=$(python -c "import json, sys; print(f\"{0.31 * json.load(open(sys.argv[1]))['inlet_area'] * 1e-6:.6e}\")" \
+            "$MESH_INFO")
+        echo "Q_MEAN = $Q_MEAN m^3/s, the generator's flow of $MESH_INFO"
+    fi
     Q_MEAN=${Q_MEAN:-1.25e-6}
     P_MEAN=${P_MEAN:-11200.0}
     T_CYCLE=${T_CYCLE:-0.951}

@@ -2,7 +2,7 @@
 
     python vasp_crosscheck.py <VaSP run folder> <tagged mesh .xdmf> <QoI file> [--figure f.png --json f.json]
 
-Run it after jobs/vasp_postprocess.sh (the hemo and spectrum steps). It compares:
+Run it after jobs/post/vasp_postprocess.sh (the hemo and spectrum steps). It compares:
 
 - the wall shear stress: VaSP's WSS (Hemodynamic_indices/WSS.h5, DG1 on the boundary of the fluid mesh)
   averaged over the FSI facets of the tagged mesh, with ``wss_mean`` of the QoIs, at every step, and VaSP's

@@ -381,7 +381,7 @@ solve(
 
 
 def test_run_dir(tmp_path, mesh_path):
-    """A run directory of jobs/aneurismFSI.sh: the VTX files in pv/, dt and the interval in run_info.txt."""
+    """A run directory of jobs/fsi/aneurismFSI.sh: the VTX files in pv/, dt and the interval in run_info.txt."""
     name = "aneurismFSI_tiny"
     (tmp_path / "pv").mkdir()
     run_writer(mesh_path, tmp_path / "pv" / f"{name}.bp", tmp_path / "pv" / f"{name}_p.bp", [0.1, 0.2, 0.3], 1)
@@ -397,7 +397,7 @@ def test_run_dir(tmp_path, mesh_path):
 
 
 def test_fluid_from_run_info(tmp_path):
-    """rho_f and mu_f = rho_f nu_f from the run record, as jobs/aneurismFSI.sh writes them with BCS=vasp."""
+    """rho_f and mu_f = rho_f nu_f from the run record, as jobs/fsi/aneurismFSI.sh writes them with BCS=vasp."""
     run_info = RUN_INFO.format(name="run", tagged="/home/x/mesh_tagged.xdmf").replace(
         "    restart=False,", "    rho_f=1000.0,\n    nu_f=3.5e-3 / 1000.0,\n    restart=False,"
     )
@@ -507,7 +507,7 @@ def test_join_restart_vtkhdf(tmp_path, mesh_path):
 
 
 def test_run_dir_vtkhdf(tmp_path, mesh_path):
-    """A run directory of jobs/aneurismFSI.sh since VTKHDF: <run>.vtkhdf in pv/, output_every in run_info.txt,
+    """A run directory of jobs/fsi/aneurismFSI.sh since VTKHDF: <run>.vtkhdf in pv/, output_every in run_info.txt,
     and a Mooney-Rivlin solid with a Robin wall, which default_variables.json names as turtleFSI does."""
     name = "aneurismFSI_tiny"
     (tmp_path / "pv").mkdir()

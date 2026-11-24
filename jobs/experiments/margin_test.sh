@@ -1,17 +1,17 @@
 #!/bin/bash
 # Submit the test of mumps_sphere_margin of MUMPS_ON_SOLID: 10 steps of dt = 1e-4 from the t = 1.0
-# checkpoints of the 100k and 200k runs, with jobs/aneurismFSI.sh, one run per job. Compares the
+# checkpoints of the 100k and 200k runs, with jobs/fsi/aneurismFSI.sh, one run per job. Compares the
 # exact solve on all of the solid (a margin of 1 m, which leaves the other solid dofs, v_r, empty)
 # with margins of 2, 1, 0.5 and 0 mm, against direct LU, and 1 mm with ksp_atol = snes_atol, all
 # with Jacobi on v_r, the default when they ran (2026-10-29); then other preconditioners on v_r,
 # after which block Jacobi with ILU(0) became the default. Each job
 # takes whole rome16q nodes (one EPYC 7302P, 16 cores, 125 GB), 16 ranks per node, for timings
-# undisturbed by other jobs. Summarize the runs with jobs/margin_test_summary.py. The runs predate
+# undisturbed by other jobs. Summarize the runs with jobs/experiments/margin_test_summary.py. The runs predate
 # the displacement prediction (2026-10-30), so they are submitted with PREDICT_DISPLACEMENTS=False.
 #
-#   bash jobs/margin_test.sh                 # print the sbatch commands
-#   SUBMIT=1 bash jobs/margin_test.sh        # submit them
-#   ONLY=pilot SUBMIT=1 bash jobs/margin_test.sh
+#   bash jobs/experiments/margin_test.sh                 # print the sbatch commands
+#   SUBMIT=1 bash jobs/experiments/margin_test.sh        # submit them
+#   ONLY=pilot SUBMIT=1 bash jobs/experiments/margin_test.sh
 #
 # ONLY selects a stage: pilot (100k, margin 1 m, which is also a run of the 100k stage), 100k, 200k,
 # ranks (200k on 2 nodes, margins 1 m and 1 mm) or r_pc (1 mm with other preconditioners on the
@@ -43,12 +43,12 @@
 # with PREDICT_DISPLACEMENTS=False.
 # Shortly after the ramps, the 400k run took about 10% less time per step than from t = 0.1 on,
 # so compare the times of these stages with each other rather than with the full runs.
-#   ONLY=warmup SUBMIT=1 bash jobs/margin_test.sh
-#   ONLY=scaling SUBMIT=1 bash jobs/margin_test.sh
-#   ONLY=scaling SCALING_PARTITIONS="defq xeonmaxq" SUBMIT=1 bash jobs/margin_test.sh
-#   ONLY=scaling SCALING_MESHES=600k SUBMIT=1 bash jobs/margin_test.sh
-#   ONLY=telescope SUBMIT=1 bash jobs/margin_test.sh
-#   ONLY=f_pc SUBMIT=1 bash jobs/margin_test.sh
+#   ONLY=warmup SUBMIT=1 bash jobs/experiments/margin_test.sh
+#   ONLY=scaling SUBMIT=1 bash jobs/experiments/margin_test.sh
+#   ONLY=scaling SCALING_PARTITIONS="defq xeonmaxq" SUBMIT=1 bash jobs/experiments/margin_test.sh
+#   ONLY=scaling SCALING_MESHES=600k SUBMIT=1 bash jobs/experiments/margin_test.sh
+#   ONLY=telescope SUBMIT=1 bash jobs/experiments/margin_test.sh
+#   ONLY=f_pc SUBMIT=1 bash jobs/experiments/margin_test.sh
 # With EXCLUSIVE=0 they share their nodes with other jobs, which start sooner on busy partitions
 # but time less reliably.
 set -euo pipefail
@@ -123,7 +123,7 @@ submit() {
     # describes as one socket of 16 cores; Slurm describes the others as 32 sockets of one core.
     local cmd=(
         env "${vars[@]}" sbatch -J "$name" -p "$PARTITION" --exclusive -N "$nodes" --ntasks=$((16 * nodes))
-        --ntasks-per-node=16 --ntasks-per-socket=1 -t "$TIME_LIMIT" --export=ALL "$REPO/jobs/aneurismFSI.sh"
+        --ntasks-per-node=16 --ntasks-per-socket=1 -t "$TIME_LIMIT" --export=ALL "$REPO/jobs/fsi/aneurismFSI.sh"
     )
     launch "$name" "${cmd[@]}"
 }
@@ -151,7 +151,7 @@ submit_node() {
     if [[ -n $DEPENDENCY ]]; then
         cmd+=(--dependency="$DEPENDENCY")
     fi
-    launch "$name" "${cmd[@]}" "$REPO/jobs/aneurismFSI.sh"
+    launch "$name" "${cmd[@]}" "$REPO/jobs/fsi/aneurismFSI.sh"
 }
 
 # The margins, in metres, by variant name, with Jacobi on v_r

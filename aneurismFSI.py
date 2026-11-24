@@ -58,7 +58,7 @@ from vasp_log import NewtonPrinter, VaspLog, format_parameters
 # leaves out the coupling of the three components of a node (nu_s = 0.45), was too weak: at a margin of 1 mm
 # it took about 45% more FGMRES iterations than MUMPS on all of the solid. With ILU(0), or SOR, every solve
 # took as many iterations as with MUMPS on all of the solid, in 10% (100k) and 13% (200k) less time per step,
-# on 16 ranks of eX3's rome16q, in 10 steps from the t = 1 checkpoints (jobs/margin_test.sh). A separate
+# on 16 ranks of eX3's rome16q, in 10 steps from the t = 1 checkpoints (jobs/experiments/margin_test.sh). A separate
 # MUMPS LU on v_r took as long as MUMPS on all of the solid.
 DEFAULT_V_R_OPTIONS = {
     "ksp_type": "preonly",
@@ -206,7 +206,7 @@ def solve(
     VaSP's turtleFSI problems (see 4778c49:docs/vasp-integration/measurement-caveats.md). The plotter plots the
     per-step lines against the steps that have them. They go to stdout, among the other output, or with
     ``vasp_log_path`` to that file alone, written anew (so give a restart a file of its own, as
-    jobs/aneurismFSI.sh does). The fluid probes ``probe_points`` (v and p) and the
+    jobs/fsi/aneurismFSI.sh does). The fluid probes ``probe_points`` (v and p) and the
     solid probes ``solid_probe_points`` (u), arrays of points in metres, default to those that
     make_tagged_mesh.py found next to the VaSP mesh, if any.
 
@@ -227,7 +227,7 @@ def solve(
     other term of the residual is, so that the scheme stays second order in time while the load changes.
 
     VaSP's aneurysm problem also has ``rho_f=1000``, ``nu_f=3.5e-6`` and a fixed theta = 0.501, which is
-    ``absolute_theta_shift=0.001``. jobs/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
+    ``absolute_theta_shift=0.001``. jobs/fsi/aneurismFSI.sh sets all of these with ``BCS=vasp``. The defaults are
     the steady set-up.
 
     VaSP's pre-deformation (VaSP v1.1, ``src/vasp/simulations/predeform.py``, sub-project 06) inflates the
@@ -247,7 +247,7 @@ def solve(
 
     With ``log_steady_state``, every step prints max |u_s| and max |u_s - u_s_old| over the solid nodes, and
     the end of the run the change of u_s over its last ``steady_state_window`` steps, relative to max |u_s|.
-    jobs/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
+    jobs/fsi/aneurismFSI.sh sets all of these with ``BCS=predeform``, from the same variables as ``BCS=vasp``.
 
     VaSP's ``predeform.py`` also has another wall, which the main run need not share (measurement caveat 16):
 

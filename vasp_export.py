@@ -24,7 +24,7 @@ no adios2):
     python vasp_export.py run.vtkhdf meshes/final_mesh_100k.h5 out [--t-min 0.9 --t-max 1 --stride 2]
     python vasp_export.py run.bp meshes/final_mesh_100k.h5 out --p run_p.bp
 
-``<run_dir>`` is a run directory of jobs/aneurismFSI.sh, with the output in ``pv/`` and ``run_info.txt``.
+``<run_dir>`` is a run directory of jobs/fsi/aneurismFSI.sh, with the output in ``pv/`` and ``run_info.txt``.
 Since fenicsx_fsi_solver 4b538e0 the output is one VTKHDF file, ``<run>.vtkhdf``, of u, v and p at the P2
 nodes, each node once. Runs before it wrote VTX files: u and v in ``<run>.bp`` and p in ``<run>_p.bp``, each
 block of a rank with its ghost nodes. A ``.vtkhdf`` or ``.bp`` path is the (u, v) file instead of a run
@@ -461,7 +461,7 @@ def padding_times(t_first, interval, tol=1e-6):
 
 
 def parse_run_info(path):
-    """Arguments of the last solve() call recorded in a run_info.txt of jobs/aneurismFSI.sh. A number may be
+    """Arguments of the last solve() call recorded in a run_info.txt of jobs/fsi/aneurismFSI.sh. A number may be
     written as a quotient, as the job script writes ``nu_f=3.5e-3 / 1000.0``."""
     text = Path(path).read_text()
     found = {}
@@ -719,7 +719,7 @@ def export(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("source", help="run directory of jobs/aneurismFSI.sh, or its .vtkhdf or (u, v) .bp file")
+    parser.add_argument("source", help="run directory of jobs/fsi/aneurismFSI.sh, or its .vtkhdf or (u, v) .bp file")
     parser.add_argument("mesh", help="legacy mesh.h5 the run's mesh was made from")
     parser.add_argument("out", help="VaSP run folder to write")
     parser.add_argument(

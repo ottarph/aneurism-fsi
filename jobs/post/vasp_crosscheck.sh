@@ -1,11 +1,11 @@
 #!/bin/bash -l
-# Check and summarize VaSP's post-processing of a run (a folder of jobs/vasp_export.sh after jobs/vasp_postprocess.sh):
+# Check and summarize VaSP's post-processing of a run (a folder of jobs/post/vasp_export.sh after jobs/post/vasp_postprocess.sh):
 # vasp_crosscheck.py against the run's QoIs, and vasp_indices_summary.py (the indices on the FSI wall and the peaks
 # of the spectra). Both only need h5py, numpy, scipy and matplotlib, so they run in VaSP's environment
 # (4778c49:docs/vasp-integration/vasp-env.md), serially. Runs under Slurm or with bash on a workstation, e.g.
 #
 #   sbatch --export=ALL,OUT=$HOME/aneurismFSI_vasp/vasp08_800k_qv_dt1e-3,RUN=$HOME/aneurismFSI/runs/vasp08_800k_qv_dt1e-3 \
-#       jobs/vasp_crosscheck.sh
+#       jobs/post/vasp_crosscheck.sh
 #
 # Variables:
 #   OUT          the VaSP run folder. Required.
@@ -33,10 +33,10 @@ set -euo pipefail
 if [[ -n ${SLURM_JOB_ID:-} ]]; then
     REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 else
-    REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+    REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 fi
 if [[ -z ${OUT:-} ]]; then
-    echo "Set OUT to a VaSP run folder of jobs/vasp_export.sh" >&2
+    echo "Set OUT to a VaSP run folder of jobs/post/vasp_export.sh" >&2
     exit 1
 fi
 OUT=$(realpath "$OUT")

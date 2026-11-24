@@ -3,7 +3,7 @@ and the peaks of the spectra.
 
     python vasp_indices_summary.py <VaSP run folder> <tagged mesh .xdmf> [--json f.json]
 
-Run it after jobs/vasp_postprocess.sh (the hemo, spectrum and spectrograms steps). It prints, and writes to
+Run it after jobs/post/vasp_postprocess.sh (the hemo, spectrum and spectrograms steps). It prints, and writes to
 ``--json``:
 
 - for each of TAWSS, OSI, RRT, ECAP and TWSSG of Hemodynamic_indices/ (DG1 on the boundary of the fluid mesh): the

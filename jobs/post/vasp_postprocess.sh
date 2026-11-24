@@ -1,10 +1,10 @@
 #!/bin/bash -l
-# Run VaSP v1.1's post-processing on a VaSP run folder written by jobs/vasp_export.sh, in the conda
+# Run VaSP v1.1's post-processing on a VaSP run folder written by jobs/post/vasp_export.sh, in the conda
 # environment of 4778c49:docs/vasp-integration/vasp-env.md. Runs under Slurm or with bash on a workstation, e.g.
 #
-#   sbatch --export=ALL,OUT=$HOME/aneurismFSI_vasp/aneurismFSI_final_mesh_600k jobs/vasp_postprocess.sh
-#   OUT=~/aneurismFSI_vasp/600k NP=8 bash jobs/vasp_postprocess.sh
-#   OUT=~/aneurismFSI_vasp/600k STEPS="spectrum spectrograms" bash jobs/vasp_postprocess.sh
+#   sbatch --export=ALL,OUT=$HOME/aneurismFSI_vasp/aneurismFSI_final_mesh_600k jobs/post/vasp_postprocess.sh
+#   OUT=~/aneurismFSI_vasp/600k NP=8 bash jobs/post/vasp_postprocess.sh
+#   OUT=~/aneurismFSI_vasp/600k STEPS="spectrum spectrograms" bash jobs/post/vasp_postprocess.sh
 #
 # The steps, in order (STEPS selects some of them; later steps need the output of earlier ones):
 #   refine        vasp-refine-mesh: Mesh/mesh_refined.h5, numbered as Visualization/velocity.h5 (serial)
@@ -30,6 +30,15 @@
 #   BANDS     frequency bands (Hz) of hipass, pairs. Default: "25 100 100 250 250 450", below the
 #             Nyquist frequency of 1 kHz sampling.
 #   STEPS     the steps to run. Default: all.
+#   QUANTITIES  the quantities of spectrum and spectrograms. Default: "d v p". In an array job each task takes
+#             one of them, by SLURM_ARRAY_TASK_ID, so that jobs/pipeline.sh runs the three side by side.
+#
+# jobs/pipeline.sh runs this script as stage 4 in several jobs on the same folder: refine, separate and hdf5
+# (serial); then hemo and stress (16 ranks each) and spectrum with spectrograms (an array of 3 serial tasks over
+# d, v and p) side by side. They write separate folders, except that the spectral tools of d, v and p create
+# the same npz_* folder, by a mkdir that fails if it exists (create_transformed_matrix of VaSP v1.1): each
+# array task waits 20 s per index first, so that one creates it before the others look. The spectral tools
+# read Mesh/mesh_refined.h5 (save_deg 2), so they need refine.
 #
 # Pinned arguments, all from VaSP's --help and the windows of our runs:
 #   - vasp-create-hdf5 gets -st T0 + dt/2: its start index int(st / dt) - 1 can round down to the padding
@@ -64,7 +73,7 @@
 set -euo pipefail
 
 if [[ -z ${OUT:-} ]]; then
-    echo "Set OUT to a VaSP run folder of jobs/vasp_export.sh" >&2
+    echo "Set OUT to a VaSP run folder of jobs/post/vasp_export.sh" >&2
     exit 1
 fi
 OUT=$(realpath "$OUT")
@@ -72,6 +81,13 @@ VASP_ENV=${VASP_ENV:-$HOME/miniforge3/envs/vasp}
 NP=${NP:-${SLURM_NTASKS:-8}}
 BANDS=${BANDS:-25 100 100 250 250 450}
 STEPS=${STEPS:-refine separate hdf5 hemo stress spectrum spectrograms hipass}
+QUANTITIES=${QUANTITIES:-d v p}
+if [[ -n ${SLURM_ARRAY_TASK_ID:-} ]]; then
+    read -ra quantities <<< "$QUANTITIES"
+    QUANTITIES=${quantities[$SLURM_ARRAY_TASK_ID]}
+    # See the header: the first task creates npz_*
+    sleep $((20 * SLURM_ARRAY_TASK_ID))
+fi
 export PATH=$VASP_ENV/bin:$PATH
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1
 # Open MPI's shared-memory single copy needs ptrace rights, which workstations often lack
@@ -98,6 +114,7 @@ NYQUIST=$(python -c "print(round(1 / (2 * $DT)))")
 # The end time of the spectral tools, see the header
 ET_SPECTRAL=$(python -c "print($T1 - $DT / 4)")
 echo "VaSP post-processing of $OUT, t in [$T0, $T1], dt = $DT, Nyquist frequency $NYQUIST Hz, steps: $STEPS"
+echo "Spectral quantities: $QUANTITIES"
 
 # `vasp-create-spectrum` with the attribute its main() reads added, see the header
 SPECTRUM="from vasp.postprocessing.postprocessing_h5py import create_spectrum as c, spectrograms as s
@@ -122,14 +139,14 @@ for step in $STEPS; do
         hemo) rm -rf "$OUT/Hemodynamic_indices"; run mpirun -n "$NP" vasp-compute-hemo --folder "$OUT" ;;
         stress) rm -rf "$OUT/StressStrain"; run mpirun -n "$NP" vasp-compute-stress --folder "$OUT" ;;
         spectrum)
-            for q in d v p; do
+            for q in $QUANTITIES; do
                 # shellcheck disable=SC2046
                 run python -c "$SPECTRUM" --folder "$OUT" --quantity $q $(component $q) \
                     --start-time "$T0" --end-time "$ET_SPECTRAL"
             done
             ;;
         spectrograms)
-            for q in d v p; do
+            for q in $QUANTITIES; do
                 # shellcheck disable=SC2046
                 run vasp-create-spectrograms-chromagrams --folder "$OUT" --quantity $q $(component $q) \
                     --start-time "$T0" --end-time "$ET_SPECTRAL" --ylim "$NYQUIST"

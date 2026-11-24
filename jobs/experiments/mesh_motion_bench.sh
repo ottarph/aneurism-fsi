@@ -2,13 +2,13 @@
 # Benchmark the mesh motion of aneurismFSI.solve() alone with mesh_motion_bench.py: the direct solve
 # that solve() uses, against CG with GAMG or BoomerAMG on the vector system, and with GAMG on one
 # component applied to all three, each at the tolerances of RTOLS. The Dirichlet values come from the two
-# checkpoints of the run CHECKPOINT_RUN, by default the 800k warm-up of jobs/margin_test.sh, so no
+# checkpoints of the run CHECKPOINT_RUN, by default the 800k warm-up of jobs/experiments/margin_test.sh, so no
 # flow is solved. On one whole defq node, as the 64-rank runs of margin_test.sh, so that the times
 # compare with their -log_view.
 #
-#   sbatch jobs/mesh_motion_bench.sh
-#   sbatch --export=ALL,MESH_NAME=600k,CHECKPOINT_RUN=mtest_600k_warmup_n64 jobs/mesh_motion_bench.sh
-#   sbatch --export=ALL,VARIANTS=cg_gamg_block,RTOLS=1e-4 jobs/mesh_motion_bench.sh
+#   sbatch jobs/experiments/mesh_motion_bench.sh
+#   sbatch --export=ALL,MESH_NAME=600k,CHECKPOINT_RUN=mtest_600k_warmup_n64 jobs/experiments/mesh_motion_bench.sh
+#   sbatch --export=ALL,VARIANTS=cg_gamg_block,RTOLS=1e-4 jobs/experiments/mesh_motion_bench.sh
 #SBATCH -J mesh-motion-bench
 #SBATCH -p defq
 #SBATCH -N 1
@@ -49,7 +49,7 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 export PYTHONPATH=$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
 export OMPI_MCA_pml=ucx
-# HAN aborts multi-node runs in MPI_Finalize (see jobs/aneurismFSI.sh)
+# HAN aborts multi-node runs in MPI_Finalize (see jobs/fsi/aneurismFSI.sh)
 export OMPI_MCA_coll=^han
 
 srun --mpi=pmix --cpu-bind=cores python -u "$REPO/mesh_motion_bench.py" "$MESH" "$RUNS/$CHECKPOINT_RUN/checkpoints" \

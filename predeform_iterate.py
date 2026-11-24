@@ -36,7 +36,7 @@ import h5py
 import numpy as np
 
 from predeform_check import INTERFACE_ID, last_displacement, read_mesh, wall_vertices
-from vasp_export import FSI_REGION, read_fsi_region
+from vasp_export import FSI_REGION, has_rigid_ends, read_fsi_region
 
 COORDINATE_DATASETS = ("mesh/coordinates", "domains/coordinates", "boundaries/coordinates")
 
@@ -130,6 +130,9 @@ def main():
     u.add_argument("--fsi-region", type=float, nargs=4, metavar=("X", "Y", "Z", "R"))
     u.add_argument("--tagged-mesh", help="tagged XDMF mesh whose _tags.json gives the FSI sphere")
     args = parser.parse_args()
+    if args.tagged_mesh is not None and has_rigid_ends(args.tagged_mesh):
+        # These scripts find the FSI wall of the legacy mesh by the FSI sphere
+        parser.error(f"{args.tagged_mesh} has the wall rigid only near the openings, which is not supported here")
     fsi_region = args.fsi_region
     if fsi_region is None and args.tagged_mesh is not None:
         fsi_region = read_fsi_region(args.tagged_mesh)

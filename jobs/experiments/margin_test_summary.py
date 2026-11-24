@@ -21,7 +21,9 @@ from pathlib import Path
 import numpy as np
 
 STEP_RE = re.compile(r"step time ([\d.]+) s, linear iterations (\d+) in (\d+) solves")
-SPLIT_RE = re.compile(r"Velocity split: (\d+) solid dofs within ([\d.e+-]+) mm of the sphere \(MUMPS\), (\d+) other")
+SPLIT_RE = re.compile(
+    r"Velocity split: (\d+) solid dofs within ([\d.e+-]+) mm of the (?:sphere|elastic wall) \(MUMPS\), (\d+) other"
+)
 ASSEMBLIES_RE = re.compile(r"Jacobian assemblies: (\d+) in (\d+) Newton iterations")
 DISPLACEMENT_QOIS = ("u_x", "u_y", "u_z", "u_n", "dV")
 FLOW_QOIS = ("F_x", "F_y", "F_z", "p_mean", "wss_mean", "wss_max")

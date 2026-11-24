@@ -32,6 +32,7 @@ from boundary_tags import (
     CellTag,
     FacetTag,
     LegacyIds,
+    OpeningRegion,
     TagInfo,
     bc_cell_tags,
     bc_facet_tags,
@@ -40,10 +41,12 @@ from boundary_tags import (
     legacy_ids,
     legacy_ids_by_area,
     mesh_info_path,
+    opening_region,
     outlet_tag,
     probe_scale,
     read_mesh_info,
     read_tag_info,
+    rigid_ends_facet_tags,
     tag_info_path,
     vasp_file,
     write_tag_info,
@@ -290,3 +293,108 @@ def test_vasp_trifurcation(shared_tmp):
     ids_p = legacy_ids(domain_p, ft_p, mesh_path=predeformed)
     assert ids_p == ids
     assert counts(domain_p, bc_facet_tags(domain_p, ft_p, ids_p, center, radius)) == n_new
+
+
+# A straight vessel of square cross-section along x: the box [0, 10] x [-1, 1]^2, fluid where |y|, |z| < 1/2 and
+# solid around it, tagged as make_tagged_mesh.py tags a mesh with all of the wall rigid: the inlet at x = 0, the
+# outlet at x = 10, the lumen wall NO_SLIP, the outer surface and the end rings RIGID. The openings have area 1.
+TUBE_LENGTH = 10.0
+TUBE_DIAMETER = np.sqrt(4 / np.pi)
+
+
+@pytest.fixture(scope="module")
+def tube():
+    domain = dolfinx.mesh.create_box(comm, [[0.0, -1.0, -1.0], [TUBE_LENGTH, 1.0, 1.0]], [40, 8, 8])
+    tdim, fdim = domain.topology.dim, domain.topology.dim - 1
+    domain.topology.create_connectivity(fdim, tdim)
+    eps = 1e-10
+
+    def lumen(x):
+        return (np.abs(x[1]) <= 0.5 + eps) & (np.abs(x[2]) <= 0.5 + eps)
+
+    cells = np.arange(domain.topology.index_map(tdim).size_local + domain.topology.index_map(tdim).num_ghosts,
+                      dtype=np.int32)
+    mids = dolfinx.mesh.compute_midpoints(domain, tdim, cells)
+    ct = dolfinx.mesh.meshtags(domain, tdim, cells, np.where(lumen(mids.T), CellTag.FLUID, CellTag.SOLID)
+                               .astype(np.int32))
+
+    ends = (lambda x: np.isclose(x[0], 0.0), lambda x: np.isclose(x[0], TUBE_LENGTH))
+    markers = (
+        (FacetTag.INLET, lambda x: ends[0](x) & lumen(x)),
+        (FacetTag.OUTLET_1, lambda x: ends[1](x) & lumen(x)),
+        (FacetTag.NO_SLIP, lambda x: lumen(x) & (np.isclose(np.abs(x[1]), 0.5) | np.isclose(np.abs(x[2]), 0.5))),
+        (FacetTag.RIGID, lambda x: (ends[0](x) | ends[1](x)) & ~lumen(x)),
+        (FacetTag.RIGID, lambda x: np.isclose(np.abs(x[1]), 1.0) | np.isclose(np.abs(x[2]), 1.0)),
+    )
+    facets, values = [], []
+    for value, marker in markers:
+        found = dolfinx.mesh.locate_entities(domain, fdim, marker)
+        facets.append(found)
+        values.append(np.full(len(found), value, dtype=np.int32))
+    facets, values = np.concatenate(facets), np.concatenate(values)
+    facets, first = np.unique(facets, return_index=True)
+    ft = dolfinx.mesh.meshtags(domain, fdim, facets, values[first])
+    ft.name = "facet_tags"
+    return domain, ct, ft
+
+
+def test_opening_region(tube):
+    domain, _, ft = tube
+    region = opening_region(domain, ft)
+    inlet, outlet = region.openings
+    assert (inlet.tag, outlet.tag) == (FacetTag.INLET, FacetTag.OUTLET_1)
+    assert np.allclose(inlet.centroid, (0, 0, 0)) and np.allclose(outlet.centroid, (TUBE_LENGTH, 0, 0))
+    assert np.allclose(inlet.normal, (1, 0, 0)) and np.allclose(outlet.normal, (-1, 0, 0))
+    assert np.isclose(inlet.diameter, TUBE_DIAMETER) and np.isclose(outlet.diameter, TUBE_DIAMETER)
+
+    d = TUBE_DIAMETER
+    points = np.array([[0.0, 0.9, 0.9], [0.99 * d, 0, 0], [1.01 * d, 0, 0], [5.0, 0, 0],
+                       [TUBE_LENGTH - 0.99 * d, 0.5, 0], [-0.05 * d, 0, 0], [-0.2 * d, 0, 0], [0.5, 1.6 * d, 0]])
+    assert region.contains(points).tolist() == [True, True, False, False, True, True, False, False]
+    # The margin of MUMPS_ON_SOLID moves the far end of each slab towards its opening
+    assert region.contains(points[1:2], shrink=0.1).tolist() == [False]
+    assert OpeningRegion.from_dict(json.loads(json.dumps(region.to_dict()))) == region
+
+
+def test_rigid_ends_facet_tags(tube):
+    domain, _, ft = tube
+    region = opening_region(domain, ft)
+    new = rigid_ends_facet_tags(domain, ft, region)
+    n_new, n_old = counts(domain, new), counts(domain, ft)
+    assert n_new[FacetTag.INLET] == n_old[FacetTag.INLET] and n_new[FacetTag.OUTLET_1] == n_old[FacetTag.OUTLET_1]
+    assert n_new[FacetTag.FSI] + n_new[FacetTag.NO_SLIP] == n_old[FacetTag.NO_SLIP]
+    assert n_new[FacetTag.OUTER_FREE] + n_new[FacetTag.RIGID] == n_old[FacetTag.RIGID]
+    assert check_facet_tags(list(n_new)) == [FacetTag.OUTLET_1]
+
+    # The rigid wall reaches one diameter from each end, measured at the facet midpoints
+    mids = dolfinx.mesh.compute_midpoints(domain, ft.dim, new.indices)
+    x = mids[:, 0]
+    near_end = (x <= TUBE_DIAMETER) | (x >= TUBE_LENGTH - TUBE_DIAMETER)
+    for elastic, rigid in ((FacetTag.FSI, FacetTag.NO_SLIP), (FacetTag.OUTER_FREE, FacetTag.RIGID)):
+        assert not near_end[new.values == elastic].any()
+        assert near_end[new.values == rigid].all()
+    # The end rings stay rigid
+    ring = (np.isclose(x, 0) | np.isclose(x, TUBE_LENGTH)) & (new.values != FacetTag.INLET) & (
+        new.values != FacetTag.OUTLET_1)
+    assert (new.values[ring] == FacetTag.RIGID).all()
+    # Retagging again gives the same tags
+    assert counts(domain, rigid_ends_facet_tags(domain, new, region)) == n_new
+
+
+def test_rigid_ends_keeps_end_rings(tube):
+    """A slab too narrow to take in the end rings is refused, not tagged traction free."""
+    domain, _, ft = tube
+    with pytest.raises(ValueError, match="end rings"):
+        rigid_ends_facet_tags(domain, ft, opening_region(domain, ft, lateral=0.6))
+
+
+def test_tag_info_rigid_region(tube, shared_tmp):
+    domain, _, ft = tube
+    region = opening_region(domain, ft)
+    xdmf = shared_tmp / "tube_tagged.xdmf"
+    if comm.rank == 0:
+        write_tag_info(xdmf, TagInfo(rigid_region=region.to_dict()))
+    comm.barrier()
+    info = read_tag_info(xdmf)
+    assert info.opening_region() == region
+    assert TagInfo().opening_region() is None

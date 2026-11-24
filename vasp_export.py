@@ -496,6 +496,14 @@ def read_fsi_region(tagged_mesh):
     return [float(c) for c in info["fsi_center"]] + [float(info["fsi_radius"])]
 
 
+def has_rigid_ends(tagged_mesh):
+    """Whether the ``<tagged>_tags.json`` of ``tagged_mesh`` has the wall rigid only near the openings
+    (retag_rigid_ends.py), in which case the FSI sphere marks the aneurysm only, not the elastic wall."""
+    path = Path(tagged_mesh).expanduser()
+    path = path.with_name(path.stem + "_tags.json")
+    return path.exists() and json.loads(path.read_text()).get("rigid_region") is not None
+
+
 def find_fsi_region(tagged_mesh, run_info):
     """fsi_region from the tags of ``tagged_mesh``, else of the run record's mesh_path, else the ICA sphere."""
     candidates = [tagged_mesh] if tagged_mesh is not None else []

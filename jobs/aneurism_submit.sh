@@ -22,7 +22,9 @@
 #              of the 5M smoke run is from vasp08_800k (2026-11-19-gmsh-optimize-vasp08-800k.md). Pre-deforming
 #              before refining is forced: the refined mesh has no legacy mesh.h5, which the pre-deformation needs
 #              (2026-11-23-refined-mesh-no-legacy-h5.md).
-#   fsi        two cycles at dt = 1e-4, on X_1 refined.
+#   retag      the wall of X_1 refined made rigid only within one diameter of each opening, and elastic elsewhere
+#              (retag_rigid_ends.py; 37 s on the workstation for vasp08_800k_opt_rfluid_tagged).
+#   fsi        two cycles at dt = 1e-4, on X_1 refined and retagged.
 #   post       skipped for now, for want of a legacy mesh.h5 of the refined mesh (set LEGACY_MESH once there is one).
 #   vis        the VaSP log plots of the run.
 #
@@ -37,11 +39,13 @@
 #   - Wall: the three-term Mooney-Rivlin solid, with the coefficients of VaSP's predeform.py, which are a placeholder
 #     (the coefficients are an open question). The pressure boost of the inflation was measured with our StVK wall.
 #
-# Not yet in the code: the wall elastic everywhere except within one diameter of each inlet and outlet.
-# make_tagged_mesh.py still tags the FSI sphere of vasp08 (r = 8 mm around the aneurysm) and clamps the wall outside
-# it, so MUMPS_ON_SOLID's MUMPS block is the 608k solid velocity dofs near the sphere. MUMPS on the whole elastic wall
-# of the 5M mesh (2.65M dofs) was benchmarked as feasible on one defq node: 46 GB, 15 s per refactorization, 0.35 s
-# per solve against 0.11 s, about 8-12 s more per step (2026-11-19-mumps-elastic-solid-5m.md).
+#   - Rigid region (RIGID_ENDS=1): a slab at each opening, from its plane one equivalent diameter into the vessel
+#     along its normal (3.83, 2.64 and 1.58 mm on vasp08) and 1.5 diameters about its axis; the rest of the wall is
+#     elastic. On vasp08_800k_opt_rfluid this makes MUMPS_ON_SOLID's MUMPS block 2.70M solid velocity dofs at the 1 mm
+#     margin (608k with the FSI sphere). MUMPS on a block of that size (2.65M dofs) was benchmarked as feasible on one
+#     defq node: 46 GB, 15 s per refactorization, 0.35 s per solve against 0.11 s, about 8-12 s more per step
+#     (2026-11-19-mumps-elastic-solid-5m.md). The pre-deformation still inflates the wall split at the FSI sphere
+#     (predeform_iterate.py finds the FSI wall by the sphere), so outside the sphere X_1 is the imaged wall.
 #
 # Cost (estimates, nothing measured past t = 0.003 at 5M): 30-35 s per step on one defq node with 64 ranks with
 # today's MUMPS block, 40-48 s with the elastic wall: about 7 and 9-10 days for two cycles. xeonmaxq was 1.5 times
@@ -66,6 +70,7 @@ PREDEFORM_P_MEAN=11960.8
 PREDEFORM_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 0-06:00:00)
 
 REFINE=1
+RIGID_ENDS=1
 REFINE_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
 
 SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}')

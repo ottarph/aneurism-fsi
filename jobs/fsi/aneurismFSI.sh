@@ -464,7 +464,10 @@ EOF
 )
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-export PYTHONPATH=$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
+# PYTHONPATH_PREPEND: directories put before everything, the Spack env included, e.g. pure-Python packages newer
+# than the env's (io4dolfinx >= 2.2 and fenicsx-compat >= 0.7, installed with pip install --no-deps --target).
+# A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
+export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job
 export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
 # Matplotlib (imported by aneurismFSI.py) would otherwise keep its font cache in that empty directory too,

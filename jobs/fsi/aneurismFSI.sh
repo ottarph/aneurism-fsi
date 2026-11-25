@@ -47,7 +47,7 @@
 # cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
 # works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
 # earlier runs, in .bp files, are still read for restarts and INITIAL_STATE_RUN. The old VTX output converts
-# with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. VTKHDF needs io4dolfinx >= 1.5.1.
+# with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. The pinned solver needs io4dolfinx >= 2.1.0.
 # A run from before then cannot be restarted (RESTART=True): its QoI file lacks the det(F) columns, which
 # solve() refuses to append to. Continue it as a new run from its checkpoints, with INITIAL_STATE_RUN.
 #
@@ -114,8 +114,9 @@
 # with make_tagged_mesh.py and run with MESH set to it. fenicsx_fsi_solver is not in git either: clone it to external/fenicsx_fsi_solver and check
 # out the commit in external/external_commits.txt. The job refuses to run from another commit.
 #
-# FEniCSx and PETSc come from the Spack environment fenicsx-v011
-# (https://github.com/finsberg/ex3-spack-envs/tree/main/fenicsx-v0.11), as for the 3d benchmark.
+# FEniCSx and PETSc come from the Spack environment fenicsx-v011-25112026, a rebuild of fenicsx-v011
+# (https://github.com/finsberg/ex3-spack-envs/tree/main/fenicsx-v0.11) with io4dolfinx 2.1.0 and fenicsx-compat
+# 0.6.0, which the pinned solver needs (fenicsx-v011 has io4dolfinx 1.4.0). The other jobs still use fenicsx-v011.
 # xfsi_solver and the scripts here are imported from the checkouts through PYTHONPATH. The
 # environment is built for x86_64_v3 (AVX2), which srl-login3 lacks, so check once on srl-login1
 # or on a compute node (srun), after activating the environment as below, that everything it
@@ -140,7 +141,7 @@
 # Before set -u, since the Spack shell setup may read unset variables
 module use /cm/shared/spack-modules/modulefiles
 module load spack
-spack env activate fenicsx-v011
+spack env activate fenicsx-v011-25112026
 
 set -euo pipefail
 
@@ -465,7 +466,7 @@ EOF
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # PYTHONPATH_PREPEND: directories put before everything, the Spack env included, e.g. pure-Python packages newer
-# than the env's (io4dolfinx >= 2.2 and fenicsx-compat >= 0.7, installed with pip install --no-deps --target).
+# than the env's (installed with pip install --no-deps --target). Not needed for io4dolfinx since the env has 2.1.0.
 # A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
 export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job

@@ -20,8 +20,8 @@
 # if its output exists.
 #
 # The scripts are on aneurism-fsi main from 8e45de3 (PRs #17 and #18). They need gmsh's Python module, which the
-# conda env of the workstation has; that the Spack env fenicsx-v011 on eX3 has it is not checked, so the job stops at
-# once without it.
+# conda env of the workstation has, and so does the Spack env fenicsx-v011-25112026 on eX3 (checked on a compute
+# node, 2026-11-25). The job stops at once without it.
 #SBATCH -J optimize-refine
 #SBATCH -p defq
 #SBATCH -N 1
@@ -34,7 +34,7 @@ if [[ -n ${SLURM_JOB_ID:-} ]]; then
     # Before set -u, since the Spack shell setup may read unset variables
     module use /cm/shared/spack-modules/modulefiles
     module load spack
-    spack env activate fenicsx-v011
+    spack env activate fenicsx-v011-25112026
     REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 else
     REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}

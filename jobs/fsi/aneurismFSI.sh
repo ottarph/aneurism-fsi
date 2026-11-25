@@ -116,7 +116,7 @@
 #
 # FEniCSx and PETSc come from the Spack environment fenicsx-v011-25112026, a rebuild of fenicsx-v011
 # (https://github.com/finsberg/ex3-spack-envs/tree/main/fenicsx-v0.11) with io4dolfinx 2.1.0 and fenicsx-compat
-# 0.6.0, which the pinned solver needs (fenicsx-v011 has io4dolfinx 1.4.0). The other jobs still use fenicsx-v011.
+# 0.6.0, which the pinned solver needs (fenicsx-v011 has io4dolfinx 1.4.0).
 # xfsi_solver and the scripts here are imported from the checkouts through PYTHONPATH. The
 # environment is built for x86_64_v3 (AVX2), which srl-login3 lacks, so check once on srl-login1
 # or on a compute node (srun), after activating the environment as below, that everything it

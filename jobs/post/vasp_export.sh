@@ -17,8 +17,9 @@
 #   P            pressure VTX file, or none. Default: p from the VTKHDF file, or <stem>_p.bp next to a VTX file.
 #   TAGGED_MESH  tagged XDMF mesh whose _tags.json gives VaSP's fsi_region. Default: from the run record.
 #   T_MIN, T_MAX, STRIDE   the window and the stride of the written steps. Default: all steps.
-#   PYTHON       Python with h5py, numpy and scipy (and adios2 for VTX). Default: python of the fenicsx-v011 Spack
-#                environment under Slurm, else .venv/bin/python of the checkout if there is one.
+#   PYTHON       Python with h5py, numpy and scipy (and adios2 for VTX). Default: python of the
+#                fenicsx-v011-25112026 Spack environment under Slurm, else .venv/bin/python of the checkout if
+#                there is one.
 #
 # Time and disk use are appended to <OUT>/export_info.txt. Measured on a workstation (nvme disk) for the
 # trimmed windows t in [0.9, 1] (101 steps): 100k 2 s and 0.6 GB written; 600k 16 s and 3.8 GB; that is
@@ -36,7 +37,7 @@ if [[ -n ${SLURM_JOB_ID:-} ]]; then
     # Before set -u, since the Spack shell setup may read unset variables
     module use /cm/shared/spack-modules/modulefiles
     module load spack
-    spack env activate fenicsx-v011
+    spack env activate fenicsx-v011-25112026
     REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 else
     REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}

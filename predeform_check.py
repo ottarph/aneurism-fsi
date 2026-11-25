@@ -47,7 +47,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from vasp_export import FSI_REGION, read_fsi_region
+from vasp_export import FSI_REGION, has_rigid_ends, read_fsi_region
 
 FLUID_ID, SOLID_ID = 1, 2
 INTERFACE_ID, OUTER_ID = 22, 33  # the legacy ids of boundary_tags.LegacyFacetTag
@@ -199,6 +199,9 @@ def main():
         return
     if args.command == "quality":
         sys.exit(0 if quality(args.original, args.predeformed) else 1)
+    if args.tagged_mesh is not None and has_rigid_ends(args.tagged_mesh):
+        # These scripts find the FSI wall of the legacy mesh by the FSI sphere
+        parser.error(f"{args.tagged_mesh} has the wall rigid only near the openings, which is not supported here")
     fsi_region = args.fsi_region
     if fsi_region is None and args.tagged_mesh is not None:
         fsi_region = read_fsi_region(args.tagged_mesh)

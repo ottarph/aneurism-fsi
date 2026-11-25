@@ -22,6 +22,9 @@
 #                                                  a refinement of every fluid edge, on the tagged mesh the FSI would
 #                                                  run on (X_1, or the imaged mesh with PREDEFORM=0): how the 5M mesh
 #                                                  of the large run is made from vasp08_800k.
+#   retag      jobs/mesh/retag_rigid_ends.sh       with RIGID_ENDS=1 only: serial, under a minute, 2 GB at 5M cells.
+#                                                  The wall rigid only within RIGID_DIAMETERS diameters of each
+#                                                  opening and elastic elsewhere, on the mesh the FSI would run on.
 #   fsi        jobs/fsi/aneurismFSI.sh             one large parallel job, a node: 1-2 h, up to 20 h at dt = 1e-4.
 #   post       jobs/post/vasp_export.sh            serial, about 20 min, 44 GiB
 #              jobs/post/vasp_postprocess.sh       STEPS="refine separate hdf5": serial, about 15 min, then
@@ -34,7 +37,8 @@
 #   vis        jobs/vis/figures.sh                 serial, minutes: VaSP log plots and the post figures in RUN/figures
 #
 # A stage whose output is there already is skipped, and the next one starts at once: mesh if MESH_ROOT/MESH_NAME/
-# MESH_NAME.h5 exists, predeform if the tagged X_1 does, refine if the refined mesh does. The others refuse to
+# MESH_NAME.h5 exists, predeform if the tagged X_1 does, refine if the refined mesh does, retag if the retagged mesh
+# does. The others refuse to
 # overwrite: fsi if the run directory
 # exists (a restart is jobs/fsi/aneurismFSI.sh with RESTART=True, by hand), post if the VaSP folder does (set
 # OVERWRITE_POST=1 to replace it, as jobs/post/vasp_export.sh does).
@@ -45,6 +49,7 @@
 #   RUNS/predeform_CASE_iterations/it1/MESH_NAME_predeformed{.h5,_tagged.xdmf}   X_1, and the inflation run
 #                                                            RUNS/predeform_CASE_it0
 #   <X_1 or x tagged, without _tagged.xdmf>_opt{,_rfluid}_tagged.xdmf   with REFINE=1: optimized, then refined
+#   <that mesh, without _tagged.xdmf>_ends_tagged.xdmf     with RIGID_ENDS=1: the wall rigid only at the openings
 #   RUNS/CASE                                                the FSI run, with figures/ (stage 5)
 #   VASP_RUNS/CASE                                           the VaSP folder of stage 4
 #   RUNS/pipelines/CASE.txt                                  the job ids and commits of each submission
@@ -79,6 +84,10 @@
 #   PREDEFORM_PREFIX     the RUN_PREFIX of the pre-deformation. Default: predeform_CASE.
 #   REFINE               1 to run the FSI on the optimized and refined mesh (the refine stage); default 0. The
 #                        pre-deformation then runs at the source's resolution, before refining.
+#   RIGID_ENDS           1 to run the FSI with the wall rigid only within RIGID_DIAMETERS (default 1) diameters of
+#                        each opening and elastic elsewhere (the retag stage); default 0, the wall elastic only in
+#                        the FSI sphere. The pre-deformation still inflates the wall split at the FSI sphere:
+#                        predeform_iterate.py finds the FSI wall of the legacy mesh by the sphere.
 #   LEGACY_MESH          with REFINE=1, the legacy mesh.h5 of the refined mesh, which the post stage needs
 #                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library inbox
 #                        2026-11-23-refined-mesh-no-legacy-h5.md), so without it the post stage is skipped.
@@ -92,13 +101,14 @@
 #   POST_VARS            VAR=value words for each jobs/post/vasp_postprocess.sh job, e.g. "BANDS=25 100"
 #   HIPASS               1 to run hipass too. Default: 0.
 #   <STAGE>_SBATCH       sbatch arguments of each job, replacing the defaults below: MESH_SBATCH, PREDEFORM_SBATCH,
-#                        REFINE_SBATCH, FSI_SBATCH, EXPORT_SBATCH, PREP_SBATCH, HEMO_SBATCH, STRESS_SBATCH, SPECTRA_SBATCH,
+#                        REFINE_SBATCH, RETAG_SBATCH, FSI_SBATCH, EXPORT_SBATCH, PREP_SBATCH, HEMO_SBATCH, STRESS_SBATCH, SPECTRA_SBATCH,
 #                        HIPASS_SBATCH, CHECK_SBATCH, VIS_SBATCH.
 # Values are passed to the jobs with env, not with --export, so they may hold commas and quotes, such as
 # SOLVER_OPTIONS_UPDATE={"snes_atol": 1e-6}. Every job gets the environment of this shell too (--export=ALL), so
 # don't run the pipeline with DT, T, MESH and the like exported.
 #
-# Variables of this script: SUBMIT (1 to submit), STAGES (default "mesh predeform refine fsi post vis"), AFTER (job ids,
+# Variables of this script: SUBMIT (1 to submit), STAGES (default "mesh predeform refine retag fsi post
+# vis"), AFTER (job ids,
 # separated by ":", that the first job waits for), REPO, RUNS, VASP_RUNS, OVERWRITE_POST.
 set -euo pipefail
 
@@ -106,7 +116,7 @@ REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
 RUNS=${RUNS:-$HOME/aneurismFSI/runs}
 VASP_RUNS=${VASP_RUNS:-$HOME/aneurismFSI_vasp}
 SUBMIT=${SUBMIT:-0}
-STAGES=${STAGES:-mesh predeform refine fsi post vis}
+STAGES=${STAGES:-mesh predeform refine retag fsi post vis}
 AFTER=${AFTER:-}
 OVERWRITE_POST=${OVERWRITE_POST:-0}
 
@@ -116,8 +126,8 @@ if [[ $# -eq 0 ]]; then
 fi
 for stage in $STAGES; do
     case $stage in
-        mesh | predeform | refine | fsi | post | vis) ;;
-        *) echo "Unknown stage $stage; the stages are mesh, predeform, refine, fsi, post and vis" >&2; exit 1 ;;
+        mesh | predeform | refine | retag | fsi | post | vis) ;;
+        *) echo "Unknown stage $stage; the stages are mesh, predeform, refine, retag, fsi, post and vis" >&2; exit 1 ;;
     esac
 done
 if [[ $SUBMIT == 1 ]] && ! command -v sbatch > /dev/null; then
@@ -168,12 +178,13 @@ submit() {
 run_case() {  # the case file
     # The defaults, which the case file may replace
     local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= PREDEFORM=1 \
-        PREDEFORM_PREFIX= REFINE=0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
+        PREDEFORM_PREFIX= REFINE=0 RIGID_ENDS=0 RIGID_DIAMETERS=1.0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
         VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
     local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=()
     local MESH_SBATCH=(-p slowq -t 0-01:00:00)
     local PREDEFORM_SBATCH=(-p defq --exclusive --ntasks=32 --ntasks-per-socket=16 -t 0-06:00:00)
     local REFINE_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
+    local RETAG_SBATCH=(-p defq --ntasks=1 -t 0-00:30:00)
     local FSI_SBATCH=(-p defq --exclusive --ntasks=32 --ntasks-per-socket=16 -t 0-12:00:00)
     local EXPORT_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
     local PREP_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
@@ -268,13 +279,22 @@ run_case() {  # the case file
         base=${x1%.h5}_tagged.xdmf
         legacy_mesh=$x1
     fi
-    local fsi_mesh=$base
+    # tagged: the mesh after refining, if REFINE=1; fsi_mesh: that mesh retagged, if RIGID_ENDS=1
+    local tagged=$base
     if [[ $REFINE == 1 ]]; then
-        fsi_mesh=${base%_tagged.xdmf}_opt_rfluid_tagged.xdmf
+        tagged=${base%_tagged.xdmf}_opt_rfluid_tagged.xdmf
         legacy_mesh=$LEGACY_MESH
+    fi
+    local fsi_mesh=$tagged
+    if [[ $RIGID_ENDS == 1 ]]; then
+        fsi_mesh=${tagged%_tagged.xdmf}_ends_tagged.xdmf
     fi
 
     echo "=== $CASE ($1): flow $FLOW (pre-deformation: $predeform_label), stages $STAGES"
+    if [[ $RIGID_ENDS == 1 && $PREDEFORM == 1 ]] && has_stage predeform; then
+        echo "Note: the pre-deformation inflates the wall split at the FSI sphere; the FSI run's wall is elastic" \
+            "everywhere but within $RIGID_DIAMETERS diameters of the openings"
+    fi
     local RECORD=
     if [[ $SUBMIT == 1 ]]; then
         mkdir -p "$RUNS/pipelines"
@@ -330,8 +350,8 @@ run_case() {  # the case file
     if [[ $REFINE == 0 ]] && has_stage refine; then
         echo "refine: REFINE=0; skipped"
     elif has_stage refine; then
-        if [[ -f $fsi_mesh ]]; then
-            echo "refine: $fsi_mesh exists; skipped"
+        if [[ -f $tagged ]]; then
+            echo "refine: $tagged exists; skipped"
         else
             if [[ ! -f $base ]] && ! has_stage predeform; then
                 echo "$base not found: add the predeform stage (or tag it, with PREDEFORM=0)" >&2
@@ -342,16 +362,35 @@ run_case() {  # the case file
         fi
     fi
 
+    if [[ $RIGID_ENDS == 0 ]] && has_stage retag; then
+        echo "retag: RIGID_ENDS=0; skipped"
+    elif has_stage retag; then
+        if [[ -f $fsi_mesh ]]; then
+            echo "retag: $fsi_mesh exists; skipped"
+        else
+            if [[ ! -f $tagged ]] && ! has_stage refine && ! has_stage predeform; then
+                echo "$tagged not found: add the stage that makes it" >&2
+                return 1
+            fi
+            last=$(submit retag "$last" jobs/mesh/retag_rigid_ends.sh REPO="$REPO" SOURCE="$tagged" \
+                OUT="$fsi_mesh" RIGID_DIAMETERS="$RIGID_DIAMETERS" -- "${RETAG_SBATCH[@]}")
+        fi
+    fi
+
     if has_stage fsi; then
         if [[ -e $run ]]; then
             echo "$run exists: leave out the fsi stage, or choose another CASE" >&2
             return 1
         fi
-        if [[ $REFINE == 1 && ! -f $fsi_mesh ]] && ! has_stage refine; then
-            echo "$fsi_mesh not found: add the refine stage" >&2
+        if [[ $REFINE == 1 && ! -f $tagged ]] && ! has_stage refine; then
+            echo "$tagged not found: add the refine stage" >&2
             return 1
         fi
-        if [[ ! -f $fsi_mesh && ! -f $base ]]; then
+        if [[ $RIGID_ENDS == 1 && ! -f $fsi_mesh ]] && ! has_stage retag; then
+            echo "$fsi_mesh not found: add the retag stage" >&2
+            return 1
+        fi
+        if [[ ! -f $tagged && ! -f $base ]]; then
             if [[ $PREDEFORM == 1 ]] && ! has_stage predeform; then
                 echo "$base not found: add the predeform stage" >&2
                 return 1

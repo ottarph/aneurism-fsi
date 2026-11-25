@@ -50,8 +50,9 @@ from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
-# Block Jacobi on v_r, the velocity dofs on the solid cells away from the aneurysm sphere, in MUMPS_ON_SOLID
-# below, one block per rank, with ILU(0) on each block. Outside the sphere, the wall is clamped on both faces,
+# Block Jacobi on v_r, the velocity dofs on the solid cells of the rigid wall (away from the aneurysm sphere, or
+# in the slabs at the openings), in MUMPS_ON_SOLID below, one block per rank, with ILU(0) on each block. There
+# the wall is clamped on both faces,
 # by RIGID on the outer surface and NO_SLIP on the interface, so only the dofs inside the wall, at most a few
 # cells from a clamped face, are free, and they couple to no dofs but those of v_s (p lives on the fluid
 # only). Their block has no soft modes and needs no coarse grid, but one sweep of pointwise Jacobi, which
@@ -67,14 +68,14 @@ DEFAULT_V_R_OPTIONS = {
 }
 # MUMPS_ON_SOLID of xfsi_solver.petsc_options.fsi3d, the Schur factor of DEFAULT_ITERATIVE_SOLVER_OPTIONS
 # with the velocity block split again, multiplicatively, here into three: the solid dofs (with the
-# interface) near the aneurysm sphere, s, solved exactly by MUMPS LU, and the other solid dofs, r, and the
-# fluid dofs, f, each by block Jacobi with ILU(0). The solid rows near the sphere are dominated by the
-# stiffness of the free wall, where the SOR smoothing of GAMG, which is Jacobi between ranks, depends on the
-# partition; an exact solve does not. The fluid rows are dominated by the mass. Needs requires_v_sub_IS=True
-# in solve, which sets the inner ISes; mumps_sphere_margin there sets how far past the sphere the exact
-# solve reaches. With ILU(0) on v_r, 0.5 mm did as well as the default of 1 mm on 100k and 200k, and 0 mm
-# took 1 or 2 more FGMRES iterations in the first solve of each step, where the free wall meets the clamped
-# one.
+# interface) of the elastic wall (inside the aneurysm sphere, or outside the slabs at the openings), s, solved
+# exactly by MUMPS LU, and the other solid dofs, r, and the fluid dofs, f, each by block Jacobi with ILU(0).
+# The solid rows of the elastic wall are dominated by the stiffness of the free wall, where the SOR smoothing
+# of GAMG, which is Jacobi between ranks, depends on the partition; an exact solve does not. The fluid rows are
+# dominated by the mass. Needs requires_v_sub_IS=True in solve, which sets the inner ISes;
+# mumps_sphere_margin there sets how far past the elastic wall the exact solve reaches. With ILU(0) on v_r,
+# 0.5 mm did as well as the default of 1 mm on 100k and 200k, and 0 mm took 1 or 2 more FGMRES iterations in
+# the first solve of each step, where the free wall meets the clamped one.
 MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
 
 
@@ -185,12 +186,14 @@ def solve(
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
     fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
     ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
-    within ``mumps_sphere_margin`` (in metres) of the FSI sphere of the mesh, by MUMPS LU, and
+    within ``mumps_sphere_margin`` (in metres) of the elastic wall (the FSI sphere of the mesh, or the wall
+    outside the rigid slabs at the openings on a mesh from retag_rigid_ends.py), by MUMPS LU, and
     the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
     default margin of 1 mm, MUMPS gets 40% of the solid dofs of the 800k mesh. The mesh at ``mesh_path`` is
     the XDMF file from make_tagged_mesh.py, with the tags of boundary_tags.py and any number of outlets, from
-    any VaSP mesh. The FSI sphere and the dome of the QoIs are read from the ``*_tags.json`` file that
-    make_tagged_mesh.py writes next to it; without one, they are those of the ICA aneurysm. The other
+    any VaSP mesh, or from retag_rigid_ends.py, whose wall is rigid only within about one diameter of each
+    opening and elastic elsewhere. The FSI sphere, the rigid region and the dome of the QoIs are read from the
+    ``*_tags.json`` file next to it; without one, they are those of the ICA aneurysm. The other
     arguments are those of ``threeDfsi_simplified.solve``.
 
     As in threeDfsi_simplified, with ``predict_displacements=True``, the default, the displacements are
@@ -357,13 +360,21 @@ def solve(
     # Every mesh has the tags of REQUIRED_FACET_TAGS, and any number of traction-free outlets
     outlet_tags = check_facet_tags(unique_facet_tags_global)
 
-    # The FSI sphere that make_tagged_mesh.py tagged the mesh with, and the dome of the displacement QoIs
+    # The FSI sphere that make_tagged_mesh.py tagged the mesh with, or the rigid slabs at the openings of
+    # retag_rigid_ends.py, and the dome of the displacement QoIs
     tag_info = read_tag_info(mesh_path)
+    rigid_region = tag_info.opening_region()
+    elastic_name = "sphere" if rigid_region is None else "elastic wall"
     if comm.rank == 0:
         print(
             f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "
             f"radius {tag_info.fsi_radius}"
         )
+        if rigid_region is not None:
+            slabs = ", ".join(
+                f"{o.tag}: {rigid_region.diameters * o.diameter * 1e3:.2f} mm" for o in rigid_region.openings
+            )
+            print(f"Wall rigid only in slabs at the openings ({slabs}); the sphere only marks the aneurysm")
 
     # create submesh for fluid
 
@@ -705,7 +716,7 @@ def solve(
 
     # DESCRIBE FSI PROBLEM
     # FLUID: Parabolic inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
-    # SOLID: Homogeneous Dirichlet on the end rings and the outer surface outside the aneurysm sphere,
+    # SOLID: Homogeneous Dirichlet on the end rings and the outer surface in the rigid region,
     #        pressure load on the FSI interface, traction free on the rest of the outer surface
 
     # create residual form with u condensed out.
@@ -799,20 +810,24 @@ def solve(
                 opts[key] = value
         opts.prefixPop()
 
-        # The solid dofs (with the interface) within mumps_sphere_margin of the aneurysm sphere, the other
-        # solid dofs and the fluid dofs of v, in the numbering of the v block, which the outer fieldsplit
-        # takes from the nest as is: V's own global numbering, not the nest's. The nodes are split by
-        # their own distance to the sphere center; any split gives a valid preconditioner.
+        # The solid dofs (with the interface) of the elastic wall and within mumps_sphere_margin of it, the
+        # other solid dofs and the fluid dofs of v, in the numbering of the v block, which the outer
+        # fieldsplit takes from the nest as is: V's own global numbering, not the nest's. The elastic wall is
+        # the inside of the FSI sphere, or, on a mesh from retag_rigid_ends.py, the outside of the slabs at
+        # the openings, whose far ends the margin moves towards the openings. The nodes are split by their
+        # own position; any split gives a valid preconditioner.
         bs = V.dofmap.index_map_bs
         num_owned_nodes = V.dofmap.index_map.size_local
         solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
-        node_distance = np.linalg.norm(
-            V.tabulate_dof_coordinates()[:num_owned_nodes] - np.asarray(tag_info.fsi_center), axis=1
-        )
-        near_sphere = node_distance <= tag_info.fsi_radius + mumps_sphere_margin
+        node_coordinates = V.tabulate_dof_coordinates()[:num_owned_nodes]
+        if rigid_region is None:
+            node_distance = np.linalg.norm(node_coordinates - np.asarray(tag_info.fsi_center), axis=1)
+            near_elastic = node_distance <= tag_info.fsi_radius + mumps_sphere_margin
+        else:
+            near_elastic = ~rigid_region.contains(node_coordinates, shrink=mumps_sphere_margin)
         solid_split = np.full(num_owned_nodes, "f")
-        solid_split[solid_nodes] = np.where(near_sphere[solid_nodes], "s", "r")
+        solid_split[solid_nodes] = np.where(near_elastic[solid_nodes], "s", "r")
         split_of_dof = np.repeat(solid_split, bs)
         offset = bs * V.dofmap.index_map.local_range[0]
         is_v_s, is_v_r, is_v_f = (
@@ -822,7 +837,7 @@ def solve(
         if requires_v_sub_IS:
             PETSc.Sys.Print(
                 f"Velocity split: {is_v_s.getSize()} solid dofs within {mumps_sphere_margin * 1e3:g} mm of the "
-                f"sphere (MUMPS), {is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
+                f"{elastic_name} (MUMPS), {is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
             )
         # With GAMG on v_f (DEFAULT_V_OPTIONS), GAMG aggregates per node, with the translations as
         # near-nullspace.
@@ -885,8 +900,8 @@ def solve(
                 f_description = local_pc_description(f_prefix)
             v_pc_description = (
                 f"a {options['fieldsplit_v_0_pc_fieldsplit_type']} fieldsplit of A into the velocity dofs on\n"
-                f"      solid cells (with the interface) within {mumps_sphere_margin * 1e3:g} mm of the aneurysm "
-                f"sphere, by {local_pc_description(s_prefix)},\n"
+                f"      solid cells (with the interface) within {mumps_sphere_margin * 1e3:g} mm of the "
+                f"{elastic_name}, by {local_pc_description(s_prefix)},\n"
                 f"      the other solid dofs, by {local_pc_description(r_prefix)},\n"
                 f"      and the fluid dofs, by {f_description}"
             )

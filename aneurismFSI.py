@@ -372,7 +372,7 @@ def solve(
         )
         if rigid_region is not None:
             slabs = ", ".join(
-                f"{o.tag}: {rigid_region.diameters * o.diameter * 1e3:.2f} mm" for o in rigid_region.openings
+                f"{o.tag}: {rigid_region.slab_diameters(o) * o.diameter * 1e3:.2f} mm" for o in rigid_region.openings
             )
             print(f"Wall rigid only in slabs at the openings ({slabs}); the sphere only marks the aneurysm")
 

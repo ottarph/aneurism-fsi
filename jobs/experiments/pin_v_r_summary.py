@@ -3,10 +3,16 @@ linear solve of each step, the mean per solve, the mean step time over the steps
 set-up and the first factorization) and the Newton solves per step. Used for jobs/experiments/pin_v_r.sh.
 
     python pin_v_r_summary.py LOG [LOG ...]
+    python pin_v_r_summary.py --qoi QOI.txt REFERENCE_QOI.txt
+
+With --qoi, the QoI files of two runs (aneurismFSI's qoi/<run>.txt) are compared over the times they share: per
+column, max_t |q - q_ref| / max_t |q_ref|, and both values at the last shared time.
 """
 
 import re
 import sys
+
+import numpy as np
 
 
 def summarize(path):
@@ -32,6 +38,25 @@ def summarize(path):
     )
 
 
+def compare_qois(path, reference_path):
+    with open(path) as f:
+        names = f.readline().lstrip("#").split()
+    run, reference = np.loadtxt(path), np.loadtxt(reference_path)
+    times, i, j = np.intersect1d(np.round(run[:, 0], 8), np.round(reference[:, 0], 8), return_indices=True)
+    run, reference = run[i], reference[j]
+    print(f"{path} against {reference_path}: {len(times)} shared times, t = {times[0]:g} to {times[-1]:g}")
+    for k, name in enumerate(names[1:], start=1):
+        scale = np.abs(reference[:, k]).max()
+        difference = np.abs(run[:, k] - reference[:, k])
+        print(
+            f"  {name:16s} max |diff| / max |ref| {difference.max() / scale:.2e}   at the end {run[-1, k]:.6e} "
+            f"against {reference[-1, k]:.6e}"
+        )
+
+
 if __name__ == "__main__":
-    for path in sys.argv[1:]:
-        print(summarize(path))
+    if sys.argv[1] == "--qoi":
+        compare_qois(sys.argv[2], sys.argv[3])
+    else:
+        for path in sys.argv[1:]:
+            print(summarize(path))

@@ -17,8 +17,11 @@
 #                         or MUMPS on all of the solid (margin 1 m).
 #   endsfull_pin          as ends20_pin, from the t0.1000 snapshot of ends_bf1_800k to t = 0.3 (the ramps end at
 #                         0.25). Reference: ends_bf1_t01_800k (job 1540624, MUMPS on all of the solid, 47b4288).
-#   spherefull_pin        as sphere20_pin, to t = 0.3. Reference: sphere_mr3_robin_ramp_vrlu_t006_800k (job 1538218,
-#                         MUMPS LU on v_r, 3be8b71 on the old Spack env with the io4dolfinx 2.2 overlay).
+#   spherefull_<pin|vrlu> as sphere20_pin or sphere20_vrlu, to t = 0.3. Reference: spherefull_vrlu, on the same code,
+#                         env and node type, and sphere_mr3_robin_ramp_vrlu_t006_800k (job 1538218, MUMPS LU on v_r,
+#                         3be8b71 on the old Spack env with the io4dolfinx 2.2 overlay), whose difference from
+#                         spherefull_vrlu is that of the code and env alone. Both were run on genoaxq n021
+#                         (PARTITION_ARGS="-p genoaxq --exclusive").
 #
 # The timing runs (ends20, sphere20) take a whole defq node (n003 unless PARTITION_ARGS says otherwise), one after
 # the other with AFTER, so that they compare. Runs from the worktree ~/code/aneurism-fsi-pin-vr (REPO), whose
@@ -36,7 +39,7 @@ if ! git -C "$REPO" diff --quiet -w --ignore-blank-lines "$CODE" HEAD -- aneuris
     echo "$REPO differs from $CODE in aneurismFSI.py or jobs/fsi/aneurismFSI.sh" >&2
     exit 1
 fi
-variant=${1:?give ends20_pin, sphere20_<vrlu|pin|allsolid>, endsfull_pin or spherefull_pin}
+variant=${1:?give ends20_pin, sphere20_<vrlu|pin|allsolid>, endsfull_pin or spherefull_<pin|vrlu>}
 
 margin=1.0e-3 pin=False update= snapshots=() time_limit=0-01:00:00
 partition_default="-p defq -w n003 --exclusive"
@@ -51,16 +54,18 @@ case $variant in
         run=ends_bf1_pin_vr_t01${TAG:+_$TAG}_800k start=(ends_bf1_800k t0.1000) T=0.3 pin=True
         mesh=vasp08_800k_ends_tagged backflow=1.0 snapshots=('SNAPSHOT_TIMES=0.15 0.2 0.25 0.3')
         time_limit=0-12:00:00 partition_default="-p milanq --exclusive" ;;
-    spherefull_pin)
-        run=sphere_pin_vr_t01${TAG:+_$TAG}_800k start=(sphere_mr3_robin_ramp_vrlu_t006_800k t0.1000) T=0.3 pin=True
+    spherefull_pin | spherefull_vrlu)
+        name=sphere_pin_vr_t01
+        [[ $variant == spherefull_vrlu ]] && name=sphere_vrlu_t01
+        run=$name${TAG:+_$TAG}_800k start=(sphere_mr3_robin_ramp_vrlu_t006_800k t0.1000) T=0.3
         mesh=vasp08_800k_tagged backflow=0.0 snapshots=('SNAPSHOT_TIMES=0.15 0.2 0.25 0.3')
         time_limit=0-08:00:00 partition_default="-p milanq --exclusive" ;;
     *) echo "unknown variant $variant" >&2; exit 1 ;;
 esac
 case $variant in
-    sphere20_vrlu)
+    sphere20_vrlu | spherefull_vrlu)
         update='{"fieldsplit_v_0_fieldsplit_r_pc_type": "lu", "fieldsplit_v_0_fieldsplit_r_pc_factor_mat_solver_type": "mumps"}' ;;
-    sphere20_pin) pin=True ;;
+    sphere20_pin | spherefull_pin) pin=True ;;
     sphere20_allsolid) margin=1.0 ;;
 esac
 [[ ${#snapshots[@]} -eq 0 ]] && snapshots=(NUM_SNAPSHOTS=0)

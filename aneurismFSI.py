@@ -130,6 +130,7 @@ def solve(
     mooney_rivlin_3=None,
     robin_k_s=0.0,
     robin_c_s=0.0,
+    backflow_beta=0.0,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
     p_in_max=5333.0,  # (40 mmHg)
@@ -265,6 +266,13 @@ def solve(
       -(k_s u_s + c_s v) of an elastic and viscous support (Moireau et al., Biomech. Model. Mechanobiol. 11,
       2012), in Pa/m and Pa s/m, with the theta weighting of the solid stress, as in turtleFSI's
       ``solid.py``. ``predeform.py`` has k_s = 1e5 and c_s = 10; the default, 0 and 0, is traction free.
+    - ``backflow_beta``: backflow stabilisation on the outlets (Bazilevs et al., Comput. Methods Appl. Mech.
+      Engrg. 198, 2009; Esmaily Moghadam et al., Comput. Mech. 48, 2011), the traction
+      beta rho_f / 2 (v . n)_- v with (v . n)_- = min(v . n, 0) and n the outward normal, theta-weighted as the
+      convective term is. Where fluid enters through an outlet, the convective term brings in the kinetic
+      energy flux rho_f / 2 (v . n) |v|^2 that a traction-free outlet leaves unchecked; beta = 1 cancels it,
+      and outflow is untouched. The mesh is fixed on the outlets, so v is the velocity relative to the mesh
+      there and the reference normal is the current one. The default, 0, leaves the outlets traction free.
 
     The output, the restart checkpoints and the snapshots are VTKHDF files (``xfsi_solver.tools.vtkhdf``):
     u, v and p at the nodes of the mesh, with the cell tags and the owning rank of each cell, p being 0 on
@@ -434,14 +442,26 @@ def solve(
     outer_entities = dolfinx.fem.compute_integration_domains(
         dolfinx.fem.IntegralType.exterior_facet, mesh.topology, facet_tags.find(FacetTag.OUTER_FREE)
     )
+    # The outlets, for the backflow stabilisation, join that measure for the same reason
+    new_tag_outlets = 104
+    outlet_entities = dolfinx.fem.compute_integration_domains(
+        dolfinx.fem.IntegralType.exterior_facet,
+        mesh.topology,
+        np.concatenate([facet_tags.find(tag) for tag in outlet_tags]).astype(np.int32),
+    )
     new_measure_solid = ufl.Measure(
         "ds",
         domain=mesh,
-        subdomain_data=[(new_tag_solid, solid_entities.flatten()), (new_tag_outer, outer_entities.flatten())],
+        subdomain_data=[
+            (new_tag_solid, solid_entities.flatten()),
+            (new_tag_outer, outer_entities.flatten()),
+            (new_tag_outlets, outlet_entities.flatten()),
+        ],
     )
     ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
     ds_fsi_solid = new_measure_solid(new_tag_solid)
     ds_outer_free = new_measure_solid(new_tag_outer)
+    ds_outlets = new_measure_solid(new_tag_outlets)
 
     gdim = mesh.geometry.dim
 
@@ -765,6 +785,18 @@ def solve(
         c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
         residual += theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
         residual += (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
+
+    if backflow_beta != 0.0:
+        # Backflow stabilisation on the outlets: -beta rho_f / 2 (v . n)_- v, with (v . n)_- = min(v . n, 0),
+        # theta-weighted as the convective term in A_E_fluid is
+        beta = dolfinx.fem.Constant(mesh, float(backflow_beta))
+        n_out = ufl.FacetNormal(mesh)
+
+        def backflow(w):
+            w_n = ufl.dot(w, n_out)
+            return -0.5 * beta * rho_f * 0.5 * (w_n - abs(w_n)) * ufl.inner(w, dv) * ds_outlets
+
+        residual += theta * backflow(v) + (1.0 - theta) * backflow(v_old)
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -1132,6 +1164,7 @@ def solve(
             "mooney_rivlin_3": mooney_rivlin_3,
             "robin_k_s": robin_k_s,
             "robin_c_s": robin_c_s,
+            "backflow_beta": backflow_beta,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1339,6 +1372,9 @@ def solve(
         solid_description = f"St. Venant-Kirchhoff, mu_s = {float(mu_s.value):g}, lambda_s = {lambda_s_val:g}"
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         solid_description += f"; Robin outer wall, k_s = {robin_k_s:g} Pa/m, c_s = {robin_c_s:g} Pa s/m"
+    outlet_description = (
+        f"backflow stabilisation, beta = {backflow_beta:g}" if backflow_beta != 0.0 else "traction free"
+    )
     if J_solid_per_step:
         J_description = (
             f"solid [{min(r[0] for r in J_solid_per_step):.6f}, {max(r[1] for r in J_solid_per_step):.6f}], "
@@ -1366,6 +1402,7 @@ def solve(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
             f"  Solid material: {solid_description}\n"
+            f"  Outlets: {outlet_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"

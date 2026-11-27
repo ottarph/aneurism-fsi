@@ -43,6 +43,9 @@
 # BCS. MOONEY_RIVLIN_3 is a Python dict, whose commas end a variable of --export, so set it outside:
 #   MOONEY_RIVLIN_3='{"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}' sbatch --export=ALL,SOLID_MATERIAL=mooney_rivlin_3 ...
 #
+# BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
+# beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.
+#
 # OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
 # cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
 # works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
@@ -187,6 +190,7 @@ SOLID_MATERIAL=${SOLID_MATERIAL:-$DEFAULT_SOLID_MATERIAL}
 MOONEY_RIVLIN_3=${MOONEY_RIVLIN_3:-$DEFAULT_MOONEY_RIVLIN_3}
 ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
 ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
+BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
@@ -410,6 +414,7 @@ $BCS_ARGS
     mooney_rivlin_3=$MOONEY_RIVLIN_3,
     robin_k_s=$ROBIN_K_S,
     robin_c_s=$ROBIN_C_S,
+    backflow_beta=$BACKFLOW_BETA,
     t_ramp_u=$T_RAMP_U,
     t_ramp_p=$T_RAMP_P,
     t_start_p=$T_START_P,

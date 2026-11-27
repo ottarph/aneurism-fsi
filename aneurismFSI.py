@@ -391,6 +391,7 @@ def solve(
             distance = np.linalg.norm(coordinates - np.asarray(tag_info.fsi_center), axis=1)
             return distance <= tag_info.fsi_radius + mumps_sphere_margin
         return ~rigid_region.contains(coordinates, shrink=mumps_sphere_margin)
+
     if comm.rank == 0:
         print(
             f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "

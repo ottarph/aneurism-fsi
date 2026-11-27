@@ -22,8 +22,9 @@
 #
 # The timing runs (ends20, sphere20) take a whole defq node (n003 unless PARTITION_ARGS says otherwise), one after
 # the other with AFTER, so that they compare. Runs from the worktree ~/code/aneurism-fsi-pin-vr (REPO), whose
-# aneurismFSI.py and jobs/fsi/aneurismFSI.sh must be those of 22c1208 (solver 3e16011, Spack env
-# fenicsx-v011-25112026, through that job script). Summarize with jobs/experiments/pin_v_r_summary.py.
+# aneurismFSI.py and jobs/fsi/aneurismFSI.sh must be those of 22c1208 (up to whitespace) (solver 3e16011, Spack env
+# fenicsx-v011-25112026, through that job script). Summarize the logs with jobs/experiments/pin_v_r_summary.py,
+# and check the snapshots (v_r held, how much it moves when free, pin against free) with pin_v_r_check.py.
 #
 #   bash jobs/experiments/pin_v_r.sh <variant>                       # print the sbatch command
 #   SUBMIT=1 [AFTER=<job>] [TAG=<word>] bash jobs/experiments/pin_v_r.sh <variant>
@@ -31,7 +32,7 @@ set -euo pipefail
 export PATH=/cm/shared/apps/slurm/current/bin:$PATH
 REPO=${REPO:-$HOME/code/aneurism-fsi-pin-vr}
 CODE=22c1208
-if ! git -C "$REPO" diff --quiet "$CODE" HEAD -- aneurismFSI.py jobs/fsi/aneurismFSI.sh; then
+if ! git -C "$REPO" diff --quiet -w --ignore-blank-lines "$CODE" HEAD -- aneurismFSI.py jobs/fsi/aneurismFSI.sh; then
     echo "$REPO differs from $CODE in aneurismFSI.py or jobs/fsi/aneurismFSI.sh" >&2
     exit 1
 fi

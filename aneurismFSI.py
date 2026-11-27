@@ -153,6 +153,7 @@ def solve(
     det_F_lattice_degree=4,
     requires_v_sub_IS=False,
     mumps_sphere_margin=1.0e-3,
+    pin_v_r=False,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -287,6 +288,15 @@ def solve(
     A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
     to the step it resumes from.
 
+    With ``pin_v_r=True``, v = 0 is imposed on every node of the solid cells farther than
+    ``mumps_sphere_margin`` from the elastic wall: the dofs of v_r in ``MUMPS_ON_SOLID``, with any solver. That
+    wall is clamped on both faces already (RIGID outside, NO_SLIP on the lumen), so the fluid sees v = 0 there
+    either way; the condition removes the free dofs inside it, whose block ILU(0) solved badly for the nearly
+    incompressible Mooney-Rivlin wall, and the elastic wall is then clamped ``mumps_sphere_margin`` inside the
+    rigid region. Their v is set to 0 in the start state too. The condition is homogeneous and spread over the
+    volume, so it needs ``skip_dirichlet_lifting=True``: lifting by it would take the Jacobian kernels on
+    every cell of the rigid wall in every residual.
+
     With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
     Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
     ``xfsi_solver.tools.skip_dirichlet_lifting``; the lifting by the no-slip condition, exactly zero, cost
@@ -373,6 +383,14 @@ def solve(
     tag_info = read_tag_info(mesh_path)
     rigid_region = tag_info.opening_region()
     elastic_name = "sphere" if rigid_region is None else "elastic wall"
+
+    def near_elastic_wall(coordinates: np.ndarray) -> np.ndarray:
+        """Whether each point is within mumps_sphere_margin of the elastic wall: inside the FSI sphere grown by
+        the margin, or outside the rigid slabs at the openings shrunk by it."""
+        if rigid_region is None:
+            distance = np.linalg.norm(coordinates - np.asarray(tag_info.fsi_center), axis=1)
+            return distance <= tag_info.fsi_radius + mumps_sphere_margin
+        return ~rigid_region.contains(coordinates, shrink=mumps_sphere_margin)
     if comm.rank == 0:
         print(
             f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "
@@ -734,6 +752,26 @@ def solve(
 
     bcs = [inflow_bc, noslip_bc]
 
+    # pin_v_r: v = 0 on the nodes of the solid cells beyond mumps_sphere_margin from the elastic wall (v_r),
+    # owned and ghost, as a homogeneous Dirichlet condition spread over the rigid wall. Never lifted: with
+    # skip_dirichlet_lifting, every Newton iterate holds v = 0 there and the residual has x - 0 in their rows.
+    num_pinned_v_nodes = 0
+    if pin_v_r:
+        if not skip_dirichlet_lifting:
+            raise ValueError("pin_v_r=True needs skip_dirichlet_lifting=True, so that the pinned dofs are not lifted")
+        solid_v_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
+        pinned_v_nodes = solid_v_nodes[~near_elastic_wall(V.tabulate_dof_coordinates()[solid_v_nodes])]
+        bcs.append(dolfinx.fem.dirichletbc(noslip_bc_func, pinned_v_nodes))
+        # The start state, from a run with them free, may have v != 0 there; v_old is taken from v.
+        bs_v = V.dofmap.index_map_bs
+        v.x.array[(bs_v * pinned_v_nodes[:, None] + np.arange(bs_v)).ravel()] = 0.0
+        num_owned_v_nodes = V.dofmap.index_map.size_local
+        num_pinned_v_nodes = comm.allreduce(int(np.sum(pinned_v_nodes < num_owned_v_nodes)))
+        PETSc.Sys.Print(
+            f"pin_v_r: v = 0 on {bs_v * num_pinned_v_nodes} solid dofs farther than {mumps_sphere_margin * 1e3:g} mm "
+            f"from the {elastic_name}"
+        )
+
     # DESCRIBE FSI PROBLEM
     # FLUID: Parabolic inflow at the inlet, no-slip on the rigid walls, traction free at the outlets
     # SOLID: Homogeneous Dirichlet on the end rings and the outer surface in the rigid region,
@@ -853,11 +891,7 @@ def solve(
         solid_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
         node_coordinates = V.tabulate_dof_coordinates()[:num_owned_nodes]
-        if rigid_region is None:
-            node_distance = np.linalg.norm(node_coordinates - np.asarray(tag_info.fsi_center), axis=1)
-            near_elastic = node_distance <= tag_info.fsi_radius + mumps_sphere_margin
-        else:
-            near_elastic = ~rigid_region.contains(node_coordinates, shrink=mumps_sphere_margin)
+        near_elastic = near_elastic_wall(node_coordinates)
         solid_split = np.full(num_owned_nodes, "f")
         solid_split[solid_nodes] = np.where(near_elastic[solid_nodes], "s", "r")
         split_of_dof = np.repeat(solid_split, bs)
@@ -1165,6 +1199,7 @@ def solve(
             "robin_k_s": robin_k_s,
             "robin_c_s": robin_c_s,
             "backflow_beta": backflow_beta,
+            "pin_v_r": pin_v_r,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1375,6 +1410,13 @@ def solve(
     outlet_description = (
         f"backflow stabilisation, beta = {backflow_beta:g}" if backflow_beta != 0.0 else "traction free"
     )
+    if pin_v_r:
+        rigid_wall_description = (
+            f"v = 0 on its {3 * num_pinned_v_nodes} solid dofs farther than {mumps_sphere_margin * 1e3:g} mm from the "
+            f"{elastic_name} (pin_v_r), not lifted"
+        )
+    else:
+        rigid_wall_description = "clamped on both faces, free inside"
     if J_solid_per_step:
         J_description = (
             f"solid [{min(r[0] for r in J_solid_per_step):.6f}, {max(r[1] for r in J_solid_per_step):.6f}], "
@@ -1403,6 +1445,7 @@ def solve(
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
             f"  Solid material: {solid_description}\n"
             f"  Outlets: {outlet_description}\n"
+            f"  Rigid wall: {rigid_wall_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"

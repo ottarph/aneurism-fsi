@@ -381,6 +381,29 @@ def test_rigid_ends_facet_tags(tube):
     assert counts(domain, rigid_ends_facet_tags(domain, new, region)) == n_new
 
 
+def test_opening_diameters(tube):
+    """A slab length per opening: three diameters at the inlet, the default one at the outlet."""
+    domain, _, ft = tube
+    d = TUBE_DIAMETER
+    region = opening_region(domain, ft, opening_diameters={int(FacetTag.INLET): 3.0})
+    inlet, outlet = region.openings
+    assert region.slab_diameters(inlet) == 3.0 and region.slab_diameters(outlet) == 1.0
+    points = np.array([[2.9 * d, 0, 0], [3.1 * d, 0, 0], [TUBE_LENGTH - 0.9 * d, 0, 0], [TUBE_LENGTH - 1.1 * d, 0, 0]])
+    assert region.contains(points).tolist() == [True, False, True, False]
+    # Through JSON (string keys) and back; without overrides the dict is as before
+    assert OpeningRegion.from_dict(json.loads(json.dumps(region.to_dict()))) == region
+    assert "opening_diameters" not in opening_region(domain, ft).to_dict()
+    with pytest.raises(ValueError, match="names no opening"):
+        opening_region(domain, ft, opening_diameters={7: 2.0})
+
+    new = rigid_ends_facet_tags(domain, ft, region)
+    x = dolfinx.mesh.compute_midpoints(domain, ft.dim, new.indices)[:, 0]
+    near_end = (x <= 3 * d) | (x >= TUBE_LENGTH - d)
+    for elastic, rigid in ((FacetTag.FSI, FacetTag.NO_SLIP), (FacetTag.OUTER_FREE, FacetTag.RIGID)):
+        assert not near_end[new.values == elastic].any()
+        assert near_end[new.values == rigid].all()
+
+
 def test_rigid_ends_keeps_end_rings(tube):
     """A slab too narrow to take in the end rings is refused, not tagged traction free."""
     domain, _, ft = tube

@@ -222,14 +222,26 @@ class OpeningRegion:
     For an opening of diameter D, centroid c and inward normal n, a point x with axial distance s = (x - c) . n
     and distance r = |x - c - s n| from the axis is in the region if -``behind`` D <= s <= ``diameters`` D and
     r <= ``lateral`` D. The lateral limit keeps the slab from reaching other vessels; the small reach behind the
-    plane takes in the solid end ring, which lies in the plane. Everything is numpy only, so the scripts that
-    read the legacy meshes with h5py can use it too.
+    plane takes in the solid end ring, which lies in the plane. ``opening_diameters`` maps an opening's facet tag
+    to its own slab length, in place of ``diameters``, e.g. a longer slab on the inlet. Everything is numpy only,
+    so the scripts that read the legacy meshes with h5py can use it too.
     """
 
     openings: tuple[Opening, ...]
     diameters: float = 1.0
     lateral: float = 1.5
     behind: float = 0.1
+    opening_diameters: dict[int, float] | None = None
+
+    def __post_init__(self):
+        if self.opening_diameters is not None:
+            unknown = set(self.opening_diameters) - {o.tag for o in self.openings}
+            if unknown:
+                raise ValueError(f"opening_diameters names no opening: {sorted(unknown)}")
+
+    def slab_diameters(self, opening):
+        """The slab length at ``opening``, in its diameters."""
+        return (self.opening_diameters or {}).get(opening.tag, self.diameters)
 
     def contains(self, points, shrink=0.0):
         """Boolean mask of the ``points`` (n x 3) in the region, with the far end of every slab moved
@@ -242,13 +254,18 @@ class OpeningRegion:
             d = points - c
             s = d @ n
             r = np.linalg.norm(d - np.outer(s, n), axis=1)
-            inside |= (s >= -self.behind * o.diameter) & (s <= self.diameters * o.diameter - shrink) & (
+            inside |= (s >= -self.behind * o.diameter) & (s <= self.slab_diameters(o) * o.diameter - shrink) & (
                 r <= self.lateral * o.diameter
             )
         return inside
 
     def to_dict(self):
-        return {"kind": "ends", **asdict(self)}
+        data = {"kind": "ends", **asdict(self)}
+        if self.opening_diameters is None:
+            del data["opening_diameters"]  # as written before per-opening lengths existed
+        else:
+            data["opening_diameters"] = {str(tag): d for tag, d in self.opening_diameters.items()}  # JSON keys
+        return data
 
     @classmethod
     def from_dict(cls, data):
@@ -257,6 +274,8 @@ class OpeningRegion:
             Opening(int(o["tag"]), tuple(o["centroid"]), tuple(o["normal"]), float(o["diameter"]))
             for o in data.pop("openings")
         )
+        if data.get("opening_diameters") is not None:
+            data["opening_diameters"] = {int(tag): float(d) for tag, d in data["opening_diameters"].items()}
         return cls(openings, **data)
 
 
@@ -296,11 +315,12 @@ def opening_geometry(domain, ft, tags):
     return tuple(openings)
 
 
-def opening_region(domain, ft, diameters=1.0, lateral=1.5, behind=0.1):
-    """The ``OpeningRegion`` of the inlet and every outlet of the tagged mesh. Collective."""
+def opening_region(domain, ft, diameters=1.0, lateral=1.5, behind=0.1, opening_diameters=None):
+    """The ``OpeningRegion`` of the inlet and every outlet of the tagged mesh, with ``opening_diameters`` (facet
+    tag -> slab length in diameters) overriding ``diameters`` at those openings. Collective."""
     present = present_values(domain, ft)
     tags = [int(FacetTag.INLET), *(int(t) for t in present if is_outlet_tag(t))]
-    return OpeningRegion(opening_geometry(domain, ft, tags), diameters, lateral, behind)
+    return OpeningRegion(opening_geometry(domain, ft, tags), diameters, lateral, behind, opening_diameters or None)
 
 
 def rigid_ends_facet_tags(domain, ft, region):

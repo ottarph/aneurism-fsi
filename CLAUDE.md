@@ -46,6 +46,10 @@ conda run --no-capture-output -n fenicsx-env mpirun -n <ranks> .venv/bin/python 
 - Never install anything else into `fenicsx-env` with pip, and always use `--no-deps`: h5py must stay conda's MPI
   build. Ask the user before changing `fenicsx-env`; the solver repository uses it too.
 - VaSP's tools run in their own conda environment `vasp` (below), not in `fenicsx-env`.
+- `pytest-xdist` is installed in `fenicsx-env`: `pytest -n 8` runs the tests in 8 serial worker processes (`-n auto`
+  uses one per CPU), which speeds up the whole suite, not a single test. The full suite of this repository takes about
+  45 s serially and 12 s with `-n 8`. Follow the core-count rules for MPI runs when choosing `-n`, and have tests
+  write only under `tmp_path`, never to a fixed path, so workers cannot collide.
 
 # Repository
 

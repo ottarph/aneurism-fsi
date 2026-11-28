@@ -153,7 +153,7 @@ def solve(
     det_F_lattice_degree=4,
     requires_v_sub_IS=False,
     mumps_sphere_margin=1.0e-3,
-    pin_v_r=False,
+    pin_v_r=True,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -288,14 +288,15 @@ def solve(
     A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
     to the step it resumes from.
 
-    With ``pin_v_r=True``, v = 0 is imposed on every node of the solid cells farther than
+    With ``pin_v_r=True``, the default, v = 0 is imposed on every node of the solid cells farther than
     ``mumps_sphere_margin`` from the elastic wall: the dofs of v_r in ``MUMPS_ON_SOLID``, with any solver. That
     wall is clamped on both faces already (RIGID outside, NO_SLIP on the lumen), so the fluid sees v = 0 there
     either way; the condition removes the free dofs inside it, whose block ILU(0) solved badly for the nearly
     incompressible Mooney-Rivlin wall, and the elastic wall is then clamped ``mumps_sphere_margin`` inside the
     rigid region. Their v is set to 0 in the start state too. The condition is homogeneous and spread over the
     volume, so it needs ``skip_dirichlet_lifting=True``: lifting by it would take the Jacobian kernels on
-    every cell of the rigid wall in every residual.
+    every cell of the rigid wall in every residual. ``pin_v_r=False`` leaves those dofs free, as before
+    the option existed.
 
     With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
     Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
@@ -759,7 +760,10 @@ def solve(
     num_pinned_v_nodes = 0
     if pin_v_r:
         if not skip_dirichlet_lifting:
-            raise ValueError("pin_v_r=True needs skip_dirichlet_lifting=True, so that the pinned dofs are not lifted")
+            raise ValueError(
+                "pin_v_r=True (the default) needs skip_dirichlet_lifting=True, so that the pinned dofs are not "
+                "lifted; pass pin_v_r=False to lift"
+            )
         solid_v_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))
         pinned_v_nodes = solid_v_nodes[~near_elastic_wall(V.tabulate_dof_coordinates()[solid_v_nodes])]
         bcs.append(dolfinx.fem.dirichletbc(noslip_bc_func, pinned_v_nodes))

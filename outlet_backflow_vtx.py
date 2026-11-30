@@ -74,8 +74,11 @@ if dist.max() > 1e-9:
     raise RuntimeError(f"unmatched dof: max distance {dist.max():.3e} m")
 blocks = np.unique(block_of[idx])
 times = np.asarray(engine_file.read("step", step_selection=[0, engine_file.num_steps()])).ravel()
-print(f"{len(all_dofs)} opening dofs matched (max distance {dist.max():.2e} m) in {len(blocks)} of {nblocks} "
-      f"blocks; {len(times)} steps, t = {times[0]:.4f} to {times[-1]:.4f}", flush=True)
+print(
+    f"{len(all_dofs)} opening dofs matched (max distance {dist.max():.2e} m) in {len(blocks)} of {nblocks} "
+    f"blocks; {len(times)} steps, t = {times[0]:.4f} to {times[-1]:.4f}",
+    flush=True,
+)
 
 header = ["t"] + [f"{name}_{q}" for _, name in openings for q in ("Q", "Q_back", "A_back", "vn_min", "E_back")]
 with open(out_csv, "w") as out:

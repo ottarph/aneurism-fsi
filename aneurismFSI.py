@@ -25,7 +25,6 @@ from xfsi_solver.mesh_motion import (
     harmonic_mesh_motion,
 )
 from xfsi_solver.petsc_options import fsi3d
-from xfsi_solver.petsc_options.fsi3d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
@@ -83,7 +82,24 @@ DEFAULT_V_R_OPTIONS = {
 # mumps_sphere_margin there sets how far past the elastic wall the exact solve reaches. With ILU(0) on v_r,
 # 0.5 mm did as well as the default of 1 mm on 100k and 200k, and 0 mm took 1 or 2 more FGMRES iterations in
 # the first solve of each step, where the free wall meets the clamped one.
-MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
+#
+# The absolute tolerances of the option sets below, which solve() multiplies by dt (scale_atol_by_dt), so they
+# are given for the momentum residual without the factor dt: snes_atol 1e-6 and ksp_atol 1e-7, ten times looser
+# than those of xfsi_solver.petsc_options.fsi3d. On vasp08_800k_ends_tagged, 20 steps of dt = 1e-4 from the
+# t = 0.3 snapshot of ends_bf1_pin_vr_t01_800k with MUMPS_ON_SOLID on 28 workstation ranks, they took 1.95 Newton
+# iterations and 11.9 s per step, against 2.75 and 18.1 s with fsi3d's 1e-7 and 1e-8 (times dt), and 2.75 and
+# 12.8 s before the residual was multiplied by dt, with fsi3d's tolerances unscaled. Against a run with 1e-9 and
+# 1e-10 (times dt), the largest QoI error over the 20 steps was 1.2e-2 of the QoI's change over them (F_y), against
+# 1.2e-3 with 1e-7 and 1e-8, and 9.6e-2 before the residual was multiplied by dt, when the mass residual was held
+# only to about 1e-10. Loosening ksp_atol alone (1e-7 and 1e-7) cost Newton iterations: 2.90 per step, 15.9 s.
+ABSOLUTE_TOLERANCES = {"snes_atol": 1.0e-6, "ksp_atol": 1.0e-7}
+DEFAULT_DIRECT_SOLVER_OPTIONS = fsi3d.DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": ABSOLUTE_TOLERANCES["snes_atol"]}
+DEFAULT_ITERATIVE_SOLVER_OPTIONS = fsi3d.DEFAULT_ITERATIVE_SOLVER_OPTIONS | ABSOLUTE_TOLERANCES
+MUMPS_ON_SOLID = (
+    fsi3d.MUMPS_ON_SOLID
+    | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
+    | ABSOLUTE_TOLERANCES
+)
 
 
 @contextlib.contextmanager
@@ -333,9 +349,10 @@ def solve(
     The momentum equation of the residual is multiplied by dt, as in ``FSIForms.build_residual``, and the mass
     equation is not. With ``scale_atol_by_dt=True``, the default, the absolute tolerances ``snes_atol`` and
     ``ksp_atol`` of ``solver_options`` are multiplied by dt (``scale_absolute_tolerances``): they are given for
-    the momentum residual without the factor, so the default 1e-7 holds it as tightly as it did before the factor
-    came in, at any dt, while the mass residual is held dt times more tightly than before. ``scale_atol_by_dt=False``
-    takes them as they are.
+    the momentum residual without the factor, as they were before the factor came in, at any dt, while the mass
+    residual is held dt times more tightly than before. The option sets of this module have snes_atol 1e-6 and
+    ksp_atol 1e-7 (``ABSOLUTE_TOLERANCES``, where the measurements are). ``scale_atol_by_dt=False`` takes them as
+    they are.
 
     With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
     respect to the interface displacement, through the interface dofs of u_f, by

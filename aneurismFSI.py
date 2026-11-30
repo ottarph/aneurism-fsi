@@ -93,6 +93,8 @@ DEFAULT_V_R_OPTIONS = {
 # 1e-10 (times dt), the largest QoI error over the 20 steps was 1.2e-2 of the QoI's change over them (F_y), against
 # 1.2e-3 with 1e-7 and 1e-8, and 9.6e-2 before the residual was multiplied by dt, when the mass residual was held
 # only to about 1e-10. Loosening ksp_atol alone (1e-7 and 1e-7) cost Newton iterations: 2.90 per step, 15.9 s.
+# Since snes_atol_dimensionless became the default of solve(), snes_atol is used only with
+# snes_atol_dimensionless=None, and ksp_atol is lowered to the tighter block tolerance.
 ABSOLUTE_TOLERANCES = {"snes_atol": 1.0e-6, "ksp_atol": 1.0e-7}
 DEFAULT_DIRECT_SOLVER_OPTIONS = fsi3d.DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": ABSOLUTE_TOLERANCES["snes_atol"]}
 DEFAULT_ITERATIVE_SOLVER_OPTIONS = fsi3d.DEFAULT_ITERATIVE_SOLVER_OPTIONS | ABSOLUTE_TOLERANCES
@@ -194,7 +196,7 @@ def solve(
     scale_atol_by_dt=True,
     snes_atol_v=None,
     snes_atol_p=None,
-    snes_atol_dimensionless=None,
+    snes_atol_dimensionless=1e-6,
     ksp_block_convergence=False,
     interface_load="dead",
     interface_ale=False,
@@ -375,19 +377,28 @@ def solve(
     residual, a volume flux in m^3/s, and is taken as it is. A ``ksp_atol`` above the tighter of the two is lowered
     to it, since a Krylov solve that starts below ``ksp_atol`` returns no update and Newton would stall.
 
-    ``snes_atol_dimensionless`` (in place of ``snes_atol_v`` and ``snes_atol_p``) gives both as one dimensionless
-    number, times the size of each equation's largest terms: the momentum rows (multiplied by dt) are held to
-    ``snes_atol_dimensionless`` times dt P A, with P the interface pressure scale (``P_mean`` with
-    ``interface_pressure="fourier"``, otherwise ``p_in_max``) and A the area of the FSI interface, and the mass rows
-    to ``snes_atol_dimensionless`` times the flow rate Q (``Q_mean`` with ``inflow="womersley"``, otherwise ``U_in``
-    times the inlet area), so that both are converged to the same fraction of their size, as the physical scaling of
-    the FSI2 dimensional analysis does (xfsi_solver PR #28). The scales are those at full load, so the ramp is held to
-    the same absolute accuracy. With ``ksp_block_convergence=True`` the Krylov solve of each Newton iteration stops
+    ``snes_atol_dimensionless``, 1e-6 by default, gives both as one dimensionless number, times the size of each
+    equation's largest terms (``snes_atol_v`` and ``snes_atol_p``, when given, take its place, and
+    ``snes_atol_dimensionless=None`` without them is PETSc's test of the whole residual with ``snes_atol``): the
+    momentum rows (multiplied by dt) are held to ``snes_atol_dimensionless`` times dt P A, with P the interface
+    pressure scale (``P_mean`` with ``interface_pressure="fourier"``, otherwise ``p_in_max``) and A the area of the
+    FSI interface, and the mass rows to ``snes_atol_dimensionless`` times the flow rate Q (``Q_mean`` with
+    ``inflow="womersley"``, otherwise ``U_in`` times the inlet area), so that both are converged to the same
+    fraction of their size, as the physical scaling of the FSI2 dimensional analysis does (xfsi_solver PR #28). The
+    scales are those at full load, so the ramp is held to the same absolute accuracy. On the 800k rigid-ends mesh at
+    P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum 1e-6 times dt is about 1.1e-7 and mass 1e-11 about 2.8e-6 of
+    their scales. The default 1e-6: on the 800k
+    rigid-ends state at full load (t = 0.3, 20 steps, MUMPS_ON_SOLID, 28 workstation ranks) it took 2.80 Newton
+    iterations and 16.3 s per step, with QoI errors of at most 4.9e-3 of their change over the 20 steps (F_y),
+    against 1.95, 11.9 s and 1.2e-2 for the whole-norm test with snes_atol 1e-6 times dt, and 2.75, 12.8 s and
+    9.6e-2 for the residual without the factor dt and snes_atol 1e-7, the setting of the earlier production runs,
+    which held the mass residual to only about 1e-5 of Q.
+
+    With ``ksp_block_convergence=True`` the Krylov solve of each Newton iteration stops
     by the same blocks too (``block_convergence.BlockKSPConvergence``): when each block of the linear residual is at
     most ``ksp_rtol`` times that block of the right-hand side, or below the block's Newton tolerance, instead of the
     norm of the whole residual against ``ksp_rtol`` and ``ksp_atol``. It builds the residual in every iteration, one
-    product with the Jacobian. On the 800k rigid-ends mesh at P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum
-    1e-6 times dt is about 1.1e-7 and mass 1e-11 about 2.8e-6 of their scales.
+    product with the Jacobian.
 
     With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
     respect to the interface displacement, through the interface dofs of u_f, by
@@ -441,8 +452,6 @@ def solve(
         raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
     if (snes_atol_v is None) != (snes_atol_p is None):
         raise ValueError("snes_atol_v and snes_atol_p go together: give both, or neither for PETSc's test")
-    if snes_atol_dimensionless is not None and snes_atol_v is not None:
-        raise ValueError("snes_atol_dimensionless replaces snes_atol_v and snes_atol_p: give one or the other")
     if ksp_block_convergence and snes_atol_v is None and snes_atol_dimensionless is None:
         raise ValueError(
             "ksp_block_convergence needs block tolerances: snes_atol_v and snes_atol_p, or snes_atol_dimensionless"

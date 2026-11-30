@@ -55,7 +55,9 @@
 # the momentum residual without the factor, as before the solver at 0a9f64f. SCALE_ATOL_BY_DT=False takes them
 # as they are. SNES_ATOL_V and SNES_ATOL_P (given together; None: PETSc's test of the whole residual) hold the
 # momentum rows (v, given as snes_atol is, times dt) and the mass rows (p, in m^3/s) each to their own absolute
-# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p).
+# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p). SNES_ATOL_DIMENSIONLESS (in place of those two) holds
+# each to that fraction of its scale: the momentum rows to it times dt P A (interface pressure times FSI area), the
+# mass rows to it times the flow rate Q.
 #
 # INTERFACE_LOAD=dead (the default, VaSP's code) applies the interface pressure on the reference area and normal;
 # INTERFACE_LOAD=follower on the deformed ones, p cof(F) N dA.
@@ -217,6 +219,7 @@ PIN_V_R=${PIN_V_R:-True}
 SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
 SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
+SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-None}
 INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
 INTERFACE_ALE=${INTERFACE_ALE:-False}
 INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
@@ -451,6 +454,7 @@ $BCS_ARGS
     scale_atol_by_dt=$SCALE_ATOL_BY_DT,
     snes_atol_v=$SNES_ATOL_V,
     snes_atol_p=$SNES_ATOL_P,
+    snes_atol_dimensionless=$SNES_ATOL_DIMENSIONLESS,
     interface_load="$INTERFACE_LOAD",
     interface_ale=$INTERFACE_ALE,
     interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,

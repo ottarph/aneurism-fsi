@@ -57,6 +57,9 @@ def test_interface_options_are_checked_before_the_mesh_is_read(kwargs, tmp_path)
         ({"snes_atol_v": 1e-6}, "together"),
         ({"snes_atol_p": 1e-11}, "together"),
         ({"interface_load": "normal"}, "interface_load"),
+        ({"snes_atol_dimensionless": 1e-7, "snes_atol_v": 1e-6, "snes_atol_p": 1e-11}, "one or the other"),
+        ({"snes_atol_dimensionless": 0.0}, "positive"),
+        ({"snes_atol_dimensionless": float("nan")}, "positive"),
     ],
 )
 def test_tolerance_and_load_options_are_checked_before_the_mesh_is_read(kwargs, match, tmp_path):

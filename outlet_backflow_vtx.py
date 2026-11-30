@@ -82,7 +82,7 @@ with open(out_csv, "w") as out:
     out.write(",".join(header) + "\n")
     for s in range(0, len(times), stride):
         data = {b: engine_file.read("v", block_id=int(b), step_selection=[s, 1]).reshape(-1, 3) for b in blocks}
-        vals = np.array([data[b][i] for b, i in zip(block_of[idx], local_of[idx])])
+        vals = np.array([data[b][i] for b, i in zip(block_of[idx], local_of[idx], strict=True)])
         v.x.array[:] = 0.0
         arr = v.x.array.reshape(-1, 3)
         arr[all_dofs] = vals

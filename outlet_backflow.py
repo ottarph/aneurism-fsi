@@ -81,7 +81,10 @@ for tag, _ in openings:
     mean_normal[tag] = nn / np.linalg.norm(nn)
 
 if comm.rank == 0:
-    print(f"{'state':42s} {'opening':9s} {'Q':>9s} {'Q_back':>9s} {'back/Q':>7s} {'A_back':>7s} {'min v.n':>8s} {'E_back':>8s}")
+    print(
+        f"{'state':42s} {'opening':9s} {'Q':>9s} {'Q_back':>9s} {'back/Q':>7s} {'A_back':>7s} {'min v.n':>8s} "
+        f"{'E_back':>8s}"
+    )
 for state_dir in state_dirs:
     for path in sorted(Path(state_dir).glob("checkpoint_*.bp")):
         attrs = _read_complete_attributes(path, comm)

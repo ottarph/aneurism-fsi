@@ -21,7 +21,14 @@ def test_scale_absolute_tolerances(options):
     assert {k: v for k, v in scaled.items() if k not in ("snes_atol", "ksp_atol")} == {
         k: v for k, v in options.items() if k not in ("snes_atol", "ksp_atol")
     }
-    assert options["snes_atol"] == 1e-7  # the option set itself is unchanged
+    assert options["snes_atol"] == 1e-6  # the option set itself is unchanged
+
+
+def test_option_sets_have_the_aneurysm_tolerances():
+    assert DEFAULT_DIRECT_SOLVER_OPTIONS["snes_atol"] == 1e-6
+    for options in (DEFAULT_ITERATIVE_SOLVER_OPTIONS, MUMPS_ON_SOLID):
+        assert (options["snes_atol"], options["ksp_atol"]) == (1e-6, 1e-7)
+    assert MUMPS_ON_SOLID["fieldsplit_v_0_fieldsplit_r_sub_pc_type"] == "ilu"
 
 
 def test_scale_absolute_tolerances_without_ksp_atol():

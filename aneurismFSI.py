@@ -107,6 +107,19 @@ def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
     print("\n".join(lines), flush=True)
 
 
+#: The absolute tolerances of the Newton and linear solvers, which scale_absolute_tolerances multiplies by dt.
+ABSOLUTE_TOLERANCE_KEYS = ("snes_atol", "ksp_atol")
+
+
+def scale_absolute_tolerances(solver_options: dict, dt: float) -> dict:
+    """``solver_options`` with the absolute tolerances of the Newton and linear solvers multiplied by ``dt``.
+
+    The momentum equation of the residual is multiplied by dt (``FSIForms.build_residual``), the mass equation is
+    not. Tolerances given for the residual without the factor, as aneurismFSI.py had it until its port onto
+    xfsi_solver 0a9f64f, then hold the momentum residual as tightly as before, at any dt."""
+    return solver_options | {key: solver_options[key] * dt for key in ABSOLUTE_TOLERANCE_KEYS if key in solver_options}
+
+
 def solve(
     mesh_path,
     T,
@@ -154,6 +167,7 @@ def solve(
     requires_v_sub_IS=False,
     mumps_sphere_margin=1.0e-3,
     pin_v_r=True,
+    scale_atol_by_dt=True,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -304,6 +318,13 @@ def solve(
     about a Jacobian assembly on the wall in every residual. The iterates differ from those with the
     lifting only in the first Newton step of a time step, and agree to the Newton tolerance.
 
+    The momentum equation of the residual is multiplied by dt, as in ``FSIForms.build_residual``, and the mass
+    equation is not. With ``scale_atol_by_dt=True``, the default, the absolute tolerances ``snes_atol`` and
+    ``ksp_atol`` of ``solver_options`` are multiplied by dt (``scale_absolute_tolerances``): they are given for
+    the momentum residual without the factor, so the default 1e-7 holds it as tightly as it did before the factor
+    came in, at any dt, while the mass residual is held dt times more tightly than before. ``scale_atol_by_dt=False``
+    takes them as they are.
+
     Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
     (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
     ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
@@ -349,6 +370,10 @@ def solve(
 
     if solver_options is None:
         solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+    # The option set as given, which the summary at the end names
+    given_solver_options = solver_options
+    if scale_atol_by_dt:
+        solver_options = scale_absolute_tolerances(solver_options, dt_val)
     if mesh_motion_type is None:
         mesh_motion_type = harmonic_mesh_motion
 
@@ -798,27 +823,19 @@ def solve(
         solid_material=solid_material,
         mooney_rivlin_3=mooney_rivlin_3_constants,
     )
-    # The residual of FSIForms.build_residual without its factor dt on the momentum equation: the residual of
-    # aneurismFSI.py before upstream's forms module, so that snes_atol, ksp_atol and the Newton log keep their
-    # meaning and the QoIs of earlier runs stay comparable. With the factor, the default snes_atol of 1e-7 would
-    # hold the momentum residual to 1e-7 / dt, 1e-3 at dt = 1e-4; how far that moves the QoIs was measured only
-    # on FSI2 (2D). Every term added below is a momentum term, on the same scale. As in build_residual, the mesh
+    # The residual of FSIForms.build_residual: the momentum equation is multiplied by dt, the mass equation is
+    # not. Every term added below is a momentum term, so it gets the factor dt too. As in build_residual, the mesh
     # transport term (in A_T) and the geometric factor of the pressure term are theta-weighted between the new and
-    # old time levels, which makes the scheme second order in time on the moving mesh.
+    # old time levels, which makes the scheme second order in time on the moving mesh. The absolute tolerances of
+    # the Newton and the linear solver are multiplied by dt to match (solver_tolerances).
+    residual = forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
     u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
-    residual = forms.A_T(v, v_old, u_f, u_f_old)
-    residual += forms.A_I(v, u_f)
-    residual += forms.A_P(p, u_f, u_f_old)
-    residual += theta * forms.A_E_fluid(v, u_f)
-    residual += (1.0 - theta) * forms.A_E_fluid(v_old, u_f_old)
-    residual += theta * forms.A_E_solid(u_s_condensed)
-    residual += (1.0 - theta) * forms.A_E_solid(u_s_old)
 
     # Pressure load driving solid, theta-weighted between the new and old time levels as the other terms are.
     # With the load of the new time level only, the scheme is first order in time while the load changes, in
     # the ramp and in pulsatile runs.
     p_load = theta * p_in + (1.0 - theta) * p_in_old
-    residual += p_load * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    residual += dt * p_load * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
 
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
@@ -826,8 +843,8 @@ def solve(
         # displacement unknown.
         k_s = dolfinx.fem.Constant(mesh, float(robin_k_s))
         c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
-        residual += theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
-        residual += (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
+        residual += dt * theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
+        residual += dt * (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
 
     if backflow_beta != 0.0:
         # Backflow stabilisation on the outlets: -beta rho_f / 2 (v . n)_- v, with (v . n)_- = min(v . n, 0),
@@ -839,7 +856,7 @@ def solve(
             w_n = ufl.dot(w, n_out)
             return -0.5 * beta * rho_f * 0.5 * (w_n - abs(w_n)) * ufl.inner(w, dv) * ds_outlets
 
-        residual += theta * backflow(v) + (1.0 - theta) * backflow(v_old)
+        residual += dt * (theta * backflow(v) + (1.0 - theta) * backflow(v_old))
 
     residual_blocks = ufl.extract_blocks(residual)
     # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
@@ -928,7 +945,7 @@ def solve(
 
     # The linear solve for the end-of-run summary, built here so that options without the keys it
     # reads fail before the time loop, not after it
-    options = solver_options
+    options = given_solver_options
     if options in (DEFAULT_ITERATIVE_SOLVER_OPTIONS, MUMPS_ON_SOLID):
 
         def smoothing_description(prefix):
@@ -984,7 +1001,8 @@ def solve(
                     f" (strong threshold {options['fieldsplit_p_1_pc_hypre_boomeramg_strong_threshold']})"
                 )
         linear_solve_description = (
-            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}, atol {options['ksp_atol']:g}) on the nest "
+            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}, atol {solver_options['ksp_atol']:g}) "
+            "on the nest "
             f"Jacobian, preconditioned by the\n    {options['pc_fieldsplit_schur_fact_type']} Schur factor, "
             f"{v_pc_description}, for A^{{-1}},\n"
             f"    one V-cycle of {p_pc_description} on -B diag(A)^{{-1}} G "
@@ -1205,6 +1223,7 @@ def solve(
             "robin_c_s": robin_c_s,
             "backflow_beta": backflow_beta,
             "pin_v_r": pin_v_r,
+            "scale_atol_by_dt": scale_atol_by_dt,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1434,6 +1453,12 @@ def solve(
         dirichlet_description = "skipped, since every Newton iterate holds the values exactly"
     else:
         dirichlet_description = "in every residual evaluation (dolfinx's assemble_residual)"
+    tolerance_description = (
+        f"atol {solver_options['snes_atol']:g}, rtol {solver_options['snes_rtol']:g}, on the residual with the "
+        "momentum equation multiplied by dt"
+    )
+    if scale_atol_by_dt:
+        tolerance_description += f" (atol {given_solver_options['snes_atol']:g} times dt)"
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -1455,6 +1480,7 @@ def solve(
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
+            f"  Newton tolerances: {tolerance_description}\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Mesh motion quadrature degree: {quadrature_description(mesh_motion_max_quadrature_degree)}\n"

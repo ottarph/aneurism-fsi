@@ -194,6 +194,7 @@ def solve(
     scale_atol_by_dt=True,
     snes_atol_v=None,
     snes_atol_p=None,
+    snes_atol_dimensionless=None,
     interface_load="dead",
     interface_ale=False,
     interface_ale_quadrature_degree=None,
@@ -373,6 +374,16 @@ def solve(
     residual, a volume flux in m^3/s, and is taken as it is. A ``ksp_atol`` above the tighter of the two is lowered
     to it, since a Krylov solve that starts below ``ksp_atol`` returns no update and Newton would stall.
 
+    ``snes_atol_dimensionless`` (in place of ``snes_atol_v`` and ``snes_atol_p``) gives both as one dimensionless
+    number, times the size of each equation's largest terms: the momentum rows (multiplied by dt) are held to
+    ``snes_atol_dimensionless`` times dt P A, with P the interface pressure scale (``P_mean`` with
+    ``interface_pressure="fourier"``, otherwise ``p_in_max``) and A the area of the FSI interface, and the mass rows
+    to ``snes_atol_dimensionless`` times the flow rate Q (``Q_mean`` with ``inflow="womersley"``, otherwise ``U_in``
+    times the inlet area), so that both are converged to the same fraction of their size, as the physical scaling of
+    the FSI2 dimensional analysis does (xfsi_solver PR #28). The scales are those at full load, so the ramp is held to
+    the same absolute accuracy. On the 800k rigid-ends mesh at P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum
+    1e-6 times dt is about 1.1e-7 and mass 1e-11 about 2.8e-6 of their scales.
+
     With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
     respect to the interface displacement, through the interface dofs of u_f, by
     ``xfsi_solver.tools.interface_ale.InterfaceALE``, as in threeDfsi_simplified: theta * dt * C K, with C the
@@ -425,6 +436,10 @@ def solve(
         raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
     if (snes_atol_v is None) != (snes_atol_p is None):
         raise ValueError("snes_atol_v and snes_atol_p go together: give both, or neither for PETSc's test")
+    if snes_atol_dimensionless is not None and snes_atol_v is not None:
+        raise ValueError("snes_atol_dimensionless replaces snes_atol_v and snes_atol_p: give one or the other")
+    if snes_atol_dimensionless is not None and not (0 < snes_atol_dimensionless < np.inf):
+        raise ValueError(f"snes_atol_dimensionless must be positive and finite, not {snes_atol_dimensionless!r}")
     check_interface_pressure_traction_jacobian(
         interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
     )
@@ -452,15 +467,6 @@ def solve(
     given_solver_options = solver_options
     if scale_atol_by_dt:
         solver_options = scale_absolute_tolerances(solver_options, dt_val)
-    if snes_atol_v is not None and "ksp_atol" in solver_options:
-        # A Krylov solve stops at once when the residual is below ksp_atol already, so Newton would repeat its
-        # iterate until snes_max_it once the whole residual is below ksp_atol but a block still above its tolerance
-        # (seen with snes_atol_p = 1e-12 against ksp_atol 1e-11 on 800k). With ksp_atol at most the tighter block
-        # tolerance, the whole residual is above ksp_atol while Newton iterates, so every solve gives an update; a
-        # tenth of it made FGMRES 25% longer for the same iterates.
-        tightest = min(snes_atol_v * (dt_val if scale_atol_by_dt else 1.0), snes_atol_p)
-        if solver_options["ksp_atol"] > tightest:
-            solver_options = solver_options | {"ksp_atol": tightest}
     if mesh_motion_type is None:
         mesh_motion_type = harmonic_mesh_motion
 
@@ -979,6 +985,35 @@ def solve(
         )
     jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree)
 
+    # The absolute tolerance of each block of the residual for BlockConvergence, or None for PETSc's test of the
+    # whole residual: given (snes_atol_v, snes_atol_p), or snes_atol_dimensionless times the size of each equation's
+    # largest terms, the pressure load on the FSI interface for the momentum rows (times dt, as they are) and the
+    # flow rate for the mass rows.
+    block_atol = None
+    block_scales = None
+    if snes_atol_v is not None:
+        block_atol = {"v": snes_atol_v * (dt_val if scale_atol_by_dt else 1.0), "p": snes_atol_p}
+    elif snes_atol_dimensionless is not None:
+        fsi_area = comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ds_fsi_solid)), op=MPI.SUM)
+        pressure_scale = P_mean if interface_pressure == "fourier" else p_in_max
+        flow_scale = Q_mean if inflow == "womersley" else U_in * inlet_area
+        block_scales = {"v": dt_val * pressure_scale * fsi_area, "p": flow_scale}
+        block_atol = {name: snes_atol_dimensionless * scale for name, scale in block_scales.items()}
+        PETSc.Sys.Print(
+            f"Newton tolerances: {snes_atol_dimensionless:g} times the momentum scale dt P A = {dt_val:g} s x "
+            f"{pressure_scale:g} Pa x {fsi_area:.4e} m^2 = {block_scales['v']:.4e} N s and the mass scale Q = "
+            f"{flow_scale:.4e} m^3/s: atol v {block_atol['v']:.3e}, p {block_atol['p']:.3e}"
+        )
+    if block_atol is not None and "ksp_atol" in solver_options:
+        # A Krylov solve stops at once when the residual is below ksp_atol already, so Newton would repeat its
+        # iterate until snes_max_it once the whole residual is below ksp_atol but a block still above its tolerance
+        # (seen with snes_atol_p = 1e-12 against ksp_atol 1e-11 on 800k). With ksp_atol at most the tighter block
+        # tolerance, the whole residual is above ksp_atol while Newton iterates, so every solve gives an update; a
+        # tenth of it made FGMRES 25% longer for the same iterates.
+        tightest = min(block_atol.values())
+        if solver_options["ksp_atol"] > tightest:
+            solver_options = solver_options | {"ksp_atol": tightest}
+
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
     # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS also
     # works on nest matrices.
@@ -1154,12 +1189,8 @@ def solve(
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
     block_convergence = None
-    if snes_atol_v is not None:
-        block_convergence = BlockConvergence(
-            field_blocks(problem, ["v", "p"]),
-            {"v": snes_atol_v * (dt_val if scale_atol_by_dt else 1.0), "p": snes_atol_p},
-            comm,
-        )
+    if block_atol is not None:
+        block_convergence = BlockConvergence(field_blocks(problem, ["v", "p"]), block_atol, comm)
         solver.setConvergenceTest(block_convergence)
 
     # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
@@ -1371,6 +1402,7 @@ def solve(
             "scale_atol_by_dt": scale_atol_by_dt,
             "snes_atol_v": snes_atol_v,
             "snes_atol_p": snes_atol_p,
+            "snes_atol_dimensionless": snes_atol_dimensionless,
             "interface_load": interface_load,
             "interface_ale": interface_ale,
             "interface_ale_quadrature_degree": interface_ale_quadrature_degree,
@@ -1617,7 +1649,12 @@ def solve(
             f"{block_convergence.description()}, rtol {solver_options['snes_rtol']:g}, on the residual with the "
             "momentum equation multiplied by dt"
         )
-        if scale_atol_by_dt:
+        if block_scales is not None:
+            tolerance_description += (
+                f" ({snes_atol_dimensionless:g} times the scales dt P A = {block_scales['v']:.4e} N s and "
+                f"Q = {block_scales['p']:.4e} m^3/s)"
+            )
+        elif scale_atol_by_dt:
             tolerance_description += f" (v: {snes_atol_v:g} times dt)"
     ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
     traction_description = interface_pressure_traction_description(

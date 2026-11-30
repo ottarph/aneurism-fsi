@@ -9,7 +9,7 @@ from mpi4py import MPI
 from petsc4py import PETSc
 from xfsi_solver.tools.newton_log import field_blocks
 
-from block_convergence import BlockConvergence
+from block_convergence import BlockConvergence, BlockKSPConvergence
 
 
 def problem(kind):
@@ -78,3 +78,42 @@ def test_tolerances_are_checked():
         BlockConvergence(blocks, {"u": 1e-8}, MPI.COMM_WORLD)
     with pytest.raises(ValueError, match="finite"):
         BlockConvergence(blocks, {"u": 1e-8, "w": -1.0}, MPI.COMM_WORLD)
+
+
+@pytest.mark.parametrize("kind", ["mpi", "nest"])
+def test_ksp_reduces_each_block(kind):
+    """GMRES with the block-wise test reduces each block of the residual by ksp_rtol relative to its own part of the
+    right-hand side, the w block too, which is a millionth of the u block in scale."""
+    p, u, w = problem(kind)
+    ksp = p.solver.getKSP()
+    ksp.setType("gmres")
+    ksp.setTolerances(rtol=1e-6, atol=0.0, max_it=500)
+    if kind == "mpi":
+        ksp.getPC().setType("jacobi")
+    else:  # Jacobi on each block of the nest, by an additive fieldsplit on the nest's own index sets
+        ksp.getPC().setType("fieldsplit")
+        ksp.getPC().setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
+        ksp.getPC().setFieldSplitIS(*zip(["u", "w"], p.A.getNestISs()[0], strict=True))
+        opts = PETSc.Options(ksp.getOptionsPrefix())
+        for name in ("u", "w"):
+            opts[f"fieldsplit_{name}_ksp_type"] = "preonly"
+            opts[f"fieldsplit_{name}_pc_type"] = "jacobi"
+    blocks = field_blocks(p, ["u", "w"])
+    newton = BlockConvergence(blocks, {"u": 1e-10, "w": 1e-17}, MPI.COMM_WORLD)
+    krylov = BlockKSPConvergence(blocks, {"u": 1e-10, "w": 1e-17}, MPI.COMM_WORLD)
+    p.solver.setConvergenceTest(newton)
+    p.solver.getKSP().setConvergenceTest(krylov)
+    solves = []
+
+    def record(ksp, b, x):
+        solves.append((dict(krylov.norms), dict(krylov._rhs_norms), ksp.getConvergedReason()))
+
+    p.solver.getKSP().setPostSolve(record)
+    p.solve()
+    assert p.solver.getConvergedReason() == PETSc.SNES.ConvergedReason.CONVERGED_FNORM_ABS
+    assert solves
+    for norms, rhs, reason in solves:
+        assert reason > 0
+        for name in ("u", "w"):
+            assert norms[name] <= max(1e-6 * rhs[name], {"u": 1e-10, "w": 1e-17}[name]) * (1 + 1e-12)
+    assert np.allclose(w.x.array, 0.6823278038280193, rtol=1e-10)

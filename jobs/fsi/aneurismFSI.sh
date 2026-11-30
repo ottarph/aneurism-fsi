@@ -57,7 +57,8 @@
 # momentum rows (v, given as snes_atol is, times dt) and the mass rows (p, in m^3/s) each to their own absolute
 # tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p). SNES_ATOL_DIMENSIONLESS (in place of those two) holds
 # each to that fraction of its scale: the momentum rows to it times dt P A (interface pressure times FSI area), the
-# mass rows to it times the flow rate Q.
+# mass rows to it times the flow rate Q. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
+# blocks, each at ksp_rtol of its part of the right-hand side or below its Newton tolerance.
 #
 # INTERFACE_LOAD=dead (the default, VaSP's code) applies the interface pressure on the reference area and normal;
 # INTERFACE_LOAD=follower on the deformed ones, p cof(F) N dA.
@@ -220,6 +221,7 @@ SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
 SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
 SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-None}
+KSP_BLOCK_CONVERGENCE=${KSP_BLOCK_CONVERGENCE:-False}
 INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
 INTERFACE_ALE=${INTERFACE_ALE:-False}
 INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
@@ -455,6 +457,7 @@ $BCS_ARGS
     snes_atol_v=$SNES_ATOL_V,
     snes_atol_p=$SNES_ATOL_P,
     snes_atol_dimensionless=$SNES_ATOL_DIMENSIONLESS,
+    ksp_block_convergence=$KSP_BLOCK_CONVERGENCE,
     interface_load="$INTERFACE_LOAD",
     interface_ale=$INTERFACE_ALE,
     interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,

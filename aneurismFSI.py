@@ -52,7 +52,7 @@ from aneurysm_qoi import (
     aneurysm_qois,
     append_row,
 )
-from block_convergence import BlockConvergence
+from block_convergence import BlockConvergence, BlockKSPConvergence
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
@@ -195,6 +195,7 @@ def solve(
     snes_atol_v=None,
     snes_atol_p=None,
     snes_atol_dimensionless=None,
+    ksp_block_convergence=False,
     interface_load="dead",
     interface_ale=False,
     interface_ale_quadrature_degree=None,
@@ -381,7 +382,11 @@ def solve(
     to ``snes_atol_dimensionless`` times the flow rate Q (``Q_mean`` with ``inflow="womersley"``, otherwise ``U_in``
     times the inlet area), so that both are converged to the same fraction of their size, as the physical scaling of
     the FSI2 dimensional analysis does (xfsi_solver PR #28). The scales are those at full load, so the ramp is held to
-    the same absolute accuracy. On the 800k rigid-ends mesh at P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum
+    the same absolute accuracy. With ``ksp_block_convergence=True`` the Krylov solve of each Newton iteration stops
+    by the same blocks too (``block_convergence.BlockKSPConvergence``): when each block of the linear residual is at
+    most ``ksp_rtol`` times that block of the right-hand side, or below the block's Newton tolerance, instead of the
+    norm of the whole residual against ``ksp_rtol`` and ``ksp_atol``. It builds the residual in every iteration, one
+    product with the Jacobian. On the 800k rigid-ends mesh at P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum
     1e-6 times dt is about 1.1e-7 and mass 1e-11 about 2.8e-6 of their scales.
 
     With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
@@ -438,6 +443,10 @@ def solve(
         raise ValueError("snes_atol_v and snes_atol_p go together: give both, or neither for PETSc's test")
     if snes_atol_dimensionless is not None and snes_atol_v is not None:
         raise ValueError("snes_atol_dimensionless replaces snes_atol_v and snes_atol_p: give one or the other")
+    if ksp_block_convergence and snes_atol_v is None and snes_atol_dimensionless is None:
+        raise ValueError(
+            "ksp_block_convergence needs block tolerances: snes_atol_v and snes_atol_p, or snes_atol_dimensionless"
+        )
     if snes_atol_dimensionless is not None and not (0 < snes_atol_dimensionless < np.inf):
         raise ValueError(f"snes_atol_dimensionless must be positive and finite, not {snes_atol_dimensionless!r}")
     check_interface_pressure_traction_jacobian(
@@ -1192,6 +1201,12 @@ def solve(
     if block_atol is not None:
         block_convergence = BlockConvergence(field_blocks(problem, ["v", "p"]), block_atol, comm)
         solver.setConvergenceTest(block_convergence)
+    ksp_block_test = None
+    if ksp_block_convergence:
+        if solver_options.get("ksp_type") == "preonly":
+            raise ValueError("ksp_block_convergence needs a Krylov solver, not ksp_type preonly")
+        ksp_block_test = BlockKSPConvergence(field_blocks(problem, ["v", "p"]), block_atol, comm)
+        solver.getKSP().setConvergenceTest(ksp_block_test)
 
     # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
     # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
@@ -1403,6 +1418,7 @@ def solve(
             "snes_atol_v": snes_atol_v,
             "snes_atol_p": snes_atol_p,
             "snes_atol_dimensionless": snes_atol_dimensionless,
+            "ksp_block_convergence": ksp_block_convergence,
             "interface_load": interface_load,
             "interface_ale": interface_ale,
             "interface_ale_quadrature_degree": interface_ale_quadrature_degree,
@@ -1656,6 +1672,10 @@ def solve(
             )
         elif scale_atol_by_dt:
             tolerance_description += f" (v: {snes_atol_v:g} times dt)"
+    if ksp_block_test is not None:
+        tolerance_description += (
+            f"\n  Krylov stopping test: {ksp_block_test.description()}, ksp_rtol {solver_options['ksp_rtol']:g}"
+        )
     ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
     traction_description = interface_pressure_traction_description(
         interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree

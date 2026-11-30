@@ -50,6 +50,19 @@
 # BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
 # beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.
 #
+# The momentum equation of the residual is multiplied by dt, and solve() multiplies the snes_atol and ksp_atol of
+# SOLVER by dt (SCALE_ATOL_BY_DT=True, the default), so they, and those of SOLVER_OPTIONS_UPDATE, are given for
+# the momentum residual without the factor, as before the solver at 0a9f64f. SCALE_ATOL_BY_DT=False takes them
+# as they are.
+#
+# INTERFACE_ALE=True adds the interface ALE terms to the Jacobian (aneurismFSI.solve's interface_ale), the
+# derivatives of the fluid equations through the motion of the interface; the Jacobian is then a nest matrix with
+# any SOLVER. INTERFACE_ALE_QUADRATURE_DEGREE (None: that of the residual) integrates them at a lower degree, and
+# INTERFACE_ALE_ROWS, a Python tuple of "momentum" and "mass" (both by default), picks the rows that get them;
+# its commas end a variable of --export, so set it outside, as MOONEY_RIVLIN_3. INTERFACE_PRESSURE_TRACTION_JACOBIAN
+# =True adds only the derivative of the fluid pressure's force on the interface, a lighter alternative, not with
+# INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
+#
 # OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
 # cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
 # works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
@@ -196,6 +209,12 @@ ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
 ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
 BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
 PIN_V_R=${PIN_V_R:-True}
+SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
+INTERFACE_ALE=${INTERFACE_ALE:-False}
+INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
+INTERFACE_ALE_ROWS=${INTERFACE_ALE_ROWS:-'("momentum", "mass")'}
+INTERFACE_PRESSURE_TRACTION_JACOBIAN=${INTERFACE_PRESSURE_TRACTION_JACOBIAN:-False}
+INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE=${INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE:-None}
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
@@ -421,6 +440,12 @@ $BCS_ARGS
     robin_c_s=$ROBIN_C_S,
     backflow_beta=$BACKFLOW_BETA,
     pin_v_r=$PIN_V_R,
+    scale_atol_by_dt=$SCALE_ATOL_BY_DT,
+    interface_ale=$INTERFACE_ALE,
+    interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,
+    interface_ale_rows=$INTERFACE_ALE_ROWS,
+    interface_pressure_traction_jacobian=$INTERFACE_PRESSURE_TRACTION_JACOBIAN,
+    interface_pressure_traction_quadrature_degree=$INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE,
     t_ramp_u=$T_RAMP_U,
     t_ramp_p=$T_RAMP_P,
     t_start_p=$T_START_P,

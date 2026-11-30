@@ -30,6 +30,13 @@ from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
+from xfsi_solver.tools.interface_ale import InterfaceALE, check_interface_ale_rows, interface_ale_description
+from xfsi_solver.tools.interface_pressure_traction import (
+    check_interface_pressure_traction_jacobian,
+    interface_pressure_traction_description,
+    interface_pressure_traction_form,
+    jacobian_blocks,
+)
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
 from xfsi_solver.tools.qoi import DET_F_COLUMNS, deformation_jacobian_range, init_qoi_file
@@ -168,6 +175,11 @@ def solve(
     mumps_sphere_margin=1.0e-3,
     pin_v_r=True,
     scale_atol_by_dt=True,
+    interface_ale=False,
+    interface_ale_quadrature_degree=None,
+    interface_ale_rows=("momentum", "mass"),
+    interface_pressure_traction_jacobian=False,
+    interface_pressure_traction_quadrature_degree=None,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -325,6 +337,28 @@ def solve(
     came in, at any dt, while the mass residual is held dt times more tightly than before. ``scale_atol_by_dt=False``
     takes them as they are.
 
+    With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
+    respect to the interface displacement, through the interface dofs of u_f, by
+    ``xfsi_solver.tools.interface_ale.InterfaceALE``, as in threeDfsi_simplified: theta * dt * C K, with C the
+    derivative of the residual with respect to u_f, assembled on the fluid cells with a dof on the FSI interface,
+    and K the map from v to the interface dofs of u_f. The derivatives through the interior of the fluid mesh are
+    still left out. The Jacobian is then a nest matrix with any ``solver_options``. With
+    ``interface_ale_quadrature_degree``, C is integrated with that degree instead of that of the residual, an
+    approximation of the derivative that is cheaper to assemble. ``interface_ale_rows`` selects the rows that get
+    the terms: ``"momentum"`` (the (v, v) block) and ``"mass"`` (the (p, v) block), by default both. On FSI2 and
+    the 3D benchmark these terms kept Newton's contraction independent of the mean fluid pressure. Here the mean
+    pressure is a load on the solid side of the interface with the normal of the reference configuration, whose
+    derivative J_0 holds exactly, so they act only through the fluid's own pressure and stresses.
+
+    With ``interface_pressure_traction_jacobian=True``, the form the Jacobian is derived from also gets the
+    derivative of the fluid pressure's force on the interface through the interface's motion,
+    dt * theta * (-p) (cof(F(u_interface)) - cof(F(u_f))) N . dv on the fluid side of the interface, with
+    u_interface = u_f_old + dt * (theta * v + (1 - theta) * v_old)
+    (``xfsi_solver.tools.interface_pressure_traction``). It is zero, so the residual and the solution are
+    unchanged, and it is a lighter alternative to ``interface_ale``, whose terms already hold it, so the two do
+    not go together. ``interface_pressure_traction_quadrature_degree`` sets its quadrature degree, which by
+    default is UFL's estimate, capped at ``max_quadrature_degree``.
+
     Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
     (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
     ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
@@ -350,6 +384,10 @@ def solve(
     steady_ramp = cosine_ramp if ramp_shape == "cosine" else linear_ramp
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
+    check_interface_ale_rows(interface_ale_rows)
+    check_interface_pressure_traction_jacobian(
+        interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
+    )
     if max_quadrature_degree is None:
         raise ValueError(
             "the 3d solver needs a quadrature cap, so max_quadrature_degree cannot be None: the degrees that "
@@ -487,7 +525,8 @@ def solve(
     outer_entities = dolfinx.fem.compute_integration_domains(
         dolfinx.fem.IntegralType.exterior_facet, mesh.topology, facet_tags.find(FacetTag.OUTER_FREE)
     )
-    # The outlets, for the backflow stabilisation, join that measure for the same reason
+    # The outlets, for the backflow stabilisation, join that measure for the same reason, and so does the fluid
+    # side of the interface, for the interface pressure traction terms, which are added to the momentum row.
     new_tag_outlets = 104
     outlet_entities = dolfinx.fem.compute_integration_domains(
         dolfinx.fem.IntegralType.exterior_facet,
@@ -501,12 +540,14 @@ def solve(
             (new_tag_solid, solid_entities.flatten()),
             (new_tag_outer, outer_entities.flatten()),
             (new_tag_outlets, outlet_entities.flatten()),
+            (new_tag_fluid, fluid_entities.flatten()),
         ],
     )
     ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
     ds_fsi_solid = new_measure_solid(new_tag_solid)
     ds_outer_free = new_measure_solid(new_tag_outer)
     ds_outlets = new_measure_solid(new_tag_outlets)
+    ds_fsi_fluid_momentum = new_measure_solid(new_tag_fluid)
 
     gdim = mesh.geometry.dim
 
@@ -863,10 +904,26 @@ def solve(
     # terms) are integrated with the quadrature of the residual, and so are its exact derivatives.
     residual_blocks = [fix_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
 
-    jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
+    # The interface pressure traction terms change only the Jacobian, so they are not in the residual.
+    traction = None
+    if interface_pressure_traction_jacobian:
+        traction = interface_pressure_traction_form(
+            dv,
+            dt,
+            theta,
+            v,
+            v_old,
+            p,
+            u_f,
+            u_f_old,
+            ds_fsi_fluid_momentum,
+            interface_pressure_traction_quadrature_degree,
+        )
+    jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree)
 
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
-    # matrix holds as separate matrices. MUMPS also works on nest matrices.
+    # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS also
+    # works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
@@ -875,11 +932,29 @@ def solve(
         bcs=bcs,
         petsc_options_prefix="solver_",
         entity_maps=entity_maps,
-        kind="nest" if use_fieldsplit else None,
+        kind="nest" if use_fieldsplit or interface_ale else None,
         petsc_options=solver_options
         if snes_converged_reason_on
         else {key: value for key, value in solver_options.items() if key != "snes_converged_reason"},
     )
+
+    if interface_ale:
+        # theta * dt * C K in the (v, v) and (p, v) blocks, added after each assembly of the Jacobian
+        interface_ale_terms = InterfaceALE(
+            residual_blocks,
+            u_f,
+            V,
+            cell_tags,
+            facet_tags,
+            CellTag.FLUID,
+            FacetTag.FSI,
+            entity_maps,
+            bcs,
+            theta_val,
+            dt_val,
+            quadrature_degree=interface_ale_quadrature_degree,
+            rows=interface_ale_rows,
+        )
 
     opts = PETSc.Options()
     opts["options_left"] = None
@@ -1076,6 +1151,8 @@ def solve(
             return
         with log_stage(stages["Jacobian"]):
             fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
+            if interface_ale:
+                interface_ale_terms.add(J)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
@@ -1225,6 +1302,11 @@ def solve(
             "backflow_beta": backflow_beta,
             "pin_v_r": pin_v_r,
             "scale_atol_by_dt": scale_atol_by_dt,
+            "interface_ale": interface_ale,
+            "interface_ale_quadrature_degree": interface_ale_quadrature_degree,
+            "interface_ale_rows": list(interface_ale_rows),
+            "interface_pressure_traction_jacobian": interface_pressure_traction_jacobian,
+            "interface_pressure_traction_quadrature_degree": interface_pressure_traction_quadrature_degree,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1460,6 +1542,10 @@ def solve(
     )
     if scale_atol_by_dt:
         tolerance_description += f" (atol {given_solver_options['snes_atol']:g} times dt)"
+    ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
+    traction_description = interface_pressure_traction_description(
+        interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
+    )
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -1474,6 +1560,8 @@ def solve(
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
+            f"  Interface ALE: {ale_description}\n"
+            f"  Interface pressure traction Jacobian: {traction_description}\n"
             f"  Solid material: {solid_description}\n"
             f"  Outlets: {outlet_description}\n"
             f"  Rigid wall: {rigid_wall_description}\n"

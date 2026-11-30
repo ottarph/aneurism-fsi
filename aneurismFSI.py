@@ -52,6 +52,7 @@ from aneurysm_qoi import (
     aneurysm_qois,
     append_row,
 )
+from block_convergence import BlockConvergence
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
@@ -191,6 +192,9 @@ def solve(
     mumps_sphere_margin=1.0e-3,
     pin_v_r=True,
     scale_atol_by_dt=True,
+    snes_atol_v=None,
+    snes_atol_p=None,
+    interface_load="dead",
     interface_ale=False,
     interface_ale_quadrature_degree=None,
     interface_ale_rows=("momentum", "mass"),
@@ -354,6 +358,20 @@ def solve(
     ksp_atol 1e-7 (``ABSOLUTE_TOLERANCES``, where the measurements are). ``scale_atol_by_dt=False`` takes them as
     they are.
 
+    The interface pressure (``p_in_max`` or the Fourier pressure, ramped) is a dead load by default,
+    ``interface_load="dead"``: the force p N dA on the reference area, with the reference normal, as in VaSP's code
+    (measurement caveat 14). ``interface_load="follower"`` puts it on the deformed area, p cof(F) N dA with
+    F = I + grad u_s (Nanson), as a fluid pressure acts, theta-weighted as the pressure term of the fluid is:
+    theta p^{n+1} cof(F^{n+1}) N + (1 - theta) p^n cof(F^n) N. With u_s condensed in v, the Jacobian holds its
+    derivative exactly.
+
+    With ``snes_atol_v`` and ``snes_atol_p``, given together, Newton stops when the residual's norm on the rows of
+    v (momentum) is at most ``snes_atol_v`` and that on the rows of p (mass) at most ``snes_atol_p``, each on its
+    own (``block_convergence.BlockConvergence``), instead of the norm of the whole residual at most ``snes_atol``;
+    ``snes_rtol`` and ``snes_max_it`` still apply. ``snes_atol_v`` is given as ``snes_atol`` is, for the momentum
+    residual without the factor dt, and multiplied by dt with ``scale_atol_by_dt``; ``snes_atol_p`` is for the mass
+    residual, a volume flux in m^3/s, and is taken as it is.
+
     With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
     respect to the interface displacement, through the interface dofs of u_f, by
     ``xfsi_solver.tools.interface_ale.InterfaceALE``, as in threeDfsi_simplified: theta * dt * C K, with C the
@@ -402,6 +420,10 @@ def solve(
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
+    if interface_load not in ("dead", "follower"):
+        raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
+    if (snes_atol_v is None) != (snes_atol_p is None):
+        raise ValueError("snes_atol_v and snes_atol_p go together: give both, or neither for PETSc's test")
     check_interface_pressure_traction_jacobian(
         interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
     )
@@ -892,8 +914,17 @@ def solve(
     # Pressure load driving solid, theta-weighted between the new and old time levels as the other terms are.
     # With the load of the new time level only, the scheme is first order in time while the load changes, in
     # the ramp and in pulsatile runs.
-    p_load = theta * p_in + (1.0 - theta) * p_in_old
-    residual += dt * p_load * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    # On the reference normal (a dead load, as VaSP's code), or on the deformed area, by Nanson's formula.
+    N = ufl.FacetNormal(mesh)
+    if interface_load == "dead":
+        p_load = theta * p_in + (1.0 - theta) * p_in_old
+        residual += dt * p_load * ufl.inner(N, dv) * ds_fsi_solid
+    else:
+        identity = ufl.Identity(mesh.geometry.dim)
+        cof_new = ufl.cofac(identity + ufl.grad(u_s_condensed))
+        cof_old = ufl.cofac(identity + ufl.grad(u_s_old))
+        load = theta * p_in * cof_new * N + (1.0 - theta) * p_in_old * cof_old * N
+        residual += dt * ufl.inner(load, dv) * ds_fsi_solid
 
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
@@ -1112,6 +1143,15 @@ def solve(
     solver = problem.solver
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
 
+    block_convergence = None
+    if snes_atol_v is not None:
+        block_convergence = BlockConvergence(
+            field_blocks(problem, ["v", "p"]),
+            {"v": snes_atol_v * (dt_val if scale_atol_by_dt else 1.0), "p": snes_atol_p},
+            comm,
+        )
+        solver.setConvergenceTest(block_convergence)
+
     # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
     # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
     # ranks waiting there for the slowest one, so it locates the load imbalance. The time step stage holds
@@ -1319,6 +1359,9 @@ def solve(
             "backflow_beta": backflow_beta,
             "pin_v_r": pin_v_r,
             "scale_atol_by_dt": scale_atol_by_dt,
+            "snes_atol_v": snes_atol_v,
+            "snes_atol_p": snes_atol_p,
+            "interface_load": interface_load,
             "interface_ale": interface_ale,
             "interface_ale_quadrature_degree": interface_ale_quadrature_degree,
             "interface_ale_rows": list(interface_ale_rows),
@@ -1559,6 +1602,13 @@ def solve(
     )
     if scale_atol_by_dt:
         tolerance_description += f" (atol {given_solver_options['snes_atol']:g} times dt)"
+    if block_convergence is not None:
+        tolerance_description = (
+            f"{block_convergence.description()}, rtol {solver_options['snes_rtol']:g}, on the residual with the "
+            "momentum equation multiplied by dt"
+        )
+        if scale_atol_by_dt:
+            tolerance_description += f" (v: {snes_atol_v:g} times dt)"
     ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
     traction_description = interface_pressure_traction_description(
         interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
@@ -1580,6 +1630,7 @@ def solve(
             f"  Interface ALE: {ale_description}\n"
             f"  Interface pressure traction Jacobian: {traction_description}\n"
             f"  Solid material: {solid_description}\n"
+            f"  Interface pressure: a {interface_load} load\n"
             f"  Outlets: {outlet_description}\n"
             f"  Rigid wall: {rigid_wall_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"

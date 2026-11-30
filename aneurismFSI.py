@@ -33,7 +33,7 @@ from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
 from xfsi_solver.tools.qoi import DET_F_COLUMNS, deformation_jacobian_range, init_qoi_file
-from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
+from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 from xfsi_solver.tools.vtkhdf import VTKHDFWriter
@@ -859,8 +859,9 @@ def solve(
         residual += dt * (theta * backflow(v) + (1.0 - theta) * backflow(v_old))
 
     residual_blocks = ufl.extract_blocks(residual)
-    # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
-    residual_blocks = [cap_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
+    # Set the quadrature degree before taking derivatives, so that the Jacobian blocks (and the interface ALE
+    # terms) are integrated with the quadrature of the residual, and so are its exact derivatives.
+    residual_blocks = [fix_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
 
     jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
 

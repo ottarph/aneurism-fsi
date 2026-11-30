@@ -49,3 +49,16 @@ def test_scale_absolute_tolerances_without_ksp_atol():
 def test_interface_options_are_checked_before_the_mesh_is_read(kwargs, tmp_path):
     with pytest.raises(ValueError, match="interface"):
         solve(str(tmp_path / "no_such_mesh.xdmf"), 1e-3, 1e-4, output_path=None, qoi_path=None, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"snes_atol_v": 1e-6}, "together"),
+        ({"snes_atol_p": 1e-11}, "together"),
+        ({"interface_load": "normal"}, "interface_load"),
+    ],
+)
+def test_tolerance_and_load_options_are_checked_before_the_mesh_is_read(kwargs, match, tmp_path):
+    with pytest.raises(ValueError, match=match):
+        solve(str(tmp_path / "no_such_mesh.xdmf"), 1e-3, 1e-4, output_path=None, qoi_path=None, **kwargs)

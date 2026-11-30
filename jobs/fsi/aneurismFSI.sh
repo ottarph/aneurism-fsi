@@ -53,7 +53,12 @@
 # The momentum equation of the residual is multiplied by dt, and solve() multiplies the snes_atol and ksp_atol of
 # SOLVER by dt (SCALE_ATOL_BY_DT=True, the default), so they, and those of SOLVER_OPTIONS_UPDATE, are given for
 # the momentum residual without the factor, as before the solver at 0a9f64f. SCALE_ATOL_BY_DT=False takes them
-# as they are.
+# as they are. SNES_ATOL_V and SNES_ATOL_P (given together; None: PETSc's test of the whole residual) hold the
+# momentum rows (v, given as snes_atol is, times dt) and the mass rows (p, in m^3/s) each to their own absolute
+# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p).
+#
+# INTERFACE_LOAD=dead (the default, VaSP's code) applies the interface pressure on the reference area and normal;
+# INTERFACE_LOAD=follower on the deformed ones, p cof(F) N dA.
 #
 # INTERFACE_ALE=True adds the interface ALE terms to the Jacobian (aneurismFSI.solve's interface_ale), the
 # derivatives of the fluid equations through the motion of the interface; the Jacobian is then a nest matrix with
@@ -210,6 +215,9 @@ ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
 BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
 PIN_V_R=${PIN_V_R:-True}
 SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
+SNES_ATOL_V=${SNES_ATOL_V:-None}
+SNES_ATOL_P=${SNES_ATOL_P:-None}
+INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
 INTERFACE_ALE=${INTERFACE_ALE:-False}
 INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
 INTERFACE_ALE_ROWS=${INTERFACE_ALE_ROWS:-'("momentum", "mass")'}
@@ -441,6 +449,9 @@ $BCS_ARGS
     backflow_beta=$BACKFLOW_BETA,
     pin_v_r=$PIN_V_R,
     scale_atol_by_dt=$SCALE_ATOL_BY_DT,
+    snes_atol_v=$SNES_ATOL_V,
+    snes_atol_p=$SNES_ATOL_P,
+    interface_load="$INTERFACE_LOAD",
     interface_ale=$INTERFACE_ALE,
     interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,
     interface_ale_rows=$INTERFACE_ALE_ROWS,

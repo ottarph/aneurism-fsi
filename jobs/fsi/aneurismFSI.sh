@@ -55,9 +55,11 @@
 # the momentum residual without the factor, as before the solver at 0a9f64f. SCALE_ATOL_BY_DT=False takes them
 # as they are. SNES_ATOL_V and SNES_ATOL_P (given together; None: PETSc's test of the whole residual) hold the
 # momentum rows (v, given as snes_atol is, times dt) and the mass rows (p, in m^3/s) each to their own absolute
-# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p). SNES_ATOL_DIMENSIONLESS (in place of those two) holds
-# each to that fraction of its scale: the momentum rows to it times dt P A (interface pressure times FSI area), the
-# mass rows to it times the flow rate Q. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
+# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p). SNES_ATOL_DIMENSIONLESS (default 1e-6; None with
+# BCS=predeform) holds each to that fraction of its scale: the momentum rows to it times dt P A (interface pressure
+# times FSI area), the mass rows to it times the flow rate Q. SNES_ATOL_V and SNES_ATOL_P take its place when given;
+# SNES_ATOL_DIMENSIONLESS=None without them is PETSc's test of the whole residual with snes_atol (of SOLVER and
+# SOLVER_OPTIONS_UPDATE), which the block tests otherwise leave unused. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
 # blocks, each at ksp_rtol of its part of the right-hand side or below its Newton tolerance.
 #
 # INTERFACE_LOAD=dead (the default, VaSP's code) applies the interface pressure on the reference area and normal;
@@ -188,8 +190,12 @@ if [[ $BCS == predeform ]]; then
     # VaSP's predeform.py: dt = 0.01 to T = 1, output every 10 steps (its save_step), checkpoints every 50
     # and no snapshots: the inflation only needs its last state
     DEFAULT_DT=0.01 DEFAULT_OUTPUT_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
+    # The inflation keeps PETSc's test of the whole residual (snes_atol, which jobs/pipeline.sh sets): the block
+    # tolerances were measured only at dt = 1e-4
+    DEFAULT_SNES_ATOL_DIMENSIONLESS=None
 else
     DEFAULT_DT=0.0001 DEFAULT_OUTPUT_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
+    DEFAULT_SNES_ATOL_DIMENSIONLESS=1e-6
 fi
 # The wall: ours, or with BCS=predeform and PREDEFORM_SOLID=vasp, that of VaSP's predeform.py
 PREDEFORM_SOLID=${PREDEFORM_SOLID:-main}
@@ -220,7 +226,7 @@ PIN_V_R=${PIN_V_R:-True}
 SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
 SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
-SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-None}
+SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-$DEFAULT_SNES_ATOL_DIMENSIONLESS}
 KSP_BLOCK_CONVERGENCE=${KSP_BLOCK_CONVERGENCE:-False}
 INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
 INTERFACE_ALE=${INTERFACE_ALE:-False}

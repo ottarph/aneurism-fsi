@@ -48,6 +48,7 @@ PCS = {
     "mumps": MUMPS,
     "asm": SCHWARZ,
     "asm-lu": SCHWARZ_LU | {"pc_asm_overlap": 2},
+    "asm-petsc-lu": SCHWARZ_LU | {"pc_asm_overlap": 2, "sub_pc_factor_mat_solver_type": "petsc"},
     "asm-lu-ov1": SCHWARZ_LU | {"pc_asm_overlap": 1},
     "gamg": GAMG,
     "gamg-asm": GAMG | MG_SCHWARZ | {"mg_levels_ksp_type": "richardson", "mg_levels_ksp_max_it": 1},
@@ -82,6 +83,8 @@ def simulation_options(args):
     if args.pc != "mumps" or args.inner_iterations != 1:
         options = {key: value for key, value in options.items() if not key.startswith(SOLID_PREFIX)}
         options |= {f"{SOLID_PREFIX}{key}": val for key, val in (solid_pc | solid_ksp).items()}
+    if args.ksp_rtol is not None:
+        options = options | {"ksp_rtol": args.ksp_rtol}
     run = {
         "mesh_path": str(args.mesh),
         "T": round(args.start_time + args.steps * DT, 10),
@@ -91,6 +94,7 @@ def simulation_options(args):
         "newton_log_path": str(args.output / "newton.txt") if args.action == "fsi" else None,
         "vasp_log": False,
         "solver_options": options,
+        "snes_atol_dimensionless": args.snes_atol_dimensionless,
         "requires_v_sub_IS": True,
         "mumps_sphere_margin": 1e-3,
         "inflow": "womersley",
@@ -328,11 +332,15 @@ def main():
     parser.add_argument("--steps", type=int, default=1)
     parser.add_argument("--pc", choices=PCS, default="mumps")
     parser.add_argument("--inner-iterations", type=int, default=1)
+    parser.add_argument("--snes-atol-dimensionless", type=float, default=1e-6)
+    parser.add_argument("--ksp-rtol", type=float)
     parser.add_argument("--iterative-mesh-motion", action="store_true")
     parser.add_argument("--velocity-only-capture", action="store_true")
     args = parser.parse_args()
     if args.action == "block" and args.source is None:
         parser.error("block requires --source")
+    if args.ksp_rtol is not None and not 0 < args.ksp_rtol < 1:
+        parser.error("--ksp-rtol must be between zero and one")
     if args.action != "block" and PCS[args.pc]["pc_type"] == "mg":
         parser.error("gmg requires a saved block and its fine-node metadata")
     if args.iterative_mesh_motion and (args.action != "capture" or args.start_time != 0):

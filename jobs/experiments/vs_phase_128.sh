@@ -21,16 +21,49 @@ module load spack
 spack env activate fenicsx-v011-25112026
 set -u
 
-export PYTHONPATH="$root/src:$root/solver/src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$root/src:$root/solver/src:$root/src/jobs/experiments${PYTHONPATH:+:$PYTHONPATH}"
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMPI_MCA_pml=ucx OMPI_MCA_coll=^han
 export XDG_CACHE_HOME="/tmp/$USER/fenics-cache-$SLURM_JOB_ID"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-$HOME/.cache/matplotlib}"
 python -c 'import matplotlib.font_manager'
 
+# Check physical cores explicitly because Slurm's core-binding request left the pilot ranks unbound.
+mapfile -t rank_cores < <(
+    lscpu -p=CPU,CORE,SOCKET,ONLINE | awk -F, '$4 == "Y" && !seen[$2 "," $3]++ { print $1 }'
+)
+[[ ${#rank_cores[@]} == 128 ]]
+export VS_RANK_CORES="${rank_cores[*]}"
+VS_BIND_AND_RUN=$(cat <<'PY'
+import os
+import runpy
+import sys
+
+from mpi4py import MPI
+
+cpu = int(os.environ["VS_RANK_CPU"])
+for entry in os.listdir("/proc/self/task"):
+    try:
+        os.sched_setaffinity(int(entry), {cpu})
+    except ProcessLookupError:
+        pass
+comm = MPI.COMM_WORLD
+cpus = comm.allgather(tuple(os.sched_getaffinity(0)))
+if len(set(cpus)) != comm.size or any(len(c) != 1 for c in cpus):
+    raise RuntimeError(f"Expected one distinct core per rank, got {cpus}")
+if comm.rank == 0:
+    print(f"Verified distinct CPU affinity for {comm.size} ranks", flush=True)
+sys.argv = sys.argv[1:]
+sys.path.insert(0, os.path.dirname(sys.argv[0]))
+runpy.run_path(sys.argv[0], run_name="__main__")
+PY
+)
+export VS_BIND_AND_RUN
+
 mesh="$root/inputs/vasp08_800k_ends_tagged.xdmf"
 initial="$root/initial"
 seed="$root/runs/continuation"
 partition="$root/partition-128"
+relaxed_tolerances=(--snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4)
 
 check_checkpoint() {
     if [[ ! -s "$1/checkpoint_0.vtkhdf" && ! -s "$1/checkpoint_1.vtkhdf" ]]; then
@@ -48,14 +81,16 @@ run_case() {
         exit 1
     fi
     mkdir -p "$output"
-    local -a run=(python -u "$root/src/jobs/experiments/vs_preconditioners.py" fsi "$output"
+    local -a run=("$root/launchers/jobs/experiments/vs_preconditioners.py" fsi "$output"
         --mesh "$mesh" --coefficients-dir "$root/inputs" --partition "$partition"
         --pc "$pc" --start-time "$start" --steps "$steps" "$@")
     {
         printf 'job %s on %s\n' "$SLURM_JOB_ID" "$(hostname)"
-        printf '%q ' "${run[@]}"
+        printf '%s\n' "CPU map $VS_RANK_CORES"
+        printf '%q ' python "${run[@]}"
         printf '\n'
         cat "$root/source-revisions.txt"
+        cat "$root/launchers/bound.sha256"
     } >> "$output/run_info.txt"
     echo "=== $name ==="
     PETSC_OPTIONS="-log_view :$output/petsc-$SLURM_JOB_ID.log" \
@@ -63,7 +98,10 @@ run_case() {
             output=$1
             job=$2
             shift 2
-            exec /usr/bin/time -f "%M" -o "$output/rss-$job-$SLURM_PROCID.kib" "$@"
+            read -ra cores <<< "$VS_RANK_CORES"
+            export VS_RANK_CPU="${cores[$SLURM_LOCALID]}"
+            exec /usr/bin/time -f "%M" -o "$output/rss-$job-$SLURM_PROCID.kib" \
+                taskset -c "$VS_RANK_CPU" python -u -c "$VS_BIND_AND_RUN" "$@"
         ' rank "$output" "$SLURM_JOB_ID" "${run[@]}"
 }
 
@@ -73,15 +111,20 @@ case "$mode" in
         run_case pilot-mumps mumps 0.3000 20 --checkpoint "$initial"
         run_case pilot-asm asm-lu 0.3000 20 --checkpoint "$initial"
         ;;
+    local-lu-pilot)
+        check_checkpoint "$initial"
+        run_case pilot-local-mumps asm-lu 0.3000 20 --checkpoint "$initial" "${relaxed_tolerances[@]}"
+        run_case pilot-local-petsc asm-petsc-lu 0.3000 20 --checkpoint "$initial" "${relaxed_tolerances[@]}"
+        ;;
     continue)
         check_checkpoint "$initial"
-        run_case continuation mumps 0.3000 7400 --checkpoint "$initial" \
-            --checkpoint-every 100 --snapshot-times 0.7500 1.0400
+        run_case continuation asm-lu 0.3000 7400 --checkpoint "$initial" \
+            --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
     continue-resume)
         check_checkpoint "$seed/checkpoints"
-        run_case continuation mumps 0.3000 7400 --restart \
-            --checkpoint-every 100 --snapshot-times 0.7500 1.0400
+        run_case continuation asm-lu 0.3000 7400 --restart \
+            --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
     compare)
         diastole="$seed/snapshots/t0.7500"
@@ -94,7 +137,7 @@ case "$mode" in
         run_case systole-asm asm-lu 1.0400 200 --checkpoint "$systole"
         ;;
     *)
-        echo "Use pilot, continue, continue-resume, or compare" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, or compare" >&2
         exit 2
         ;;
 esac

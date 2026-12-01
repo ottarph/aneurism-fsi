@@ -15,7 +15,13 @@
 #           mesh motion inside the real run: the factorization in the first solve, then the time per solve (one
 #           per Newton iteration). The detailed per-rank log goes to RUN_DIR/log_view_detail.txt. The run keeps
 #           two snapshots (NUM_SNAPSHOTS=2, at STEPS/2 and STEPS) for the bench. It is also the first FSI run on
-#           this mesh.
+#           this mesh. It runs with SNES_ATOL_DIMENSIONLESS=1e-9, not the large run's 1e-6: from rest, the residual
+#           at the first Newton iterate stays below the 1e-6 tolerance for many steps (1.5e-12 to 2.0e-11 against
+#           2.5e-10 in the first three steps on final_mesh_100k), so Newton does no iteration, no mesh motion is
+#           solved and u stays 0 (job 1549325 did no iteration in its first 10 steps on the 5M mesh). At 1e-9 each
+#           step does one Newton iteration (checked on final_mesh_100k: 1 iteration and 14-15 FGMRES iterations per
+#           step, residual down to about 1e-15), so one mesh-motion solve per step, and u is small (1e-14 m on 100k
+#           at t = 3e-4) but not 0, which is all the bench needs.
 # 2. bench  jobs/experiments/mesh_motion_bench.sh on the two snapshots, after job 1 succeeds: the mesh motion
 #           alone on the same partition, direct against CG with GAMG on the x component (cg_gamg_block) and on the
 #           vector system (cg_gamg), at RTOLS; then sacct's peak memory of its ranks.
@@ -101,7 +107,7 @@ fsi=$(submit fsi "" jobs/fsi/aneurismFSI.sh \
     REPO="$REPO" RUNS="$RUNS" MESH="$MESH" RUN_NAME="$RUN_NAME" \
     BCS=vasp THETA_SHIFT=None MESH_INFO="$MESH_INFO" VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc \
     SOLVER=mumps_on_solid SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}' \
-    T="$T" DT="$DT" OUTPUT_EVERY=None CHECKPOINT_EVERY=None NUM_SNAPSHOTS=2 \
+    T="$T" DT="$DT" OUTPUT_EVERY=None CHECKPOINT_EVERY=None NUM_SNAPSHOTS=2 SNES_ATOL_DIMENSIONLESS=1e-9 \
     PETSC_OPTIONS="-log_view ::ascii_info,:$RUNS/$RUN_NAME/log_view_detail.txt:ascii_info_detail" \
     -- "${NODE[@]}")
 submit bench "$fsi" jobs/experiments/mesh_motion_bench.sh \

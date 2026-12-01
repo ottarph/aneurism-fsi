@@ -76,7 +76,7 @@ run_case() {
     local name=$1 pc=$2 start=$3 steps=$4
     shift 4
     local output="$root/runs/$name"
-    if [[ $mode != continue-resume && -e $output ]]; then
+    if [[ $mode != *-resume && -e $output ]]; then
         echo "$output already exists" >&2
         exit 1
     fi
@@ -126,6 +126,18 @@ case "$mode" in
         run_case continuation asm-lu 0.3000 7400 --restart \
             --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
+    continue-follower)
+        # Follower-load twin of the continuation: started from the t = 0.3 snapshot of ends_bf1_follower_rest_800k,
+        # run past the early-systole window of cycle two (t = 1.04-1.06), where the old sphere run rebuilt most.
+        check_checkpoint "$initial"
+        run_case continuation-follower asm-lu 0.3000 7700 --checkpoint "$initial" --interface-load follower \
+            --checkpoint-every 100 --snapshot-times 0.7500 1.0400 1.0700 "${relaxed_tolerances[@]}"
+        ;;
+    continue-follower-resume)
+        check_checkpoint "$root/runs/continuation-follower/checkpoints"
+        run_case continuation-follower asm-lu 0.3000 7700 --restart --interface-load follower \
+            --checkpoint-every 100 --snapshot-times 0.7500 1.0400 1.0700 "${relaxed_tolerances[@]}"
+        ;;
     compare)
         diastole="$seed/snapshots/t0.7500"
         systole="$seed/snapshots/t1.0400"
@@ -137,7 +149,7 @@ case "$mode" in
         run_case systole-asm asm-lu 1.0400 200 --checkpoint "$systole"
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, or compare" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, continue-follower, continue-follower-resume, or compare" >&2
         exit 2
         ;;
 esac

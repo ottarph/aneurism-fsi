@@ -190,7 +190,7 @@ def solve(
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
     det_F_lattice_degree=4,
-    requires_v_sub_IS=False,
+    requires_v_sub_IS=None,
     mumps_sphere_margin=1.0e-3,
     pin_v_r=True,
     scale_atol_by_dt=True,
@@ -198,7 +198,7 @@ def solve(
     snes_atol_p=None,
     snes_atol_dimensionless=1e-6,
     ksp_block_convergence=False,
-    interface_load="dead",
+    interface_load="follower",
     interface_ale=False,
     interface_ale_quadrature_degree=None,
     interface_ale_rows=("momentum", "mass"),
@@ -236,8 +236,9 @@ def solve(
     the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
     ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The (v, p) solve is set by ``solver_options``:
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
-    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
-    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
+    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` (the default) with
+    ``requires_v_sub_IS=True`` (the default with it: ``requires_v_sub_IS=None`` sets the inner split when the
+    options configure it), the same with the velocity block split again into the dofs on solid cells
     within ``mumps_sphere_margin`` (in metres) of the elastic wall (the FSI sphere of the mesh, or the wall
     outside the rigid slabs at the openings on a mesh from retag_rigid_ends.py), by MUMPS LU, and
     the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
@@ -362,12 +363,15 @@ def solve(
     ksp_atol 1e-7 (``ABSOLUTE_TOLERANCES``, where the measurements are). ``scale_atol_by_dt=False`` takes them as
     they are.
 
-    The interface pressure (``p_in_max`` or the Fourier pressure, ramped) is a dead load by default,
-    ``interface_load="dead"``: the force p N dA on the reference area, with the reference normal, as in VaSP's code
-    (measurement caveat 14). ``interface_load="follower"`` puts it on the deformed area, p cof(F) N dA with
-    F = I + grad u_s (Nanson), as a fluid pressure acts, theta-weighted as the pressure term of the fluid is:
+    The interface pressure (``p_in_max`` or the Fourier pressure, ramped) is a follower load by default,
+    ``interface_load="follower"``: on the deformed area, p cof(F) N dA with F = I + grad u_s (Nanson), as a fluid
+    pressure acts, theta-weighted as the pressure term of the fluid is:
     theta p^{n+1} cof(F^{n+1}) N + (1 - theta) p^n cof(F^n) N. With u_s condensed in v, the Jacobian holds its
-    derivative exactly.
+    derivative exactly. ``interface_load="dead"`` is the force p N dA on the reference area, with the reference
+    normal, as in VaSP's code (measurement caveat 14). From rest to t = 0.3 on 800k (eX3, 2026-12-01) the follower
+    load took 2.48 Newton iterations and 25 Jacobian assemblies per 3000 steps against 2.85 and 67, 14% less time,
+    and gave 35% more dome displacement. Don't switch the load at a state reached under the other one: the large
+    transient that follows made Newton fail with Jacobian reuse.
 
     With ``snes_atol_v`` and ``snes_atol_p``, given together, Newton stops when the residual's norm on the rows of
     v (momentum) is at most ``snes_atol_v`` and that on the rows of p (mass) at most ``snes_atol_p``, each on its
@@ -480,7 +484,10 @@ def solve(
     mooney_rivlin_3 = solid_material_coefficients(solid_material, mooney_rivlin_3, mu_s, lambda_s_val)
 
     if solver_options is None:
-        solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+        solver_options = MUMPS_ON_SOLID
+    if requires_v_sub_IS is None:
+        # The inner split of the velocity block: set by MUMPS_ON_SOLID's options for the split of v_0
+        requires_v_sub_IS = any(key.startswith("fieldsplit_v_0_fieldsplit_") for key in solver_options)
     # The option set as given, which the summary at the end names
     given_solver_options = solver_options
     if scale_atol_by_dt:
@@ -1786,10 +1793,9 @@ def main():
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
-    # solver_options = MUMPS_ON_SOLID
-    # requires_v_sub_IS = True
-    solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
-    requires_v_sub_IS = False
+    # solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
+    solver_options = MUMPS_ON_SOLID
+    requires_v_sub_IS = None  # True for MUMPS_ON_SOLID
     solve(
         mesh_path=mesh_path,
         T=T,

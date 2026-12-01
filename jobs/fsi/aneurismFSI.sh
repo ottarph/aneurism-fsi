@@ -29,12 +29,12 @@
 # those before its start. NUM_SNAPSHOTS=0 keeps none, the default with BCS=predeform. At 800k a
 # snapshot takes about 0.46 GB.
 #
-# SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
-# (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
-# mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs
-# within MUMPS_SPHERE_MARGIN metres of the elastic wall (the aneurysm sphere, or the wall outside the rigid slabs at
+# SOLVER is mumps_on_solid (the default; MUMPS_ON_SOLID, FGMRES with a Schur fieldsplit with the velocity block
+# split again into the solid dofs within MUMPS_SPHERE_MARGIN metres of the elastic wall (the aneurysm sphere, or the wall outside the rigid slabs at
 # the openings on a mesh from retag_rigid_ends.py), by MUMPS LU, and the other solid dofs and
-# the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True).
+# the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True), direct
+# (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU, about 4.6 times slower on 100k), or iterative
+# (DEFAULT_ITERATIVE_SOLVER_OPTIONS, the Schur fieldsplit with GAMG on the velocity), which was slow on this mesh.
 #
 # BCS=predeform with PREDEFORM_SOLID=vasp inflates with the wall of predeform.py instead of ours (measurement
 # caveat 16): VaSP's compressible three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the
@@ -62,8 +62,9 @@
 # SOLVER_OPTIONS_UPDATE), which the block tests otherwise leave unused. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
 # blocks, each at ksp_rtol of its part of the right-hand side or below its Newton tolerance.
 #
-# INTERFACE_LOAD=dead (the default, VaSP's code) applies the interface pressure on the reference area and normal;
-# INTERFACE_LOAD=follower on the deformed ones, p cof(F) N dA.
+# INTERFACE_LOAD=follower (the default) applies the interface pressure on the deformed area and normal,
+# p cof(F) N dA; INTERFACE_LOAD=dead (VaSP's code) on the reference ones. BCS=predeform inflates with the same
+# load, so that the pre-deformation fits the FSI runs; give both stages the same INTERFACE_LOAD.
 #
 # INTERFACE_ALE=True adds the interface ALE terms to the Jacobian (aneurismFSI.solve's interface_ale), the
 # derivatives of the fluid equations through the motion of the interface; the Jacobian is then a nest matrix with
@@ -228,7 +229,7 @@ SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
 SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-$DEFAULT_SNES_ATOL_DIMENSIONLESS}
 KSP_BLOCK_CONVERGENCE=${KSP_BLOCK_CONVERGENCE:-False}
-INTERFACE_LOAD=${INTERFACE_LOAD:-dead}
+INTERFACE_LOAD=${INTERFACE_LOAD:-follower}
 INTERFACE_ALE=${INTERFACE_ALE:-False}
 INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
 INTERFACE_ALE_ROWS=${INTERFACE_ALE_ROWS:-'("momentum", "mass")'}
@@ -245,7 +246,7 @@ PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 SKIP_DIRICHLET_LIFTING=${SKIP_DIRICHLET_LIFTING:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
-SOLVER=${SOLVER:-direct}
+SOLVER=${SOLVER:-mumps_on_solid}
 MUMPS_SPHERE_MARGIN=${MUMPS_SPHERE_MARGIN:-1.0e-3}
 U_IN=${U_IN:-0.611}
 P_IN_MAX=${P_IN_MAX:-5333.0}

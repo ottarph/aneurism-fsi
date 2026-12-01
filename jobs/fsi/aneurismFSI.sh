@@ -29,12 +29,12 @@
 # those before its start. NUM_SNAPSHOTS=0 keeps none, the default with BCS=predeform. At 800k a
 # snapshot takes about 0.46 GB.
 #
-# SOLVER is direct (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU), iterative
-# (DEFAULT_ITERATIVE_SOLVER_OPTIONS, FGMRES with a Schur fieldsplit), which was slow on this mesh, or
-# mumps_on_solid (MUMPS_ON_SOLID, the same with the velocity block split again into the solid dofs
-# within MUMPS_SPHERE_MARGIN metres of the elastic wall (the aneurysm sphere, or the wall outside the rigid slabs at
+# SOLVER is mumps_on_solid (the default; MUMPS_ON_SOLID, FGMRES with a Schur fieldsplit with the velocity block
+# split again into the solid dofs within MUMPS_SPHERE_MARGIN metres of the elastic wall (the aneurysm sphere, or the wall outside the rigid slabs at
 # the openings on a mesh from retag_rigid_ends.py), by MUMPS LU, and the other solid dofs and
-# the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True).
+# the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True), direct
+# (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU, about 4.6 times slower on 100k), or iterative
+# (DEFAULT_ITERATIVE_SOLVER_OPTIONS, the Schur fieldsplit with GAMG on the velocity), which was slow on this mesh.
 #
 # BCS=predeform with PREDEFORM_SOLID=vasp inflates with the wall of predeform.py instead of ours (measurement
 # caveat 16): VaSP's compressible three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the
@@ -49,6 +49,30 @@
 #
 # BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
 # beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.
+#
+# The momentum equation of the residual is multiplied by dt, and solve() multiplies the snes_atol and ksp_atol of
+# SOLVER by dt (SCALE_ATOL_BY_DT=True, the default), so they, and those of SOLVER_OPTIONS_UPDATE, are given for
+# the momentum residual without the factor, as before the solver at 0a9f64f. SCALE_ATOL_BY_DT=False takes them
+# as they are. SNES_ATOL_V and SNES_ATOL_P (given together; None: PETSc's test of the whole residual) hold the
+# momentum rows (v, given as snes_atol is, times dt) and the mass rows (p, in m^3/s) each to their own absolute
+# tolerance (aneurismFSI.solve's snes_atol_v and snes_atol_p). SNES_ATOL_DIMENSIONLESS (default 1e-6; None with
+# BCS=predeform) holds each to that fraction of its scale: the momentum rows to it times dt P A (interface pressure
+# times FSI area), the mass rows to it times the flow rate Q. SNES_ATOL_V and SNES_ATOL_P take its place when given;
+# SNES_ATOL_DIMENSIONLESS=None without them is PETSc's test of the whole residual with snes_atol (of SOLVER and
+# SOLVER_OPTIONS_UPDATE), which the block tests otherwise leave unused. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
+# blocks, each at ksp_rtol of its part of the right-hand side or below its Newton tolerance.
+#
+# INTERFACE_LOAD=follower (the default) applies the interface pressure on the deformed area and normal,
+# p cof(F) N dA; INTERFACE_LOAD=dead (VaSP's code) on the reference ones. BCS=predeform inflates with the same
+# load, so that the pre-deformation fits the FSI runs; give both stages the same INTERFACE_LOAD.
+#
+# INTERFACE_ALE=True adds the interface ALE terms to the Jacobian (aneurismFSI.solve's interface_ale), the
+# derivatives of the fluid equations through the motion of the interface; the Jacobian is then a nest matrix with
+# any SOLVER. INTERFACE_ALE_QUADRATURE_DEGREE (None: that of the residual) integrates them at a lower degree, and
+# INTERFACE_ALE_ROWS, a Python tuple of "momentum" and "mass" (both by default), picks the rows that get them;
+# its commas end a variable of --export, so set it outside, as MOONEY_RIVLIN_3. INTERFACE_PRESSURE_TRACTION_JACOBIAN
+# =True adds only the derivative of the fluid pressure's force on the interface, a lighter alternative, not with
+# INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
 #
 # OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
 # cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
@@ -167,8 +191,12 @@ if [[ $BCS == predeform ]]; then
     # VaSP's predeform.py: dt = 0.01 to T = 1, output every 10 steps (its save_step), checkpoints every 50
     # and no snapshots: the inflation only needs its last state
     DEFAULT_DT=0.01 DEFAULT_OUTPUT_EVERY=10 DEFAULT_CHECKPOINT_EVERY=50 DEFAULT_NUM_SNAPSHOTS=0
+    # The inflation keeps PETSc's test of the whole residual (snes_atol, which jobs/pipeline.sh sets): the block
+    # tolerances were measured only at dt = 1e-4
+    DEFAULT_SNES_ATOL_DIMENSIONLESS=None
 else
     DEFAULT_DT=0.0001 DEFAULT_OUTPUT_EVERY=None DEFAULT_CHECKPOINT_EVERY=250 DEFAULT_NUM_SNAPSHOTS=20
+    DEFAULT_SNES_ATOL_DIMENSIONLESS=1e-6
 fi
 # The wall: ours, or with BCS=predeform and PREDEFORM_SOLID=vasp, that of VaSP's predeform.py
 PREDEFORM_SOLID=${PREDEFORM_SOLID:-main}
@@ -196,6 +224,17 @@ ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
 ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
 BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
 PIN_V_R=${PIN_V_R:-True}
+SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
+SNES_ATOL_V=${SNES_ATOL_V:-None}
+SNES_ATOL_P=${SNES_ATOL_P:-None}
+SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-$DEFAULT_SNES_ATOL_DIMENSIONLESS}
+KSP_BLOCK_CONVERGENCE=${KSP_BLOCK_CONVERGENCE:-False}
+INTERFACE_LOAD=${INTERFACE_LOAD:-follower}
+INTERFACE_ALE=${INTERFACE_ALE:-False}
+INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
+INTERFACE_ALE_ROWS=${INTERFACE_ALE_ROWS:-'("momentum", "mass")'}
+INTERFACE_PRESSURE_TRACTION_JACOBIAN=${INTERFACE_PRESSURE_TRACTION_JACOBIAN:-False}
+INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE=${INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE:-None}
 MESH=${MESH:-$REPO/new_meshes/final_mesh_100k_tagged.xdmf}
 T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
@@ -207,7 +246,7 @@ PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
 SKIP_DIRICHLET_LIFTING=${SKIP_DIRICHLET_LIFTING:-True}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 MESH_MOTION_MAX_QUADRATURE_DEGREE=${MESH_MOTION_MAX_QUADRATURE_DEGREE:-6}
-SOLVER=${SOLVER:-direct}
+SOLVER=${SOLVER:-mumps_on_solid}
 MUMPS_SPHERE_MARGIN=${MUMPS_SPHERE_MARGIN:-1.0e-3}
 U_IN=${U_IN:-0.611}
 P_IN_MAX=${P_IN_MAX:-5333.0}
@@ -421,6 +460,17 @@ $BCS_ARGS
     robin_c_s=$ROBIN_C_S,
     backflow_beta=$BACKFLOW_BETA,
     pin_v_r=$PIN_V_R,
+    scale_atol_by_dt=$SCALE_ATOL_BY_DT,
+    snes_atol_v=$SNES_ATOL_V,
+    snes_atol_p=$SNES_ATOL_P,
+    snes_atol_dimensionless=$SNES_ATOL_DIMENSIONLESS,
+    ksp_block_convergence=$KSP_BLOCK_CONVERGENCE,
+    interface_load="$INTERFACE_LOAD",
+    interface_ale=$INTERFACE_ALE,
+    interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,
+    interface_ale_rows=$INTERFACE_ALE_ROWS,
+    interface_pressure_traction_jacobian=$INTERFACE_PRESSURE_TRACTION_JACOBIAN,
+    interface_pressure_traction_quadrature_degree=$INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE,
     t_ramp_u=$T_RAMP_U,
     t_ramp_p=$T_RAMP_P,
     t_start_p=$T_START_P,

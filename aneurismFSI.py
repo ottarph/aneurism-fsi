@@ -25,15 +25,21 @@ from xfsi_solver.mesh_motion import (
     harmonic_mesh_motion,
 )
 from xfsi_solver.petsc_options import fsi3d
-from xfsi_solver.petsc_options.fsi3d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
+from xfsi_solver.tools.interface_ale import InterfaceALE, check_interface_ale_rows, interface_ale_description
+from xfsi_solver.tools.interface_pressure_traction import (
+    check_interface_pressure_traction_jacobian,
+    interface_pressure_traction_description,
+    interface_pressure_traction_form,
+    jacobian_blocks,
+)
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
 from xfsi_solver.tools.qoi import DET_F_COLUMNS, deformation_jacobian_range, init_qoi_file
-from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
+from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 from xfsi_solver.tools.vtkhdf import VTKHDFWriter
@@ -46,6 +52,7 @@ from aneurysm_qoi import (
     aneurysm_qois,
     append_row,
 )
+from block_convergence import BlockConvergence, BlockKSPConvergence
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
@@ -76,7 +83,26 @@ DEFAULT_V_R_OPTIONS = {
 # mumps_sphere_margin there sets how far past the elastic wall the exact solve reaches. With ILU(0) on v_r,
 # 0.5 mm did as well as the default of 1 mm on 100k and 200k, and 0 mm took 1 or 2 more FGMRES iterations in
 # the first solve of each step, where the free wall meets the clamped one.
-MUMPS_ON_SOLID = fsi3d.MUMPS_ON_SOLID | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
+#
+# The absolute tolerances of the option sets below, which solve() multiplies by dt (scale_atol_by_dt), so they
+# are given for the momentum residual without the factor dt: snes_atol 1e-6 and ksp_atol 1e-7, ten times looser
+# than those of xfsi_solver.petsc_options.fsi3d. On vasp08_800k_ends_tagged, 20 steps of dt = 1e-4 from the
+# t = 0.3 snapshot of ends_bf1_pin_vr_t01_800k with MUMPS_ON_SOLID on 28 workstation ranks, they took 1.95 Newton
+# iterations and 11.9 s per step, against 2.75 and 18.1 s with fsi3d's 1e-7 and 1e-8 (times dt), and 2.75 and
+# 12.8 s before the residual was multiplied by dt, with fsi3d's tolerances unscaled. Against a run with 1e-9 and
+# 1e-10 (times dt), the largest QoI error over the 20 steps was 1.2e-2 of the QoI's change over them (F_y), against
+# 1.2e-3 with 1e-7 and 1e-8, and 9.6e-2 before the residual was multiplied by dt, when the mass residual was held
+# only to about 1e-10. Loosening ksp_atol alone (1e-7 and 1e-7) cost Newton iterations: 2.90 per step, 15.9 s.
+# Since snes_atol_dimensionless became the default of solve(), snes_atol is used only with
+# snes_atol_dimensionless=None, and ksp_atol is lowered to the tighter block tolerance.
+ABSOLUTE_TOLERANCES = {"snes_atol": 1.0e-6, "ksp_atol": 1.0e-7}
+DEFAULT_DIRECT_SOLVER_OPTIONS = fsi3d.DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": ABSOLUTE_TOLERANCES["snes_atol"]}
+DEFAULT_ITERATIVE_SOLVER_OPTIONS = fsi3d.DEFAULT_ITERATIVE_SOLVER_OPTIONS | ABSOLUTE_TOLERANCES
+MUMPS_ON_SOLID = (
+    fsi3d.MUMPS_ON_SOLID
+    | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
+    | ABSOLUTE_TOLERANCES
+)
 
 
 @contextlib.contextmanager
@@ -105,6 +131,19 @@ def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
             f"{values.max() / mean if mean > 0 else np.nan:.2f}, rank {values.argmax()}"
         )
     print("\n".join(lines), flush=True)
+
+
+#: The absolute tolerances of the Newton and linear solvers, which scale_absolute_tolerances multiplies by dt.
+ABSOLUTE_TOLERANCE_KEYS = ("snes_atol", "ksp_atol")
+
+
+def scale_absolute_tolerances(solver_options: dict, dt: float) -> dict:
+    """``solver_options`` with the absolute tolerances of the Newton and linear solvers multiplied by ``dt``.
+
+    The momentum equation of the residual is multiplied by dt (``FSIForms.build_residual``), the mass equation is
+    not. Tolerances given for the residual without the factor, as aneurismFSI.py had it until its port onto
+    xfsi_solver 0a9f64f, then hold the momentum residual as tightly as before, at any dt."""
+    return solver_options | {key: solver_options[key] * dt for key in ABSOLUTE_TOLERANCE_KEYS if key in solver_options}
 
 
 def solve(
@@ -151,9 +190,20 @@ def solve(
     mesh_motion_options=None,
     mesh_motion_max_quadrature_degree=8,
     det_F_lattice_degree=4,
-    requires_v_sub_IS=False,
+    requires_v_sub_IS=None,
     mumps_sphere_margin=1.0e-3,
     pin_v_r=True,
+    scale_atol_by_dt=True,
+    snes_atol_v=None,
+    snes_atol_p=None,
+    snes_atol_dimensionless=1e-6,
+    ksp_block_convergence=False,
+    interface_load="follower",
+    interface_ale=False,
+    interface_ale_quadrature_degree=None,
+    interface_ale_rows=("momentum", "mass"),
+    interface_pressure_traction_jacobian=False,
+    interface_pressure_traction_quadrature_degree=None,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     newton_log_path=None,
@@ -186,8 +236,9 @@ def solve(
     the solid displacement from the kinematic relation and the fluid displacement from the mesh motion
     ``mesh_motion_type``, by default ``harmonic_mesh_motion``. The (v, p) solve is set by ``solver_options``:
     ``DEFAULT_DIRECT_SOLVER_OPTIONS``, MUMPS LU; ``DEFAULT_ITERATIVE_SOLVER_OPTIONS``, FGMRES with a Schur
-    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` with
-    ``requires_v_sub_IS=True``, the same with the velocity block split again into the dofs on solid cells
+    fieldsplit and one GAMG V-cycle on the velocity block; or ``MUMPS_ON_SOLID`` (the default) with
+    ``requires_v_sub_IS=True`` (the default with it: ``requires_v_sub_IS=None`` sets the inner split when the
+    options configure it), the same with the velocity block split again into the dofs on solid cells
     within ``mumps_sphere_margin`` (in metres) of the elastic wall (the FSI sphere of the mesh, or the wall
     outside the rigid slabs at the openings on a mesh from retag_rigid_ends.py), by MUMPS LU, and
     the dofs on the other solid cells and the fluid dofs, each by block Jacobi with ILU(0). With the
@@ -304,6 +355,77 @@ def solve(
     about a Jacobian assembly on the wall in every residual. The iterates differ from those with the
     lifting only in the first Newton step of a time step, and agree to the Newton tolerance.
 
+    The momentum equation of the residual is multiplied by dt, as in ``FSIForms.build_residual``, and the mass
+    equation is not. With ``scale_atol_by_dt=True``, the default, the absolute tolerances ``snes_atol`` and
+    ``ksp_atol`` of ``solver_options`` are multiplied by dt (``scale_absolute_tolerances``): they are given for
+    the momentum residual without the factor, as they were before the factor came in, at any dt, while the mass
+    residual is held dt times more tightly than before. The option sets of this module have snes_atol 1e-6 and
+    ksp_atol 1e-7 (``ABSOLUTE_TOLERANCES``, where the measurements are). ``scale_atol_by_dt=False`` takes them as
+    they are.
+
+    The interface pressure (``p_in_max`` or the Fourier pressure, ramped) is a follower load by default,
+    ``interface_load="follower"``: on the deformed area, p cof(F) N dA with F = I + grad u_s (Nanson), as a fluid
+    pressure acts, theta-weighted as the pressure term of the fluid is:
+    theta p^{n+1} cof(F^{n+1}) N + (1 - theta) p^n cof(F^n) N. With u_s condensed in v, the Jacobian holds its
+    derivative exactly. ``interface_load="dead"`` is the force p N dA on the reference area, with the reference
+    normal, as in VaSP's code (measurement caveat 14). From rest to t = 0.3 on 800k (eX3, 2026-12-01) the follower
+    load took 2.48 Newton iterations and 25 Jacobian assemblies per 3000 steps against 2.85 and 67, 14% less time,
+    and gave 35% more dome displacement. Don't switch the load at a state reached under the other one: the large
+    transient that follows made Newton fail with Jacobian reuse.
+
+    With ``snes_atol_v`` and ``snes_atol_p``, given together, Newton stops when the residual's norm on the rows of
+    v (momentum) is at most ``snes_atol_v`` and that on the rows of p (mass) at most ``snes_atol_p``, each on its
+    own (``block_convergence.BlockConvergence``), instead of the norm of the whole residual at most ``snes_atol``;
+    ``snes_rtol`` and ``snes_max_it`` still apply. ``snes_atol_v`` is given as ``snes_atol`` is, for the momentum
+    residual without the factor dt, and multiplied by dt with ``scale_atol_by_dt``; ``snes_atol_p`` is for the mass
+    residual, a volume flux in m^3/s, and is taken as it is. A ``ksp_atol`` above the tighter of the two is lowered
+    to it, since a Krylov solve that starts below ``ksp_atol`` returns no update and Newton would stall.
+
+    ``snes_atol_dimensionless``, 1e-6 by default, gives both as one dimensionless number, times the size of each
+    equation's largest terms (``snes_atol_v`` and ``snes_atol_p``, when given, take its place, and
+    ``snes_atol_dimensionless=None`` without them is PETSc's test of the whole residual with ``snes_atol``): the
+    momentum rows (multiplied by dt) are held to ``snes_atol_dimensionless`` times dt P A, with P the interface
+    pressure scale (``P_mean`` with ``interface_pressure="fourier"``, otherwise ``p_in_max``) and A the area of the
+    FSI interface, and the mass rows to ``snes_atol_dimensionless`` times the flow rate Q (``Q_mean`` with
+    ``inflow="womersley"``, otherwise ``U_in`` times the inlet area), so that both are converged to the same
+    fraction of their size, as the physical scaling of the FSI2 dimensional analysis does (xfsi_solver PR #28). The
+    scales are those at full load, so the ramp is held to the same absolute accuracy. On the 800k rigid-ends mesh at
+    P_mean 11.2 kPa and Q_mean 3.58e-6 m^3/s, momentum 1e-6 times dt is about 1.1e-7 and mass 1e-11 about 2.8e-6 of
+    their scales. The default 1e-6: on the 800k
+    rigid-ends state at full load (t = 0.3, 20 steps, MUMPS_ON_SOLID, 28 workstation ranks) it took 2.80 Newton
+    iterations and 16.3 s per step, with QoI errors of at most 4.9e-3 of their change over the 20 steps (F_y),
+    against 1.95, 11.9 s and 1.2e-2 for the whole-norm test with snes_atol 1e-6 times dt, and 2.75, 12.8 s and
+    9.6e-2 for the residual without the factor dt and snes_atol 1e-7, the setting of the earlier production runs,
+    which held the mass residual to only about 1e-5 of Q.
+
+    With ``ksp_block_convergence=True`` the Krylov solve of each Newton iteration stops
+    by the same blocks too (``block_convergence.BlockKSPConvergence``): when each block of the linear residual is at
+    most ``ksp_rtol`` times that block of the right-hand side, or below the block's Newton tolerance, instead of the
+    norm of the whole residual against ``ksp_rtol`` and ``ksp_atol``. It builds the residual in every iteration, one
+    product with the Jacobian.
+
+    With ``interface_ale=True``, the Jacobian also holds the derivatives of the momentum and mass equations with
+    respect to the interface displacement, through the interface dofs of u_f, by
+    ``xfsi_solver.tools.interface_ale.InterfaceALE``, as in threeDfsi_simplified: theta * dt * C K, with C the
+    derivative of the residual with respect to u_f, assembled on the fluid cells with a dof on the FSI interface,
+    and K the map from v to the interface dofs of u_f. The derivatives through the interior of the fluid mesh are
+    still left out. The Jacobian is then a nest matrix with any ``solver_options``. With
+    ``interface_ale_quadrature_degree``, C is integrated with that degree instead of that of the residual, an
+    approximation of the derivative that is cheaper to assemble. ``interface_ale_rows`` selects the rows that get
+    the terms: ``"momentum"`` (the (v, v) block) and ``"mass"`` (the (p, v) block), by default both. On FSI2 and
+    the 3D benchmark these terms kept Newton's contraction independent of the mean fluid pressure. Here the mean
+    pressure is a load on the solid side of the interface with the normal of the reference configuration, whose
+    derivative J_0 holds exactly, so they act only through the fluid's own pressure and stresses.
+
+    With ``interface_pressure_traction_jacobian=True``, the form the Jacobian is derived from also gets the
+    derivative of the fluid pressure's force on the interface through the interface's motion,
+    dt * theta * (-p) (cof(F(u_interface)) - cof(F(u_f))) N . dv on the fluid side of the interface, with
+    u_interface = u_f_old + dt * (theta * v + (1 - theta) * v_old)
+    (``xfsi_solver.tools.interface_pressure_traction``). It is zero, so the residual and the solution are
+    unchanged, and it is a lighter alternative to ``interface_ale``, whose terms already hold it, so the two do
+    not go together. ``interface_pressure_traction_quadrature_degree`` sets its quadrature degree, which by
+    default is UFL's estimate, capped at ``max_quadrature_degree``.
+
     Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
     (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
     ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
@@ -329,6 +451,20 @@ def solve(
     steady_ramp = cosine_ramp if ramp_shape == "cosine" else linear_ramp
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
+    check_interface_ale_rows(interface_ale_rows)
+    if interface_load not in ("dead", "follower"):
+        raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
+    if (snes_atol_v is None) != (snes_atol_p is None):
+        raise ValueError("snes_atol_v and snes_atol_p go together: give both, or neither for PETSc's test")
+    if ksp_block_convergence and snes_atol_v is None and snes_atol_dimensionless is None:
+        raise ValueError(
+            "ksp_block_convergence needs block tolerances: snes_atol_v and snes_atol_p, or snes_atol_dimensionless"
+        )
+    if snes_atol_dimensionless is not None and not (0 < snes_atol_dimensionless < np.inf):
+        raise ValueError(f"snes_atol_dimensionless must be positive and finite, not {snes_atol_dimensionless!r}")
+    check_interface_pressure_traction_jacobian(
+        interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
+    )
     if max_quadrature_degree is None:
         raise ValueError(
             "the 3d solver needs a quadrature cap, so max_quadrature_degree cannot be None: the degrees that "
@@ -348,7 +484,14 @@ def solve(
     mooney_rivlin_3 = solid_material_coefficients(solid_material, mooney_rivlin_3, mu_s, lambda_s_val)
 
     if solver_options is None:
-        solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
+        solver_options = MUMPS_ON_SOLID
+    if requires_v_sub_IS is None:
+        # The inner split of the velocity block: set by MUMPS_ON_SOLID's options for the split of v_0
+        requires_v_sub_IS = any(key.startswith("fieldsplit_v_0_fieldsplit_") for key in solver_options)
+    # The option set as given, which the summary at the end names
+    given_solver_options = solver_options
+    if scale_atol_by_dt:
+        solver_options = scale_absolute_tolerances(solver_options, dt_val)
     if mesh_motion_type is None:
         mesh_motion_type = harmonic_mesh_motion
 
@@ -462,7 +605,8 @@ def solve(
     outer_entities = dolfinx.fem.compute_integration_domains(
         dolfinx.fem.IntegralType.exterior_facet, mesh.topology, facet_tags.find(FacetTag.OUTER_FREE)
     )
-    # The outlets, for the backflow stabilisation, join that measure for the same reason
+    # The outlets, for the backflow stabilisation, join that measure for the same reason, and so does the fluid
+    # side of the interface, for the interface pressure traction terms, which are added to the momentum row.
     new_tag_outlets = 104
     outlet_entities = dolfinx.fem.compute_integration_domains(
         dolfinx.fem.IntegralType.exterior_facet,
@@ -476,12 +620,14 @@ def solve(
             (new_tag_solid, solid_entities.flatten()),
             (new_tag_outer, outer_entities.flatten()),
             (new_tag_outlets, outlet_entities.flatten()),
+            (new_tag_fluid, fluid_entities.flatten()),
         ],
     )
     ds_fsi_fluid = new_measure_fluid(new_tag_fluid)
     ds_fsi_solid = new_measure_solid(new_tag_solid)
     ds_outer_free = new_measure_solid(new_tag_outer)
     ds_outlets = new_measure_solid(new_tag_outlets)
+    ds_fsi_fluid_momentum = new_measure_solid(new_tag_fluid)
 
     gdim = mesh.geometry.dim
 
@@ -721,6 +867,11 @@ def solve(
             f"Steady interface pressure {p_in_max:.6g} Pa, the cycle mean of that of P_mean = {P_mean} Pa and "
             f"{pressure_coefficients_path}"
         )
+    load_description = {
+        "dead": "dead, p N dA on the reference area with the reference normal (VaSP)",
+        "follower": "follower, p cof(F) N dA on the deformed area",
+    }
+    PETSc.Sys.Print(f"Interface load on the solid: {load_description[interface_load]}")
 
     def interface_pressure_at(time: float) -> tuple[float, float]:
         """The interface pressure and its ramp factor at the time ``time``."""
@@ -798,27 +949,28 @@ def solve(
         solid_material=solid_material,
         mooney_rivlin_3=mooney_rivlin_3_constants,
     )
-    # The residual of FSIForms.build_residual without its factor dt on the momentum equation: the residual of
-    # aneurismFSI.py before upstream's forms module, so that snes_atol, ksp_atol and the Newton log keep their
-    # meaning and the QoIs of earlier runs stay comparable. With the factor, the default snes_atol of 1e-7 would
-    # hold the momentum residual to 1e-7 / dt, 1e-3 at dt = 1e-4; how far that moves the QoIs was measured only
-    # on FSI2 (2D). Every term added below is a momentum term, on the same scale. As in build_residual, the mesh
+    # The residual of FSIForms.build_residual: the momentum equation is multiplied by dt, the mass equation is
+    # not. Every term added below is a momentum term, so it gets the factor dt too. As in build_residual, the mesh
     # transport term (in A_T) and the geometric factor of the pressure term are theta-weighted between the new and
-    # old time levels, which makes the scheme second order in time on the moving mesh.
+    # old time levels, which makes the scheme second order in time on the moving mesh. The absolute tolerances of
+    # the Newton and the linear solver are multiplied by dt to match (solver_tolerances).
+    residual = forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
     u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
-    residual = forms.A_T(v, v_old, u_f, u_f_old)
-    residual += forms.A_I(v, u_f)
-    residual += forms.A_P(p, u_f, u_f_old)
-    residual += theta * forms.A_E_fluid(v, u_f)
-    residual += (1.0 - theta) * forms.A_E_fluid(v_old, u_f_old)
-    residual += theta * forms.A_E_solid(u_s_condensed)
-    residual += (1.0 - theta) * forms.A_E_solid(u_s_old)
 
     # Pressure load driving solid, theta-weighted between the new and old time levels as the other terms are.
     # With the load of the new time level only, the scheme is first order in time while the load changes, in
     # the ramp and in pulsatile runs.
-    p_load = theta * p_in + (1.0 - theta) * p_in_old
-    residual += p_load * ufl.inner(ufl.FacetNormal(mesh), dv) * ds_fsi_solid
+    # On the reference normal (a dead load, as VaSP's code), or on the deformed area, by Nanson's formula.
+    N = ufl.FacetNormal(mesh)
+    if interface_load == "dead":
+        p_load = theta * p_in + (1.0 - theta) * p_in_old
+        residual += dt * p_load * ufl.inner(N, dv) * ds_fsi_solid
+    else:
+        identity = ufl.Identity(mesh.geometry.dim)
+        cof_new = ufl.cofac(identity + ufl.grad(u_s_condensed))
+        cof_old = ufl.cofac(identity + ufl.grad(u_s_old))
+        load = theta * p_in * cof_new * N + (1.0 - theta) * p_in_old * cof_old * N
+        residual += dt * ufl.inner(load, dv) * ds_fsi_solid
 
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
@@ -826,8 +978,8 @@ def solve(
         # displacement unknown.
         k_s = dolfinx.fem.Constant(mesh, float(robin_k_s))
         c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
-        residual += theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
-        residual += (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
+        residual += dt * theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
+        residual += dt * (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
 
     if backflow_beta != 0.0:
         # Backflow stabilisation on the outlets: -beta rho_f / 2 (v . n)_- v, with (v . n)_- = min(v . n, 0),
@@ -839,16 +991,62 @@ def solve(
             w_n = ufl.dot(w, n_out)
             return -0.5 * beta * rho_f * 0.5 * (w_n - abs(w_n)) * ufl.inner(w, dv) * ds_outlets
 
-        residual += theta * backflow(v) + (1.0 - theta) * backflow(v_old)
+        residual += dt * (theta * backflow(v) + (1.0 - theta) * backflow(v_old))
 
     residual_blocks = ufl.extract_blocks(residual)
-    # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
-    residual_blocks = [cap_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
+    # Set the quadrature degree before taking derivatives, so that the Jacobian blocks (and the interface ALE
+    # terms) are integrated with the quadrature of the residual, and so are its exact derivatives.
+    residual_blocks = [fix_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
 
-    jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
+    # The interface pressure traction terms change only the Jacobian, so they are not in the residual.
+    traction = None
+    if interface_pressure_traction_jacobian:
+        traction = interface_pressure_traction_form(
+            dv,
+            dt,
+            theta,
+            v,
+            v_old,
+            p,
+            u_f,
+            u_f_old,
+            ds_fsi_fluid_momentum,
+            interface_pressure_traction_quadrature_degree,
+        )
+    jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree)
+
+    # The absolute tolerance of each block of the residual for BlockConvergence, or None for PETSc's test of the
+    # whole residual: given (snes_atol_v, snes_atol_p), or snes_atol_dimensionless times the size of each equation's
+    # largest terms, the pressure load on the FSI interface for the momentum rows (times dt, as they are) and the
+    # flow rate for the mass rows.
+    block_atol = None
+    block_scales = None
+    if snes_atol_v is not None:
+        block_atol = {"v": snes_atol_v * (dt_val if scale_atol_by_dt else 1.0), "p": snes_atol_p}
+    elif snes_atol_dimensionless is not None:
+        fsi_area = comm.allreduce(dolfinx.fem.assemble_scalar(dolfinx.fem.form(1.0 * ds_fsi_solid)), op=MPI.SUM)
+        pressure_scale = P_mean if interface_pressure == "fourier" else p_in_max
+        flow_scale = Q_mean if inflow == "womersley" else U_in * inlet_area
+        block_scales = {"v": dt_val * pressure_scale * fsi_area, "p": flow_scale}
+        block_atol = {name: snes_atol_dimensionless * scale for name, scale in block_scales.items()}
+        PETSc.Sys.Print(
+            f"Newton tolerances: {snes_atol_dimensionless:g} times the momentum scale dt P A = {dt_val:g} s x "
+            f"{pressure_scale:g} Pa x {fsi_area:.4e} m^2 = {block_scales['v']:.4e} N s and the mass scale Q = "
+            f"{flow_scale:.4e} m^3/s: atol v {block_atol['v']:.3e}, p {block_atol['p']:.3e}"
+        )
+    if block_atol is not None and "ksp_atol" in solver_options:
+        # A Krylov solve stops at once when the residual is below ksp_atol already, so Newton would repeat its
+        # iterate until snes_max_it once the whole residual is below ksp_atol but a block still above its tolerance
+        # (seen with snes_atol_p = 1e-12 against ksp_atol 1e-11 on 800k). With ksp_atol at most the tighter block
+        # tolerance, the whole residual is above ksp_atol while Newton iterates, so every solve gives an update; a
+        # tenth of it made FGMRES 25% longer for the same iterates.
+        tightest = min(block_atol.values())
+        if solver_options["ksp_atol"] > tightest:
+            solver_options = solver_options | {"ksp_atol": tightest}
 
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
-    # matrix holds as separate matrices. MUMPS also works on nest matrices.
+    # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS also
+    # works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
@@ -857,11 +1055,29 @@ def solve(
         bcs=bcs,
         petsc_options_prefix="solver_",
         entity_maps=entity_maps,
-        kind="nest" if use_fieldsplit else None,
+        kind="nest" if use_fieldsplit or interface_ale else None,
         petsc_options=solver_options
         if snes_converged_reason_on
         else {key: value for key, value in solver_options.items() if key != "snes_converged_reason"},
     )
+
+    if interface_ale:
+        # theta * dt * C K in the (v, v) and (p, v) blocks, added after each assembly of the Jacobian
+        interface_ale_terms = InterfaceALE(
+            residual_blocks,
+            u_f,
+            V,
+            cell_tags,
+            facet_tags,
+            CellTag.FLUID,
+            FacetTag.FSI,
+            entity_maps,
+            bcs,
+            theta_val,
+            dt_val,
+            quadrature_degree=interface_ale_quadrature_degree,
+            rows=interface_ale_rows,
+        )
 
     opts = PETSc.Options()
     opts["options_left"] = None
@@ -928,7 +1144,7 @@ def solve(
 
     # The linear solve for the end-of-run summary, built here so that options without the keys it
     # reads fail before the time loop, not after it
-    options = solver_options
+    options = given_solver_options
     if options in (DEFAULT_ITERATIVE_SOLVER_OPTIONS, MUMPS_ON_SOLID):
 
         def smoothing_description(prefix):
@@ -984,7 +1200,8 @@ def solve(
                     f" (strong threshold {options['fieldsplit_p_1_pc_hypre_boomeramg_strong_threshold']})"
                 )
         linear_solve_description = (
-            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}, atol {options['ksp_atol']:g}) on the nest "
+            f"{options['ksp_type'].upper()} (rtol {options['ksp_rtol']:g}, atol {solver_options['ksp_atol']:g}) "
+            "on the nest "
             f"Jacobian, preconditioned by the\n    {options['pc_fieldsplit_schur_fact_type']} Schur factor, "
             f"{v_pc_description}, for A^{{-1}},\n"
             f"    one V-cycle of {p_pc_description} on -B diag(A)^{{-1}} G "
@@ -1000,6 +1217,17 @@ def solve(
 
     solver = problem.solver
     J_mat, P_mat, (fem_jacobian, jac_args, jac_kargs) = solver.getJacobian()
+
+    block_convergence = None
+    if block_atol is not None:
+        block_convergence = BlockConvergence(field_blocks(problem, ["v", "p"]), block_atol, comm)
+        solver.setConvergenceTest(block_convergence)
+    ksp_block_test = None
+    if ksp_block_convergence:
+        if solver_options.get("ksp_type") == "preonly":
+            raise ValueError("ksp_block_convergence needs a Krylov solver, not ksp_type preonly")
+        ksp_block_test = BlockKSPConvergence(field_blocks(problem, ["v", "p"]), block_atol, comm)
+        solver.getKSP().setConvergenceTest(ksp_block_test)
 
     # PETSc log stages, so that -log_view gives the time of each PETSc event, and its max/min over the ranks,
     # separately for each part of a time step. A VecScatterEnd or VecNorm with a large max/min in a stage is
@@ -1057,6 +1285,8 @@ def solve(
             return
         with log_stage(stages["Jacobian"]):
             fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
+            if interface_ale:
+                interface_ale_terms.add(J)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
@@ -1205,6 +1435,17 @@ def solve(
             "robin_c_s": robin_c_s,
             "backflow_beta": backflow_beta,
             "pin_v_r": pin_v_r,
+            "scale_atol_by_dt": scale_atol_by_dt,
+            "snes_atol_v": snes_atol_v,
+            "snes_atol_p": snes_atol_p,
+            "snes_atol_dimensionless": snes_atol_dimensionless,
+            "ksp_block_convergence": ksp_block_convergence,
+            "interface_load": interface_load,
+            "interface_ale": interface_ale,
+            "interface_ale_quadrature_degree": interface_ale_quadrature_degree,
+            "interface_ale_rows": list(interface_ale_rows),
+            "interface_pressure_traction_jacobian": interface_pressure_traction_jacobian,
+            "interface_pressure_traction_quadrature_degree": interface_pressure_traction_quadrature_degree,
             "U_in": U_in,
             "t_ramp_u": t_ramp_u,
             "p_in_max": p_in_max,
@@ -1434,6 +1675,32 @@ def solve(
         dirichlet_description = "skipped, since every Newton iterate holds the values exactly"
     else:
         dirichlet_description = "in every residual evaluation (dolfinx's assemble_residual)"
+    tolerance_description = (
+        f"atol {solver_options['snes_atol']:g}, rtol {solver_options['snes_rtol']:g}, on the residual with the "
+        "momentum equation multiplied by dt"
+    )
+    if scale_atol_by_dt:
+        tolerance_description += f" (atol {given_solver_options['snes_atol']:g} times dt)"
+    if block_convergence is not None:
+        tolerance_description = (
+            f"{block_convergence.description()}, rtol {solver_options['snes_rtol']:g}, on the residual with the "
+            "momentum equation multiplied by dt"
+        )
+        if block_scales is not None:
+            tolerance_description += (
+                f" ({snes_atol_dimensionless:g} times the scales dt P A = {block_scales['v']:.4e} N s and "
+                f"Q = {block_scales['p']:.4e} m^3/s)"
+            )
+        elif scale_atol_by_dt:
+            tolerance_description += f" (v: {snes_atol_v:g} times dt)"
+    if ksp_block_test is not None:
+        tolerance_description += (
+            f"\n  Krylov stopping test: {ksp_block_test.description()}, ksp_rtol {solver_options['ksp_rtol']:g}"
+        )
+    ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
+    traction_description = interface_pressure_traction_description(
+        interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
+    )
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -1448,13 +1715,17 @@ def solve(
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
+            f"  Interface ALE: {ale_description}\n"
+            f"  Interface pressure traction Jacobian: {traction_description}\n"
             f"  Solid material: {solid_description}\n"
+            f"  Interface pressure: a {interface_load} load\n"
             f"  Outlets: {outlet_description}\n"
             f"  Rigid wall: {rigid_wall_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
+            f"  Newton tolerances: {tolerance_description}\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Mesh motion quadrature degree: {quadrature_description(mesh_motion_max_quadrature_degree)}\n"
@@ -1522,10 +1793,9 @@ def main():
     max_quadrature_degree = 6  # Default 8.
     mesh_motion_max_quadrature_degree = 6  # Default 8.
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
-    # solver_options = MUMPS_ON_SOLID
-    # requires_v_sub_IS = True
-    solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
-    requires_v_sub_IS = False
+    # solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
+    solver_options = MUMPS_ON_SOLID
+    requires_v_sub_IS = None  # True for MUMPS_ON_SOLID
     solve(
         mesh_path=mesh_path,
         T=T,

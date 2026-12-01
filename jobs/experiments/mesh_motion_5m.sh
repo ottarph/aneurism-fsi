@@ -1,6 +1,10 @@
 #!/bin/bash
 # The cost of the mesh motion on the 5M mesh: MUMPS LU (the default of aneurismFSI.solve) against CG with GAMG,
-# in two chained jobs of about half an hour each on one defq node, before the large run (jobs/aneurism_submit.sh).
+# in two chained jobs of about half an hour each on one whole node, before the large run (jobs/aneurism_submit.sh).
+# By default the node is xeonmaxq's n022 with all its 112 cores (56 per socket), since defq's four nodes were taken by
+# long jobs on 2026-12-01; PARTITION=defq NTASKS=64 NTASKS_PER_SOCKET=32 runs it as the 5M smoke run and the cost
+# estimates (all defq, 64 ranks). Both jobs take the same node type and ranks, so that the bench has the partition of
+# the FSI run. At 800k, xeonmaxq with 56 ranks was about 1.5 times as fast as defq with 64.
 #
 #   bash jobs/experiments/mesh_motion_5m.sh            # print the sbatch commands only
 #   SUBMIT=1 bash jobs/experiments/mesh_motion_5m.sh   # submit both
@@ -26,7 +30,7 @@
 # Variables: MESH (default the optimized and retagged 5M mesh of the subdivided surface, new_meshes/
 # aneurysm_5M_opt_ends_tagged.xdmf, with its .h5 and _tags.json), MESH_INFO (its _info.json from
 # vasp-generate-mesh, for the generator's flow), RUN_NAME (default mmotion_5M), STEPS, RTOLS (default 1e-3,1e-5),
-# VARIANTS (default cg_gamg_block,cg_gamg), SUBMIT, REPO, RUNS. Run it on an eX3 login node, in the checkout, with
+# VARIANTS (default cg_gamg_block,cg_gamg), PARTITION, NTASKS, NTASKS_PER_SOCKET, SUBMIT, REPO, RUNS. Run it on an eX3 login node, in the checkout, with
 # the mesh files copied there and the solver at the pinned commit (jobs/fsi/aneurismFSI.sh checks it).
 set -euo pipefail
 
@@ -38,6 +42,9 @@ RUN_NAME=${RUN_NAME:-mmotion_5M}
 STEPS=${STEPS:-20}
 RTOLS=${RTOLS:-1e-3,1e-5}
 VARIANTS=${VARIANTS:-cg_gamg_block,cg_gamg}
+PARTITION=${PARTITION:-xeonmaxq}
+NTASKS=${NTASKS:-112}
+NTASKS_PER_SOCKET=${NTASKS_PER_SOCKET:-56}
 SUBMIT=${SUBMIT:-0}
 
 if ((STEPS < 2 || STEPS % 2)); then
@@ -61,7 +68,7 @@ fi
 
 DT=1e-4
 T=$(LC_ALL=C awk -v n="$STEPS" -v dt="$DT" 'BEGIN { printf "%.10g", n * dt }')
-NODE=(-p defq -N 1 --exclusive --ntasks=64 --ntasks-per-socket=32 -t 0-01:00:00)
+NODE=(-p "$PARTITION" -N 1 --exclusive --ntasks="$NTASKS" --ntasks-per-socket="$NTASKS_PER_SOCKET" -t 0-01:00:00)
 
 # Submit a job and print its id; in a dry run, print the command and a placeholder id
 submit() {  # label, dependency or "", script, VAR=value ..., --, sbatch arguments ...
@@ -89,7 +96,7 @@ submit() {  # label, dependency or "", script, VAR=value ..., --, sbatch argumen
     echo "$id"
 }
 
-echo "=== $RUN_NAME: $STEPS steps of $DT on $MESH, then the mesh-motion bench on its snapshots" >&2
+echo "=== $RUN_NAME: $STEPS steps of $DT on $MESH, then the mesh-motion bench on its snapshots; $PARTITION, $NTASKS ranks" >&2
 fsi=$(submit fsi "" jobs/fsi/aneurismFSI.sh \
     REPO="$REPO" RUNS="$RUNS" MESH="$MESH" RUN_NAME="$RUN_NAME" \
     BCS=vasp THETA_SHIFT=None MESH_INFO="$MESH_INFO" VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc \

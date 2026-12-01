@@ -148,8 +148,12 @@ def transfer(coarse, coarse_export, fine, fine_export, max_outside=None):
     out = np.count_nonzero(distance > 0)
     print(
         f"Solid: {len(solid_f)} fine vertices, {out} outside the coarse solid, at most {distance.max() * 1e6:.2f} µm "
-        f"(mean of those {distance[distance > 0].mean() * 1e6 if out else 0:.2f} µm)"
+        f"(mean of those {distance[distance > 0].mean() * 1e6 if out else 0:.2f} µm; 99th percentile "
+        f"{np.percentile(distance[distance > 0], 99) * 1e6 if out else 0:.2f} µm)"
     )
+    if out:
+        far = np.argsort(distance)[::-1][:5]
+        print("  farthest at " + ", ".join(f"{np.round(x_f[solid_f[k]], 6)} ({distance[k] * 1e6:.1f} µm)" for k in far))
     if max_outside is not None and distance.max() > max_outside:
         raise ValueError(
             f"A fine solid vertex is {distance.max():.3e} outside the coarse solid, more than {max_outside}"

@@ -860,6 +860,11 @@ def solve(
             f"Steady interface pressure {p_in_max:.6g} Pa, the cycle mean of that of P_mean = {P_mean} Pa and "
             f"{pressure_coefficients_path}"
         )
+    load_description = {
+        "dead": "dead, p N dA on the reference area with the reference normal (VaSP)",
+        "follower": "follower, p cof(F) N dA on the deformed area",
+    }
+    PETSc.Sys.Print(f"Interface load on the solid: {load_description[interface_load]}")
 
     def interface_pressure_at(time: float) -> tuple[float, float]:
         """The interface pressure and its ramp factor at the time ``time``."""

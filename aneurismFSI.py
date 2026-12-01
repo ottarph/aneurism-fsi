@@ -223,6 +223,9 @@ def solve(
     log_steady_state=False,
     steady_state_window=10,
     snes_converged_reason_on=True,
+    solid_block_callback=None,
+    solid_block_only=False,
+    mesh_reader=None,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -347,6 +350,14 @@ def solve(
     volume, so it needs ``skip_dirichlet_lifting=True``: lifting by it would take the Jacobian kernels on
     every cell of the rigid wall in every residual. ``pin_v_r=False`` leaves those dofs free, as before
     the option existed.
+
+    With the velocity sub-split enabled, ``solid_block_callback`` can inspect the first assembled velocity
+    Jacobian, velocity residual, solid index set, owned solid node coordinates, and solid Dirichlet mask before
+    PETSc sets up the preconditioner. The callback runs collectively on the mesh communicator.
+    With ``solid_block_only=True``, assemble the velocity residual and diagonal velocity Jacobian block only.
+    This requires the callback to end capture by raising an exception, and uses the velocity sub-split
+    without interface ALE.
+    An optional ``mesh_reader`` reads a custom mesh partition from the open DOLFINx XDMFFile.
 
     With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
     Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
@@ -491,7 +502,10 @@ def solve(
     # load mesh and meshtags
 
     with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
-        mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        if mesh_reader is None:
+            mesh = infile.read_mesh(name="mesh", ghost_mode=dolfinx.mesh.GhostMode.shared_facet)
+        else:
+            mesh = mesh_reader(infile)
         cell_tags = infile.read_meshtags(mesh, name="cell_tags")
         mesh.topology.create_connectivity(mesh.topology.dim - 1, mesh.topology.dim)
         facet_tags = infile.read_meshtags(mesh, name="facet_tags")
@@ -1036,6 +1050,13 @@ def solve(
     # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS also
     # works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
+    capture_solid = solid_block_callback is not None
+    if solid_block_only and (
+        not capture_solid or not use_fieldsplit or not requires_v_sub_IS or interface_ale or not skip_dirichlet_lifting
+    ):
+        raise ValueError(
+            "solid_block_only requires a solid-block callback, the velocity sub-split and no lifting or interface ALE"
+        )
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
         (v, p),
@@ -1110,9 +1131,27 @@ def solve(
             for name in ("s", "r", "f")
         )
         if requires_v_sub_IS:
+            solid_pc_type = solver_options.get("fieldsplit_v_0_fieldsplit_s_pc_type")
+            if solid_pc_type in {"asm", "gamg", "hpddm"} or capture_solid:
+                is_v_s.setBlockSize(bs)
+            if solid_pc_type == "gamg" or capture_solid:
+                solid_coordinates = node_coordinates[solid_split == "s"]
+            if solid_pc_type == "gamg":
+                coordinate_vec = PETSc.Vec().createWithArray(solid_coordinates.ravel(), bsize=bs, comm=comm)
+                modes = PETSc.NullSpace().createRigidBody(coordinate_vec)
+                is_v_s.compose("nearnullspace", modes)
+                modes.destroy()
+                coordinate_vec.destroy()
+            if capture_solid:
+                dirichlet = np.zeros(num_owned_nodes * bs, dtype=bool)
+                for bc in bcs:
+                    dofs, owned_end = bc.dof_indices()
+                    dirichlet[dofs[:owned_end]] = True
+                solid_dirichlet = dirichlet[split_of_dof == "s"]
             PETSc.Sys.Print(
                 f"Velocity split: {is_v_s.getSize()} solid dofs within {mumps_sphere_margin * 1e3:g} mm of the "
-                f"{elastic_name} (MUMPS), {is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
+                f"{elastic_name} ({solid_pc_type or 'default PC'}), "
+                f"{is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
             )
         # With GAMG on v_f (DEFAULT_V_OPTIONS), GAMG aggregates per node, with the translations as
         # near-nullspace.
@@ -1247,7 +1286,27 @@ def solve(
 
     def staged_residual(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
         with log_stage(stages["Residual"]):
-            assemble_residual(snes, x, b)
+            if not solid_block_only:
+                assemble_residual(snes, x, b)
+                return
+
+            # The initial guess already holds the Dirichlet values. Assemble the velocity residual
+            # directly to avoid packing the Jacobian coefficients for empty lifting.
+            for component in x.getNestSubVecs():
+                component.ghostUpdate(PETSc.InsertMode.INSERT, PETSc.ScatterMode.FORWARD)
+            dolfinx.fem.petsc.assign(x, (v, p))
+            velocity_residual = b.getNestSubVecs()[0]
+            with velocity_residual.localForm() as local_residual:
+                local_residual.set(0)
+            dolfinx.fem.petsc.assemble_vector(velocity_residual, problem.F[0])
+            velocity_residual.ghostUpdate(PETSc.InsertMode.ADD, PETSc.ScatterMode.REVERSE)
+            dolfinx.fem.petsc.set_bc(velocity_residual, bcs, x0=x.getNestSubVecs()[0], alpha=-1.0)
+            velocity_matrix = problem.A.getNestSubMatrix(0, 0)
+            PETSc.Sys.Print("Assembling the diagonal velocity Jacobian block")
+            dolfinx.fem.petsc.assemble_matrix(velocity_matrix, problem.J[0][0], bcs=bcs)
+            velocity_matrix.assemble()
+            solid_block_callback(velocity_matrix, velocity_residual, is_v_s, solid_coordinates, solid_dirichlet)
+            raise RuntimeError("solid_block_callback returned without terminating capture")
 
     solver.setFunction(staged_residual, residual_vec)
 
@@ -1279,6 +1338,11 @@ def solve(
         jacobian_state["num_assemblies"] += 1
 
         if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
+            if solid_block_callback is not None:
+                velocity_residual = residual_vec.getNestSubVecs()[0]
+                solid_block_callback(
+                    J.getNestSubMatrix(0, 0), velocity_residual, is_v_s, solid_coordinates, solid_dirichlet
+                )
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
             # Once, in the time step solve stage, where the PCSetUp of later Jacobians runs too.

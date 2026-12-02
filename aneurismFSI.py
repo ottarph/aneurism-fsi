@@ -53,7 +53,7 @@ from aneurysm_qoi import (
     append_row,
 )
 from block_convergence import BlockConvergence, BlockKSPConvergence
-from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
+from boundary_tags import CellTag, FacetTag, check_facet_tags, opening_region, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
 
@@ -169,6 +169,8 @@ def solve(
     mooney_rivlin_3=None,
     robin_k_s=0.0,
     robin_c_s=0.0,
+    end_robin_k_s=0.0,
+    end_robin_diameters=1.0,
     backflow_beta=0.0,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
@@ -318,6 +320,9 @@ def solve(
       -(k_s u_s + c_s v) of an elastic and viscous support (Moireau et al., Biomech. Model. Mechanobiol. 11,
       2012), in Pa/m and Pa s/m, with the theta weighting of the solid stress, as in turtleFSI's
       ``solid.py``. ``predeform.py`` has k_s = 1e5 and c_s = 10; the default, 0 and 0, is traction free.
+    - ``end_robin_k_s`` and ``end_robin_diameters``: added outer-wall stiffness (Pa/m) at each opening
+      tapering linearly with inward distance in the reference mesh. Use a mesh tagged with
+      ``--plane-ends`` and set ``pin_v_r=False``.
     - ``backflow_beta``: backflow stabilisation on the outlets (Bazilevs et al., Comput. Methods Appl. Mech.
       Engrg. 198, 2009; Esmaily Moghadam et al., Comput. Mech. 48, 2011), the traction
       beta rho_f / 2 (v . n)_- v with (v . n)_- = min(v . n, 0) and n the outward normal, theta-weighted as the
@@ -452,6 +457,8 @@ def solve(
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
+    if not (0.0 <= end_robin_k_s < np.inf and 0.0 < end_robin_diameters < np.inf):
+        raise ValueError("The end Robin stiffness must be nonnegative and its length positive and finite")
     if interface_load not in ("dead", "follower"):
         raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
     if (snes_atol_v is None) != (snes_atol_p is None):
@@ -519,18 +526,27 @@ def solve(
     unique_facet_tags_local = np.unique(owned_facet_tag_values)
     unique_facet_tags_gathered = comm.allgather(unique_facet_tags_local)
     unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
-    # Every mesh has the tags of REQUIRED_FACET_TAGS, and any number of traction-free outlets
-    outlet_tags = check_facet_tags(unique_facet_tags_global)
-
-    # The FSI sphere that make_tagged_mesh.py tagged the mesh with, or the rigid slabs at the openings of
-    # retag_rigid_ends.py, and the dome of the displacement QoIs
     tag_info = read_tag_info(mesh_path)
+    plane_ends = tag_info.plane_ends
+    outlet_tags = check_facet_tags(unique_facet_tags_global, plane_ends=plane_ends)
     rigid_region = tag_info.opening_region()
-    elastic_name = "sphere" if rigid_region is None else "elastic wall"
+    if plane_ends:
+        if rigid_region is not None or pin_v_r:
+            raise ValueError("A plane-ends mesh needs pin_v_r=False and no rigid slabs")
+        # The elastic-solid and fluid blocks cover all velocity DOFs in this case.
+        solver_options = {
+            key: value for key, value in solver_options.items() if not key.startswith("fieldsplit_v_0_fieldsplit_r_")
+        }
+    if end_robin_k_s and not plane_ends:
+        raise ValueError("The tapered end Robin support needs a mesh tagged with --plane-ends")
+    end_region = opening_region(mesh, facet_tags, end_robin_diameters) if end_robin_k_s else None
+    elastic_name = "elastic wall" if plane_ends or rigid_region else "sphere"
 
     def near_elastic_wall(coordinates: np.ndarray) -> np.ndarray:
         """Whether each point is within mumps_sphere_margin of the elastic wall: inside the FSI sphere grown by
         the margin, or outside the rigid slabs at the openings shrunk by it."""
+        if plane_ends:
+            return np.ones(len(coordinates), dtype=bool)
         if rigid_region is None:
             distance = np.linalg.norm(coordinates - np.asarray(tag_info.fsi_center), axis=1)
             return distance <= tag_info.fsi_radius + mumps_sphere_margin
@@ -541,6 +557,8 @@ def solve(
             f"Mesh {mesh_path}: outlets {outlet_tags}, FSI sphere centre {tag_info.fsi_center}, "
             f"radius {tag_info.fsi_radius}"
         )
+        if plane_ends:
+            print("Wall clamped at the solid end rings; full lumen interface moves")
         if rigid_region is not None:
             slabs = ", ".join(
                 f"{o.tag}: {rigid_region.slab_diameters(o) * o.diameter * 1e3:.2f} mm" for o in rigid_region.openings
@@ -972,12 +990,28 @@ def solve(
         load = theta * p_in * cof_new * N + (1.0 - theta) * p_in_old * cof_old * N
         residual += dt * ufl.inner(load, dv) * ds_fsi_solid
 
-    if robin_k_s != 0.0 or robin_c_s != 0.0:
+    if robin_k_s != 0.0 or robin_c_s != 0.0 or end_region is not None:
         # VaSP's predeform.py: the support -(k_s u_s + c_s v) on the free outer surface of the wall, weighted
         # by theta as the solid stress is, with u_s condensed in v, as turtleFSI's solid.py writes it with the
         # displacement unknown.
         k_s = dolfinx.fem.Constant(mesh, float(robin_k_s))
         c_s = dolfinx.fem.Constant(mesh, float(robin_c_s))
+        if end_region is not None:
+            x = ufl.SpatialCoordinate(mesh)
+            weight = 0.0
+            for opening in end_region.openings:
+                offset = x - ufl.as_vector(opening.centroid)
+                normal = ufl.as_vector(opening.normal)
+                s = ufl.dot(offset, normal)
+                radial = offset - s * normal
+                length = end_robin_diameters * opening.diameter
+                axial_weight = ufl.min_value(1.0, ufl.max_value(0.0, 1.0 - s / length))
+                in_branch = ufl.And(
+                    ufl.ge(s, -end_region.behind * opening.diameter),
+                    ufl.le(ufl.dot(radial, radial), (end_region.lateral * opening.diameter) ** 2),
+                )
+                weight = ufl.max_value(weight, ufl.conditional(in_branch, axial_weight, 0.0))
+            k_s = k_s + end_robin_k_s * weight
         residual += dt * theta * ufl.inner(k_s * u_s_condensed + c_s * v, dv) * ds_outer_free
         residual += dt * (1.0 - theta) * ufl.inner(k_s * u_s_old + c_s * v_old, dv) * ds_outer_free
 
@@ -1298,7 +1332,11 @@ def solve(
             ksp.setOperators(J, P)
             ksp.getPC().setUp()
             ksp_v, _ = ksp.getPC().getFieldSplitSubKSP()
-            ksp_v.getPC().setFieldSplitIS(("s", is_v_s), ("r", is_v_r), ("f", is_v_f))
+            velocity_splits = [("s", is_v_s)]
+            if not plane_ends:
+                velocity_splits.append(("r", is_v_r))
+            velocity_splits.append(("f", is_v_f))
+            ksp_v.getPC().setFieldSplitIS(*velocity_splits)
             jacobian_state["inner_split_set"] = True
 
     solver.setJacobian(wrapped_jacobian, J_mat, P_mat)
@@ -1433,6 +1471,8 @@ def solve(
             "mooney_rivlin_3": mooney_rivlin_3,
             "robin_k_s": robin_k_s,
             "robin_c_s": robin_c_s,
+            "end_robin_k_s": end_robin_k_s,
+            "end_robin_diameters": end_robin_diameters,
             "backflow_beta": backflow_beta,
             "pin_v_r": pin_v_r,
             "scale_atol_by_dt": scale_atol_by_dt,
@@ -1653,10 +1693,14 @@ def solve(
         solid_description = f"St. Venant-Kirchhoff, mu_s = {float(mu_s.value):g}, lambda_s = {lambda_s_val:g}"
     if robin_k_s != 0.0 or robin_c_s != 0.0:
         solid_description += f"; Robin outer wall, k_s = {robin_k_s:g} Pa/m, c_s = {robin_c_s:g} Pa s/m"
+    if end_region is not None:
+        solid_description += f"; tapered end spring, peak {end_robin_k_s:g} Pa/m over {end_robin_diameters:g} D"
     outlet_description = (
         f"backflow stabilisation, beta = {backflow_beta:g}" if backflow_beta != 0.0 else "traction free"
     )
-    if pin_v_r:
+    if plane_ends:
+        rigid_wall_description = "solid end rings only"
+    elif pin_v_r:
         rigid_wall_description = (
             f"v = 0 on its {3 * num_pinned_v_nodes} solid dofs farther than {mumps_sphere_margin * 1e3:g} mm from the "
             f"{elastic_name} (pin_v_r), not lifted"

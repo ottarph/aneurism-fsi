@@ -68,15 +68,19 @@ if [[ ! -s "$initial/checkpoint_0.vtkhdf" && ! -s "$initial/checkpoint_1.vtkhdf"
     echo "No checkpoint in $initial" >&2
     exit 1
 fi
-if [[ -e $output ]]; then
+restart=0
+[[ " $* " == *" --restart "* ]] && restart=1
+if [[ -e $output && $restart == 0 ]]; then
     echo "$output already exists" >&2
     exit 1
 fi
+start=(--checkpoint "$initial")
+[[ $restart == 1 ]] && start=()  # the checkpoints in the output folder
 mkdir -p "$output"
 # Replay of the follower-load continuation (job 1548504, NaN residual at t = 0.8629) from its checkpoint at
 # t = 0.86, with the same options, the same 128-rank partition and per-iterate diagnostics from t = 0.861.
 run=("$root/src/jobs/experiments/follower_nan_replay.py" "$output"
-    --mesh "$mesh" --coefficients-dir "$root/inputs" --partition "$partition" --checkpoint "$initial"
+    --mesh "$mesh" --coefficients-dir "$root/inputs" --partition "$partition" "${start[@]}"
     --pc asm-lu --start-time 0.8600 --steps 40 --interface-load follower
     --snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4 --watch-from 0.8610 --dump-from 0.8627 "$@")
 {

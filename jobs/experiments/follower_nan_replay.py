@@ -72,8 +72,9 @@ def fmt_point(point):
 
 
 class Diagnostics:
-    def __init__(self, output, watch_from, dump_from, lattice_degree, track_point, dump_format):
+    def __init__(self, output, watch_from, dump_from, lattice_degree, track_point, dump_format, track_only=False):
         self.output = output
+        self.track_only = track_only
         self.dump_format = dump_format
         self.track_point = np.asarray(track_point) * 1e-3
         self.watch_from = watch_from
@@ -149,6 +150,39 @@ class Diagnostics:
             )
         ]
 
+    def track(self, state):
+        """At iterate 0, where v still holds v_old: the converged velocity of the previous step at the tracked
+        node, and the largest |v_old| on the wall, with where; printed and returned as a dict."""
+        track = {}
+        v_nodes = state["v_old"].x.array[: self.n_v * self.bs].reshape(-1, self.bs)
+        track["track_v_old"] = COMM.bcast(
+            v_nodes[self.track_node].tolist() if self.track_node is not None else None, root=self.track_rank
+        )
+        track["track_at"] = self.track_where
+        speed = np.where(self.wall, np.linalg.norm(v_nodes, axis=1), -np.inf)
+        k = int(np.argmax(speed)) if speed.size else None
+        wall_max = global_extreme(
+            speed[k] if k is not None else -np.inf,
+            (self.v_coords[k].tolist(), str(self.v_parts[k])) if k is not None else None,
+        )
+        track["max_wall_v_old"] = wall_max[0]
+        track["max_wall_v_old_at"] = wall_max[1]
+        if COMM.rank == 0:
+            print(
+                f"    tracked v_old {np.round(np.array(track['track_v_old']) * 1e3, 3)} mm/s at "
+                f"{fmt_point(track['track_at'][0])} {track['track_at'][1]}; max wall |v_old| "
+                f"{wall_max[0]:.4e} m/s at {fmt_point(None if wall_max[1] is None else wall_max[1][0])}",
+                flush=True,
+            )
+        return track
+
+    def emit(self, record):
+        """Keep the record, and append it to iterates.jsonl at once, so a run that is killed keeps them."""
+        self.records.append(record)
+        if COMM.rank == 0:
+            with open(self.output / "iterates.jsonl", "a") as lines:
+                lines.write(json.dumps(record) + "\n")
+
     def close(self):
         if self.writers is not None:
             for writer in self.writers:
@@ -174,6 +208,13 @@ class Diagnostics:
             self.p_previous[:] = state["p"].x.array[: self.n_p]
         else:
             self.iterate += 1
+        if self.track_only and not nonfinite:
+            # Only the tracking, at iterate 0; the full diagnostics only at a non-finite residual.
+            if self.iterate == 0:
+                record = {"t": round(t, 10), "iterate": 0, "residual_v": norm_v, "residual_p": norm_p}
+                record.update(self.track(state))
+                self.emit(record)
+            return
 
         r_v = b_v.getArray(readonly=True).reshape(-1, self.bs)
         r_p = b_p.getArray(readonly=True)
@@ -231,29 +272,7 @@ class Diagnostics:
                 COMM.allreduce(int(np.count_nonzero(~np.isfinite(per_cell)))),
             )
 
-        track = {}
-        if self.iterate == 0:
-            # v holds v_old here: the converged velocity of the previous step.
-            v_nodes = state["v_old"].x.array[: self.n_v * self.bs].reshape(-1, self.bs)
-            track["track_v_old"] = COMM.bcast(
-                v_nodes[self.track_node].tolist() if self.track_node is not None else None, root=self.track_rank
-            )
-            track["track_at"] = self.track_where
-            speed = np.where(self.wall, np.linalg.norm(v_nodes, axis=1), -np.inf)
-            k = int(np.argmax(speed)) if speed.size else None
-            wall_max = global_extreme(
-                speed[k] if k is not None else -np.inf,
-                (self.v_coords[k].tolist(), str(self.v_parts[k])) if k is not None else None,
-            )
-            track["max_wall_v_old"] = wall_max[0]
-            track["max_wall_v_old_at"] = wall_max[1]
-            if COMM.rank == 0:
-                print(
-                    f"    tracked v_old {np.round(np.array(track['track_v_old']) * 1e3, 3)} mm/s at "
-                    f"{fmt_point(track['track_at'][0])} {track['track_at'][1]}; max wall |v_old| "
-                    f"{wall_max[0]:.4e} m/s at {fmt_point(None if wall_max[1] is None else wall_max[1][0])}",
-                    flush=True,
-                )
+        track = self.track(state) if self.iterate == 0 else {}
         record = {
             "t": round(t, 10),
             "iterate": self.iterate,
@@ -278,7 +297,7 @@ class Diagnostics:
             record[f"J_nonpositive_cells_{name}"] = n_nonpositive
             record[f"J_nonfinite_cells_{name}"] = n_nonfinite
         record.update(track)
-        self.records.append(record)
+        self.emit(record)
         if COMM.rank == 0:
             print(
                 f"  [iterate {self.iterate}] |r_v| {norm_v:.4e} |r_p| {norm_p:.4e}"
@@ -361,17 +380,21 @@ def main():
     parser.add_argument("--track-point", type=float, nargs=3, default=(16.735, 23.840, 22.261), help="mm")
     parser.add_argument("--no-predict", action="store_true", help="predict_displacements=False")
     parser.add_argument("--dump-format", choices=("vtx", "vtkhdf"), default="vtx")
+    parser.add_argument("--track-only", action="store_true", help="only the iterate-0 velocity tracking")
+    parser.add_argument("--theta-shift", type=float, help="absolute_theta_shift (default 0.001, theta = 0.501)")
+    parser.add_argument("--checkpoint-every", type=int)
+    parser.add_argument("--snapshot-times", nargs="+", type=float, default=())
+    parser.add_argument("--restart", action="store_true", help="continue from the checkpoints in the output folder")
     args = parser.parse_args()
     # The remaining options of vs_preconditioners.simulation_options, as the continuation ran them.
     run_args = argparse.Namespace(
         **vars(args),
         action="fsi",
         inner_iterations=1,
-        checkpoint_every=None,
-        snapshot_times=(),
-        restart=False,
         iterative_mesh_motion=False,
     )
+    if args.restart and (args.checkpoint is not None or args.checkpoint_every is None):
+        parser.error("--restart needs --checkpoint-every and no --checkpoint")
     if COMM.rank == 0:
         args.output.mkdir(parents=True, exist_ok=True)
     COMM.Barrier()
@@ -380,8 +403,24 @@ def main():
         options["mesh_reader"] = cached_mesh_reader(args.partition)
     if args.no_predict:
         options["predict_displacements"] = False
+    if args.theta_shift is not None:
+        options["absolute_theta_shift"] = args.theta_shift
+    if COMM.rank == 0:
+        keys = ("absolute_theta_shift", "snes_atol_dimensionless", "interface_load", "T", "checkpoint_every", "restart")
+        print(
+            "Replay options: "
+            + ", ".join(f"{key} = {options.get(key)}" for key in keys)
+            + f", predict_displacements = {options.get('predict_displacements', True)}",
+            flush=True,
+        )
     diagnostics = Diagnostics(
-        args.output, args.watch_from, args.dump_from, args.lattice_degree, args.track_point, args.dump_format
+        args.output,
+        args.watch_from,
+        args.dump_from,
+        args.lattice_degree,
+        args.track_point,
+        args.dump_format,
+        args.track_only,
     )
     options["iterate_callback"] = diagnostics
     try:

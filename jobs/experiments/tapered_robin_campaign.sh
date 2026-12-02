@@ -9,6 +9,8 @@ commit=$(git -C "$repo" rev-parse --short HEAD)
 control_pid=$(<"$out/logs/plane_400k.pid")
 campaign_start=$(stat -c %Y "$out/logs/plane_400k.pid")
 deadline=$((campaign_start + 7 * 3600))
+core_budget=$(lscpu -p=SOCKET,CORE | awk -F, '!/^#/ {seen[$1 "," $2]=1} END {print length(seen) - 2}')
+clock_ticks=$(getconf CLK_TCK)
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONUNBUFFERED=1 MPLBACKEND=Agg
 
 printf 'run\tstatus\tlast_time_s\twall_time_s\n' > "$out/status.tsv"
@@ -45,13 +47,35 @@ score() {
     printf '%s %s %s\n' "$(date -Is)" "$name" "$status"
 }
 
+busy_ticks() {
+    awk '/^cpu / {printf "%.0f\n", $2 + $3 + $4 + $7 + $8 + $9; exit}' /proc/stat
+}
+
+wait_for_cores() {
+    local ranks=$1 before after
+    while ((deadline - $(date +%s) >= 900)); do
+        before=$(busy_ticks)
+        sleep 5
+        after=$(busy_ticks)
+        if awk -v diff="$((after - before))" -v ticks="$clock_ticks" -v spare="$((core_budget - ranks))" \
+                'BEGIN {exit !(diff / (5 * ticks) <= spare)}'; then
+            return 0
+        fi
+        printf '%s waiting for %s available cores\n' "$(date -Is)" "$ranks"
+        sleep 60
+    done
+    return 1
+}
+
 run() {
     local size=$1 name=$2 stiffness=$3 length=$4 cap=$5
-    local remaining=$((deadline - $(date +%s)))
-    if ((remaining < 900)); then
+    local ranks=12
+    if [[ "$size" == 800k ]]; then ranks=16; fi
+    if ! wait_for_cores "$ranks"; then
         record "$name" "skipped at overnight cutoff" "-" "-"
         return
     fi
+    local remaining=$((deadline - $(date +%s)))
     if ((remaining < cap * 60)); then
         cap=$((remaining / 60))
     fi
@@ -65,6 +89,9 @@ run() {
     score "$size" "$name"
 }
 
+if [[ -f "$out/logs/smoke_robin_400k.txt" ]]; then
+    record smoke_robin_400k "stopped to free cores during step 1" 0.00 "-"
+fi
 score 400k plane_400k
 run 400k robin_1d_3e7_400k 3e7 1 65
 run 400k robin_1d_1e8_400k 1e8 1 65

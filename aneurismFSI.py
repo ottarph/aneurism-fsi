@@ -361,7 +361,8 @@ def solve(
     An optional ``mesh_reader`` reads a custom mesh partition from the open DOLFINx XDMFFile.
     An optional ``iterate_callback(t, b, state)`` runs collectively after every residual assembly, with the time
     of the step, the assembled residual ``b`` and a dict ``state`` of the fields (``v``, ``p``, ``u_s``, ``u_f``,
-    ``v_old``, ``u_s_old``, ``u_f_old``), meshes (``mesh``, ``solid_mesh``, ``fluid_mesh``) and ``cell_tags``; it is a
+    ``v_old``, ``u_s_old``, ``u_f_old``), meshes (``mesh``, ``solid_mesh``, ``fluid_mesh``), ``cell_tags``, and
+    the output's ``u``, ``displacement`` (u <- u_s, u_f by ``gather``) and ``submeshes``; it is a
     diagnostic hook and must not change them.
 
     With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
@@ -1319,6 +1320,7 @@ def solve(
     iterate_state = {
         "v": v, "p": p, "u_s": u_s, "u_f": u_f, "v_old": v_old, "u_s_old": u_s_old, "u_f_old": u_f_old,
         "mesh": mesh, "solid_mesh": solid_mesh, "fluid_mesh": fluid_mesh, "cell_tags": cell_tags,
+        "u": u, "displacement": displacement, "submeshes": submeshes,
     }  # fmt: skip
     solver.setFunction(staged_residual, residual_vec)
 

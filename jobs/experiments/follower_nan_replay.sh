@@ -12,6 +12,8 @@
 
 set -eo pipefail
 root=${1:?Pass the absolute experiment directory}
+name=${2:?Pass the name of the case, the folder under runs/}
+shift 2  # further arguments go to follower_nan_replay.py and override the defaults below
 cd "$root"
 [[ ${SLURM_JOB_NUM_NODES:-} == 1 && ${SLURM_NTASKS:-} == 128 ]]
 source /etc/profile
@@ -61,7 +63,7 @@ export VS_BIND_AND_RUN
 mesh="$root/inputs/vasp08_800k_ends_tagged.xdmf"
 initial="$root/initial"
 partition="$root/partition-128"
-output="$root/runs/replay"
+output="$root/runs/$name"
 if [[ ! -s "$initial/checkpoint_0.vtkhdf" && ! -s "$initial/checkpoint_1.vtkhdf" ]]; then
     echo "No checkpoint in $initial" >&2
     exit 1
@@ -76,7 +78,7 @@ mkdir -p "$output"
 run=("$root/src/jobs/experiments/follower_nan_replay.py" "$output"
     --mesh "$mesh" --coefficients-dir "$root/inputs" --partition "$partition" --checkpoint "$initial"
     --pc asm-lu --start-time 0.8600 --steps 40 --interface-load follower
-    --snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4 --watch-from 0.8610 --dump-from 0.8627)
+    --snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4 --watch-from 0.8610 --dump-from 0.8627 "$@")
 {
     printf 'job %s on %s\n' "$SLURM_JOB_ID" "$(hostname)"
     printf '%s\n' "CPU map $VS_RANK_CORES"

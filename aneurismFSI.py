@@ -226,6 +226,7 @@ def solve(
     solid_block_callback=None,
     solid_block_only=False,
     mesh_reader=None,
+    iterate_callback=None,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -358,6 +359,10 @@ def solve(
     This requires the callback to end capture by raising an exception, and uses the velocity sub-split
     without interface ALE.
     An optional ``mesh_reader`` reads a custom mesh partition from the open DOLFINx XDMFFile.
+    An optional ``iterate_callback(t, b, state)`` runs collectively after every residual assembly, with the time
+    of the step, the assembled residual ``b`` and a dict ``state`` of the fields (``v``, ``p``, ``u_s``, ``u_f``,
+    ``v_old``, ``u_s_old``, ``u_f_old``), meshes (``mesh``, ``solid_mesh``, ``fluid_mesh``) and ``cell_tags``; it is a
+    diagnostic hook and must not change them.
 
     With ``skip_dirichlet_lifting=True``, the default, the residual is assembled without lifting the
     Dirichlet conditions of v, and every Newton iterate holds their values exactly, by
@@ -1288,6 +1293,8 @@ def solve(
         with log_stage(stages["Residual"]):
             if not solid_block_only:
                 assemble_residual(snes, x, b)
+                if iterate_callback is not None:
+                    iterate_callback(current_time[0], b, iterate_state)
                 return
 
             # The initial guess already holds the Dirichlet values. Assemble the velocity residual
@@ -1308,6 +1315,11 @@ def solve(
             solid_block_callback(velocity_matrix, velocity_residual, is_v_s, solid_coordinates, solid_dirichlet)
             raise RuntimeError("solid_block_callback returned without terminating capture")
 
+    current_time = [None]  # the time of the step being solved, for iterate_callback
+    iterate_state = {
+        "v": v, "p": p, "u_s": u_s, "u_f": u_f, "v_old": v_old, "u_s_old": u_s_old, "u_f_old": u_f_old,
+        "mesh": mesh, "solid_mesh": solid_mesh, "fluid_mesh": fluid_mesh, "cell_tags": cell_tags,
+    }  # fmt: skip
     solver.setFunction(staged_residual, residual_vec)
 
     # State of the Jacobian reuse in wrapped_jacobian_approximate. previous_norm is the
@@ -1606,6 +1618,7 @@ def solve(
         u_f_old.x.array[:] = u_f.x.array[:]
 
         PETSc.Sys.Print(f"\nt = {t:.{t_decimals}f}")
+        current_time[0] = t
 
         if newton_log_path is not None:
             newton_log.start_step(t)

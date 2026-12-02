@@ -11,8 +11,10 @@ that, after every residual assembly from ``--watch-from`` on, prints one line pe
 
 Locations are the reference coordinates of the node or cell midpoint, with the part (solid, fluid or interface
 for nodes). From ``--dump-from`` on, and at the first non-finite residual whatever the time, every iterate is also
-written: u (u_s and u_f joined), v and p in one VTKHDF file, and per rank an npz of the worst nodes and cells. The run
-stops at the first non-finite residual, as the original did.
+written, by default as VTX (one file per field: v, p, u_s, u_f and the per-cell minimum of det F on solid and fluid),
+or with ``--dump-format vtkhdf`` as one VTKHDF file of u (u_s and u_f joined), v and p, which is much slower (each write
+takes longer as the file grows, about a minute per write of 800k by 50 writes); and per rank an npz of the worst nodes
+and cells. The run stops at the first non-finite residual, as the original did.
 
 At iterate 0 of every watched step, where v still holds v_old, the velocity v_old at the node nearest ``--track-point``
 and the largest |v_old| on the solid and interface nodes are recorded: v_old alternating in sign from step to step,
@@ -26,6 +28,7 @@ from pathlib import Path
 
 import basix
 import dolfinx
+import dolfinx.io
 import numpy as np
 import ufl
 from mpi4py import MPI
@@ -69,8 +72,9 @@ def fmt_point(point):
 
 
 class Diagnostics:
-    def __init__(self, output, watch_from, dump_from, lattice_degree, track_point):
+    def __init__(self, output, watch_from, dump_from, lattice_degree, track_point, dump_format):
         self.output = output
+        self.dump_format = dump_format
         self.track_point = np.asarray(track_point) * 1e-3
         self.watch_from = watch_from
         self.dump_from = dump_from
@@ -125,6 +129,15 @@ class Diagnostics:
         self.ready = True
 
     def open_writers(self, state):
+        if self.dump_format == "vtx":
+            # One VTX file per field: VTXWriter takes only functions of one mesh and one element.
+            functions = [state[name] for name in ("v", "p", "u_s", "u_f")]
+            functions += [self.J["solid"]["min"], self.J["fluid"]["min"]]
+            self.writers = [
+                dolfinx.io.VTXWriter(COMM, self.output / f"iterates_{function.name}.bp", [function], engine="BP4")
+                for function in functions
+            ]
+            return
         # One VTKHDF file of u, v and p, as aneurismFSI writes its output; the mesh is written once.
         self.writers = [
             VTKHDFWriter(
@@ -293,7 +306,8 @@ class Diagnostics:
         if self.writers is None:
             self.open_writers(state)
         stamp = self.dumps
-        state["displacement"].gather()  # u <- u_s, u_f
+        if self.dump_format == "vtkhdf":
+            state["displacement"].gather()  # u <- u_s, u_f
         for writer in self.writers:
             writer.write(float(stamp))
         worst = {}
@@ -346,6 +360,7 @@ def main():
     parser.add_argument("--lattice-degree", type=int, default=2)
     parser.add_argument("--track-point", type=float, nargs=3, default=(16.735, 23.840, 22.261), help="mm")
     parser.add_argument("--no-predict", action="store_true", help="predict_displacements=False")
+    parser.add_argument("--dump-format", choices=("vtx", "vtkhdf"), default="vtx")
     args = parser.parse_args()
     # The remaining options of vs_preconditioners.simulation_options, as the continuation ran them.
     run_args = argparse.Namespace(
@@ -365,7 +380,9 @@ def main():
         options["mesh_reader"] = cached_mesh_reader(args.partition)
     if args.no_predict:
         options["predict_displacements"] = False
-    diagnostics = Diagnostics(args.output, args.watch_from, args.dump_from, args.lattice_degree, args.track_point)
+    diagnostics = Diagnostics(
+        args.output, args.watch_from, args.dump_from, args.lattice_degree, args.track_point, args.dump_format
+    )
     options["iterate_callback"] = diagnostics
     try:
         solve(**options)

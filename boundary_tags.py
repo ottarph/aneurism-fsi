@@ -400,18 +400,19 @@ def _check_present(domain, tags, expected, what):
         raise ValueError(f"the mesh has no {what} with the ids {missing} (it has {list(present)})")
 
 
-def bc_facet_tags(domain, legacy_ft, ids=None, center=SPHERE_CENTER, radius=SPHERE_RADIUS):
+def bc_facet_tags(domain, legacy_ft, ids=None, center=SPHERE_CENTER, radius=SPHERE_RADIUS, *, plane_ends=False):
     """Map legacy facet tags onto FacetTag and the outlet tags, splitting the wall at the sphere.
 
     ``ids`` are the ``LegacyIds`` of the mesh, by default those of ``legacy_ids_by_area``. The outlets are
-    tagged ``outlet_tag(k)`` in the order of ``ids.outlets``.
+    tagged ``outlet_tag(k)`` in the order of ``ids.outlets``. With ``plane_ends``, only the solid end rings
+    are rigid and the full lumen and outer wall can move.
     """
     if ids is None:
         ids = legacy_ids_by_area(domain, legacy_ft)
     _check_present(domain, legacy_ft, (ids.inlet, *ids.outlets, ids.solid_ends, ids.interface, ids.outer), "facets")
 
     old = legacy_ft.values
-    inside = facets_in_sphere(domain, legacy_ft.indices, center, radius)
+    inside = np.ones(len(old), dtype=bool) if plane_ends else facets_in_sphere(domain, legacy_ft.indices, center, radius)
 
     new = np.zeros_like(old)
     new[old == ids.inlet] = FacetTag.INLET
@@ -447,11 +448,16 @@ def bc_cell_tags(domain, legacy_ct, fluid_volume=CellTag.FLUID, solid_volume=Cel
     return ct
 
 
-def check_facet_tags(values):
+def check_facet_tags(values, *, plane_ends=False):
     """Raise an error unless the facet tag ``values`` (of all ranks) have every required tag and only known
     tags. Returns the outlet tags present, sorted."""
     values = np.unique(np.asarray(values, dtype=int))
-    missing = sorted(int(tag) for tag in REQUIRED_FACET_TAGS if tag not in values)
+    required = set(REQUIRED_FACET_TAGS)
+    if plane_ends:
+        required.remove(FacetTag.NO_SLIP)
+        if FacetTag.NO_SLIP in values:
+            raise RuntimeError("A plane-ends mesh cannot have a rigid lumen wall (NO_SLIP facets)")
+    missing = sorted(int(tag) for tag in required if tag not in values)
     known = np.isin(values, list(FacetTag)) | is_outlet_tag(values)
     if missing or not known.all():
         raise RuntimeError(
@@ -486,6 +492,7 @@ class TagInfo:
     # The rigid wall, if not the outside of the FSI sphere: OpeningRegion.to_dict() for the wall rigid only near
     # the openings (retag_rigid_ends.py). The FSI sphere then only marks the aneurysm, for VaSP's fsi_region.
     rigid_region: dict | None = None
+    plane_ends: bool = False
 
     def opening_region(self):
         """The ``OpeningRegion`` of ``rigid_region``, or ``None`` if the wall is split at the FSI sphere."""

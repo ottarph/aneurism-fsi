@@ -84,6 +84,7 @@ def main():
         "--fsi-region", nargs=4, type=float, metavar=("X", "Y", "Z", "R"),
         help=f"centre and radius of the FSI sphere in metres (default: {(*SPHERE_CENTER, SPHERE_RADIUS)})",
     )
+    parser.add_argument("--plane-ends", action="store_true", help="pin the solid end rings and release the wall")
     parser.add_argument("--scale", type=float, default=1.0, help="multiply the coordinates by this (default 1)")
     parser.add_argument("--mesh-info", help="VaSP _info.json (default: <infile stem>_info.json if it exists)")
     parser.add_argument(
@@ -102,7 +103,7 @@ def main():
     center, radius = (SPHERE_CENTER, SPHERE_RADIUS) if args.fsi_region is None else (
         tuple(args.fsi_region[:3]), args.fsi_region[3])
 
-    ft = bc_facet_tags(domain, legacy_ft, ids, center, radius)
+    ft = bc_facet_tags(domain, legacy_ft, ids, center, radius, plane_ends=args.plane_ends)
     ct = bc_cell_tags(domain, legacy_ct, ids.fluid_volume, ids.solid_volume)
     if not (present_values(domain, ft) == FacetTag.FSI).any():
         raise ValueError(f"no FSI facets: the FSI region {center}, r = {radius} misses the wall")
@@ -134,7 +135,7 @@ def main():
     info = TagInfo(
         fsi_center=tuple(float(c) for c in center), fsi_radius=float(radius),
         dome_point=tuple(dome_point), dome_normal=tuple(dome_normal), outlet_tags=[int(t) for t in outlets],
-        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale, **probes,
+        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale, plane_ends=args.plane_ends, **probes,
     )
     if domain.comm.rank == 0:
         write_tag_info(args.outfile, info)

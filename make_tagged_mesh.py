@@ -8,6 +8,8 @@ inside the FSI region, the sphere ``--fsi-region x y z r`` (in metres, after ``-
 the ICA aneurysm meshes. For a mesh made by ``vasp-generate-mesh`` from a surface in mm, pass ``--scale 1e-3``
 unless it was made with ``--scale-factor-h5 0.001`` (as in VaSP's tutorials); the inlet area that is printed
 shows which. A mesh from ``vasp-predeform-mesh`` goes through like the mesh it was made from.
+With ``--plane-ends``, the solid end rings are rigid and the whole lumen and outer wall can move. The
+FSI sphere still identifies the aneurysm for the displacement QoIs.
 
 Next to the output, ``*_tags.json`` records the FSI region, the dome point and normal of the displacement QoIs
 (those of the ICA aneurysm with the default region, else ``--dome-point`` or the FSI vertex farthest from the
@@ -119,7 +121,11 @@ def main():
     elif args.fsi_region is None:
         dome_point, dome_normal = DOME_POINT.tolist(), DOME_NORMAL.tolist()
     else:
-        dome_point, dome_normal = (x.tolist() for x in dome_from_mesh(domain, ft, ct))
+        # The sphere still identifies the dome when the whole lumen is coupled.
+        dome_tags = bc_facet_tags(domain, legacy_ft, ids, center, radius) if args.plane_ends else ft
+        if not (present_values(domain, dome_tags) == FacetTag.FSI).any():
+            raise ValueError(f"cannot locate the dome: the FSI region {center}, r = {radius} misses the wall")
+        dome_point, dome_normal = (x.tolist() for x in dome_from_mesh(domain, dome_tags, ct))
     outlets = [tag for tag in present_values(domain, ft) if is_outlet_tag(tag)]
     probes = {}
     for key, suffix in (("probe_points", "_probe_point.json"), ("solid_probe_points", "_solid_probe.json")):

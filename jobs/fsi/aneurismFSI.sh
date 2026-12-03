@@ -46,6 +46,9 @@
 # PIN_V_R=True (the default) sets v = 0 on the solid nodes farther than MUMPS_SPHERE_MARGIN from the elastic wall,
 # inside the rigid wall (aneurismFSI.solve's pin_v_r), without lifting; it needs SKIP_DIRICHLET_LIFTING=True.
 # PIN_V_R=False leaves them free, as before the option existed.
+# Use PIN_V_R=False with a mesh from make_tagged_mesh.py --plane-ends. END_ROBIN_K_S (Pa/m) adds a
+# spring on the outer wall at each opening and tapers it to zero over END_ROBIN_DIAMETERS local diameters.
+# For example, END_ROBIN_K_S=1e8 END_ROBIN_DIAMETERS=1 sets the taper used in the inflation comparison.
 #
 # BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
 # beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.

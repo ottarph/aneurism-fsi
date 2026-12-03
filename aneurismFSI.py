@@ -169,8 +169,6 @@ def solve(
     mooney_rivlin_3=None,
     robin_k_s=0.0,
     robin_c_s=0.0,
-    end_robin_k_s=0.0,
-    end_robin_diameters=1.0,
     backflow_beta=0.0,
     U_in=0.611,  # mean inflow velocity, the flux of the plug inflow of 0.623 m/s used before
     t_ramp_u=0.05,
@@ -225,6 +223,9 @@ def solve(
     log_steady_state=False,
     steady_state_window=10,
     snes_converged_reason_on=True,
+    *,
+    end_robin_k_s=0.0,
+    end_robin_diameters=1.0,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -543,8 +544,7 @@ def solve(
     elastic_name = "elastic wall" if plane_ends or rigid_region else "sphere"
 
     def near_elastic_wall(coordinates: np.ndarray) -> np.ndarray:
-        """Whether each point is within mumps_sphere_margin of the elastic wall: inside the FSI sphere grown by
-        the margin, or outside the rigid slabs at the openings shrunk by it."""
+        """Select all solid DOFs with plane pins, or extend the elastic part by mumps_sphere_margin."""
         if plane_ends:
             return np.ones(len(coordinates), dtype=bool)
         if rigid_region is None:

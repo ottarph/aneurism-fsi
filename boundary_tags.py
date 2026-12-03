@@ -449,8 +449,10 @@ def bc_cell_tags(domain, legacy_ct, fluid_volume=CellTag.FLUID, solid_volume=Cel
 
 
 def check_facet_tags(values, *, plane_ends=False):
-    """Raise an error unless the facet tag ``values`` (of all ranks) have every required tag and only known
-    tags. Returns the outlet tags present, sorted."""
+    """Validate the global facet tags and return the sorted outlet tags.
+
+    A plane-end mesh has a fully coupled lumen and therefore has no NO_SLIP facets.
+    """
     values = np.unique(np.asarray(values, dtype=int))
     required = set(REQUIRED_FACET_TAGS)
     if plane_ends:
@@ -495,7 +497,7 @@ class TagInfo:
     plane_ends: bool = False
 
     def opening_region(self):
-        """The ``OpeningRegion`` of ``rigid_region``, or ``None`` if the wall is split at the FSI sphere."""
+        """Return the geometry of the rigid slabs when the mesh has them."""
         return None if self.rigid_region is None else OpeningRegion.from_dict(self.rigid_region)
 
 

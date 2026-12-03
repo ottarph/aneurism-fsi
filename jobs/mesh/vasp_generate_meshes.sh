@@ -25,8 +25,8 @@
 #     (vasp08_800k: 3,883); subdivided once with butterfly (meshes/5M/surface/), c = 1.31 gives 722,287 cells
 #     with lumen edges of 0.24 mm in the sac against 0.5-0.7 mm on aneurysm_800k (c = 1.04), and 867,048 and
 #     712,307 at c = 1.22 and 1.32, so about c^-2.5. TetGen segfaulted at c = 1.30 on the subdivided surface
-#     (exit 139, no NAME.h5): take a slightly different factor, in a fresh directory. (~/fsi-library inbox
-#     2026-12-03-vasp-sac-refinement-refine-region.md and 2026-12-03-aneurysm-800k-sac-mesh.md.)
+#     (exit 139, no NAME.h5): take a slightly different factor, in a fresh directory. (~/fsi-library,
+#     aneurysm/full-pipeline.md, "Refining the sac with -r -rp".)
 #   - vasp-generate-solid-probe, with the bounding box FSI_BOX of the FSI sphere (0.024, 0.02, 0.03) m,
 #     r = 0.008 m, which is the region it takes, and numpy's seed 0, since it draws its 50 points at random.
 #

@@ -9,19 +9,19 @@
 #
 # Run it on an eX3 login node, in the checkout. jobs/pipeline.sh describes the stages, the variables below and where
 # the files go. Sub-project 08's run matrix, which this file replaced, is at ba37221:jobs/vasp08_submit.sh. The
-# numbers below are from the inbox of 2026-11-19 (~/fsi-library/inbox, or the pages once merged).
+# numbers below are from 2026-11-19; the library page and section of each is in ~/fsi-library, as cited.
 #
 # The chain:
 #   mesh       skipped: vasp08_800k (meshes/vasp08/vasp08_800k/) is the source. VaSP's generator breaks the 0.25 mm
 #              wall at the coarsening that would give 5M cells (c = 0.5: solid cells down to q = 0.002, the wall down
-#              to 0.015 mm on the sac; 2026-11-19-vasp-generator-beyond-800k.md).
+#              to 0.015 mm on the sac; ~/fsi-library/aneurysm/full-pipeline.md, "Meshes beyond 800k (2026-11-19)").
 #   predeform  one step on vasp08_800k, at VaSP's flow with the boosted pressure (PREDEFORM_FLOW=boosted, measured on
 #              this mesh) and VaSP's dt = 0.01, with the Mooney-Rivlin wall: X_1 at 800k. 08's inflation of
 #              vasp08_800k at VaSP's flow took 31 min on 64 defq ranks (with our StVK wall).
 #   refine     X_1 optimized with gmsh and every fluid edge split: about 5.1M cells, as vasp08_800k_opt_rfluid_tagged
-#              of the 5M smoke run is from vasp08_800k (2026-11-19-gmsh-optimize-vasp08-800k.md). Pre-deforming
+#              of the 5M smoke run is from vasp08_800k (the same page and section as the mesh stage). Pre-deforming
 #              before refining is forced: the refined mesh has no legacy mesh.h5, which the pre-deformation needs
-#              (2026-11-23-refined-mesh-no-legacy-h5.md).
+#              (~/fsi-library/aneurysm/predeformation.md, "The 5M mesh has no legacy mesh.h5 (2026-11-23)").
 #   retag      the wall of X_1 refined made rigid only within one diameter of each opening, and elastic elsewhere
 #              (retag_rigid_ends.py; 37 s on the workstation for vasp08_800k_opt_rfluid_tagged).
 #   fsi        two cycles at dt = 1e-4, on X_1 refined and retagged.
@@ -33,7 +33,8 @@
 #     0.31 m/s times the inlet area of vasp08_800k_info.json (3.575e-6 m^3/s).
 #   - Time stepping: theta = 0.5 + dt, and dt = 1e-4, which gives the 5M mesh a peak cell CFL of about 1.0-1.2: the
 #     peak cell CFL of the 800k at qg is 5-6 at dt = 1e-3, and refining every fluid edge halves the cell size
-#     (2026-11-19-cost-model-5m-run.md). (VaSP's logged max CFL is another measure: 3.6 at dt = 1e-4 on 800k qg.)
+#     (~/fsi-library/aneurysm/full-pipeline-qg.md, "Cost per step of the 800k runs and an estimate for 5M
+#     (2026-11-19)"). (VaSP's logged max CFL is another measure: 3.6 at dt = 1e-4 on 800k qg.)
 #     Two cycles are 19,020 steps. Output every 1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
 #   - Solver: MUMPS_ON_SOLID with its default ILU(0) on the fluid velocity block.
 #   - Wall: the three-term Mooney-Rivlin solid, with the coefficients of VaSP's predeform.py, which are a placeholder
@@ -44,15 +45,16 @@
 #     elastic. On vasp08_800k_opt_rfluid this makes MUMPS_ON_SOLID's MUMPS block 2.70M solid velocity dofs at the 1 mm
 #     margin (608k with the FSI sphere). MUMPS on a block of that size (2.65M dofs) was benchmarked as feasible on one
 #     defq node: 46 GB, 15 s per refactorization, 0.35 s per solve against 0.11 s, about 8-12 s more per step
-#     (2026-11-19-mumps-elastic-solid-5m.md). The pre-deformation still inflates the wall split at the FSI sphere
-#     (predeform_iterate.py finds the FSI wall by the sphere), so outside the sphere X_1 is the imaged wall.
+#     (~/fsi-library/topics/fsi3d-linear-solvers.md, "MUMPS_ON_SOLID on the 5M mesh (2026-11-19)"). The
+#     pre-deformation still inflates the wall split at the FSI sphere (predeform_iterate.py finds the FSI wall by
+#     the sphere), so outside the sphere X_1 is the imaged wall.
 #
 # Cost (estimates, nothing measured past t = 0.003 at 5M): 30-35 s per step on one defq node with 64 ranks with
 # today's MUMPS block, 40-48 s with the elastic wall: about 7 and 9-10 days for two cycles. xeonmaxq was 1.5 times
-# and genoaxq 2.2 times faster than defq at 800k (2026-11-19-cost-model-5m-run.md). The 5M smoke run (job 1530992,
-# defq, 64 ranks) peaked at 6.6 GB per rank, about 420 GB on the node; genoaxq's memory is not in the library, so
-# the run stays on defq, where that was measured. Output: about 45 MB per output time at 5M, about 90 GB for
-# the run.
+# and genoaxq 2.2 times faster than defq at 800k (the same page and section as the time step above). The 5M smoke
+# run (job 1530992, defq, 64 ranks) peaked at 6.6 GB per rank, about 420 GB on the node; genoaxq's memory is not
+# in the library, so the run stays on defq, where that was measured. Output: about 45 MB per output time at 5M,
+# about 90 GB for the run.
 
 # As a script: run jobs/pipeline.sh on this file
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

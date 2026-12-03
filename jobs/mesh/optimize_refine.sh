@@ -3,8 +3,8 @@
 # optimizer, then node relocation, then the optimizer again, with every tagged surface fixed) and then
 # refine_tagged_mesh.py (every fluid edge split, dolfinx's Plaza refinement). This is how the 5M-cell mesh of the
 # large run is made from vasp08_800k: VaSP's generator breaks the 0.25 mm wall below a coarsening factor of about
-# 1 on this surface (~/fsi-library inbox 2026-11-19-vasp-generator-beyond-800k.md), and optimizing before refining
-# takes the smallest fluid dihedral angle from 3.4 to 8.4 degrees (2026-11-19-gmsh-optimize-vasp08-800k.md).
+# 1 on this surface, and optimizing before refining takes the smallest fluid dihedral angle from 3.4 to 8.4
+# degrees (both in ~/fsi-library/aneurysm/full-pipeline.md, "Meshes beyond 800k (2026-11-19)").
 # Serial: on the workstation, 28 s and 0.9 GB to optimize vasp08_800k, 30 s to refine it to 5.12M cells and 4.5 min
 # for the checks, at a peak of 2.5 GB.
 #
@@ -15,9 +15,9 @@
 # vasp08_800k_opt_tagged and vasp08_800k_opt_rfluid_tagged of the 5M smoke run.
 #
 # jobs/pipeline.sh runs it on the tagged X_1 of the pre-deformation (pre-deformed at the source's resolution, so
-# that X_1 needs no legacy mesh.h5 of the refined mesh, which no code writes yet: inbox
-# 2026-11-23-refined-mesh-no-legacy-h5.md), or on the tagged imaged mesh with PREDEFORM=0. Neither step runs again
-# if its output exists.
+# that X_1 needs no legacy mesh.h5 of the refined mesh, which no code writes yet:
+# ~/fsi-library/aneurysm/predeformation.md, "The 5M mesh has no legacy mesh.h5 (2026-11-23)"), or on the tagged
+# imaged mesh with PREDEFORM=0. Neither step runs again if its output exists.
 #
 # The scripts are on aneurism-fsi main from 8e45de3 (PRs #17 and #18). They need gmsh's Python module, which the
 # conda env of the workstation has, and so does the Spack env fenicsx-v011-25112026 on eX3 (checked on a compute

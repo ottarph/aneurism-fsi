@@ -36,6 +36,14 @@
 #     (2026-11-19-cost-model-5m-run.md). (VaSP's logged max CFL is another measure: 3.6 at dt = 1e-4 on 800k qg.)
 #     Two cycles are 19,020 steps. Output every 1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
 #   - Solver: MUMPS_ON_SOLID with its default ILU(0) on the fluid velocity block.
+#   - Mesh motion: CG to rtol 1e-3 with one GAMG V-cycle on the x component, applied to all three
+#     (IdenticalInterleavedBlocksPC; the cg_gamg_block of mesh_motion_bench.py), not the default MUMPS LU. On the 5M mesh
+#     (xeonmaxq, 112 ranks) it took 1.13 s per solve against 2.0-2.2 s for MUMPS, and 7 s of set-up against 212 s
+#     (jobs/experiments/mesh_motion_5m.sh); on 800k at full load it changed neither the Newton nor the FGMRES
+#     iterations, and the QoIs by at most 2.4e-5 relative (jobs/experiments/mesh_motion_newton_800k.sh;
+#     ~/fsi-library inbox 2026-12-01-mesh-motion-cost-5m.md and 2026-12-01-gamg-mesh-motion-newton-800k.md).
+#     The displacement prediction stays on (PREDICT_DISPLACEMENTS=True, the default): on 800k it saved 5.7% of the Newton
+#     iterations for one extra mesh-motion solve per step, which the cheaper mesh motion makes worth it.
 #   - Wall: the three-term Mooney-Rivlin solid, with the coefficients of VaSP's predeform.py, which are a placeholder
 #     (the coefficients are an open question). The pressure boost of the inflation was measured with our StVK wall.
 #
@@ -74,7 +82,11 @@ RIGID_ENDS=1
 REFINE_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
 
 SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}')
-FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250)
+MESH_MOTION_GAMG='{"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max_it": 500, "pc_type": "python", '
+MESH_MOTION_GAMG+='"pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", '
+MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg"}'
+FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
+    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG")
 FSI_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 14-00:00:00)
 
 # For the post stage, once the refined mesh has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled

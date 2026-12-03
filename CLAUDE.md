@@ -15,6 +15,10 @@ skills hold the procedures: `fsi-lookup` for looking things up, and `fsi-record-
   that failed, a pitfall, a run worth finding again), commit the code under test, then write one file per finding
   to `~/fsi-library/inbox/` as described in `~/fsi-library/inbox/README.md` (use the `fsi-record-finding` skill).
 - Don't edit the library's pages and don't commit there; a librarian merges the inbox.
+- Never cite an inbox entry (its file name) in code comments, job scripts, commit messages or pull requests: the
+  librarian deletes each entry when it merges it, so the reference goes dead. Cite the source the finding rests on
+  (`<repo>@<sha>:<path>`) with the numbers, or, once merged, the library page and section, for example
+  `~/fsi-library/aneurysm/full-pipeline.md, "<section>"` (find it with `git -C ~/fsi-library log --grep "<file name>"`).
 - Before running tests or MPI simulations, read the library's `infrastructure/running-simulations.md`.
 
 # Environment

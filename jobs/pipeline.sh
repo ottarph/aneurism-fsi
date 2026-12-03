@@ -71,10 +71,11 @@
 # Nearly all of the inflation comes from the pressure; the flow adds its own pressure on the wall, about 170 Pa at
 # VaSP's flow and 940 Pa at the generator's (area means over the FSI wall). Raising P_MEAN by the difference
 # reproduced the generator-flow inflation of vasp08_200k, 400k and 800k to 15 um (2% of max |u_0|; 5 um in the mean),
-# against 40 um without it (~/fsi-library inbox 2026-11-19-predeform-pressure-boost-vasp08.md). The difference hardly
-# depends on the mesh (742, 767 and 769 Pa on 200k, 400k, 800k), so for a mesh of the vasp08 surface, take that of
-# 800k: PREDEFORM_P_MEAN=11960.8 (the default P_MEAN = 11200 Pa, whose cycle mean is 11322.2 Pa, plus 769 Pa). Another
-# surface needs its own difference, from inflations of one mesh at both flows.
+# against 40 um without it (~/fsi-library/aneurysm/predeformation.md, "Flow's share of the inflation, and the
+# pressure boost (2026-11-19)"). The difference hardly depends on the mesh (742, 767 and 769 Pa on 200k, 400k,
+# 800k), so for a mesh of the vasp08 surface, take that of 800k: PREDEFORM_P_MEAN=11960.8 (the default
+# P_MEAN = 11200 Pa, whose cycle mean is 11322.2 Pa, plus 769 Pa). Another surface needs its own difference, from
+# inflations of one mesh at both flows.
 #
 # A case file sets (bash; the arrays are lists of words):
 #   CASE                 the name of the case. Required.
@@ -89,8 +90,9 @@
 #                        the FSI sphere. The pre-deformation still inflates the wall split at the FSI sphere:
 #                        predeform_iterate.py finds the FSI wall of the legacy mesh by the sphere.
 #   LEGACY_MESH          with REFINE=1, the legacy mesh.h5 of the refined mesh, which the post stage needs
-#                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library inbox
-#                        2026-11-23-refined-mesh-no-legacy-h5.md), so without it the post stage is skipped.
+#                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library/aneurysm/
+#                        predeformation.md, "The 5M mesh has no legacy mesh.h5 (2026-11-23)"), so without it the
+#                        post stage is skipped.
 #   FLOW                 generator (default) or vasp, see above.
 #   PREDEFORM_FLOW       same (default): inflate at FLOW; or boosted (FLOW=generator only, see above), with
 #   PREDEFORM_P_MEAN     P_MEAN of the boosted inflation, e.g. 11960.8 for the vasp08 surface. Required for boosted.
@@ -408,7 +410,7 @@ run_case() {  # the case file
     local post=0
     if has_stage post && [[ -z $legacy_mesh ]]; then
         echo "post: skipped: no legacy mesh.h5 of the refined mesh $fsi_mesh; set LEGACY_MESH" \
-            "(~/fsi-library inbox 2026-11-23-refined-mesh-no-legacy-h5.md)"
+            "(~/fsi-library/aneurysm/predeformation.md, 'The 5M mesh has no legacy mesh.h5 (2026-11-23)')"
     elif has_stage post; then
         post=1
     fi

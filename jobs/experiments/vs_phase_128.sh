@@ -90,7 +90,7 @@ run_case() {
         printf '%q ' python "${run[@]}"
         printf '\n'
         cat "$root/source-revisions.txt"
-        cat "$root/launchers/bound.sha256"
+        cat "${VS_LAUNCHER_MANIFEST:-$root/launchers/bound.sha256}"
     } >> "$output/run_info.txt"
     echo "=== $name ==="
     PETSC_OPTIONS="-log_view :$output/petsc-$SLURM_JOB_ID.log" \
@@ -126,18 +126,26 @@ case "$mode" in
         run_case continuation asm-lu 0.3000 7400 --restart \
             --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
-    compare)
+    compare|diastole|systole)
         diastole="$seed/snapshots/t0.7500"
         systole="$seed/snapshots/t1.0400"
-        check_checkpoint "$diastole"
-        check_checkpoint "$systole"
-        run_case diastole-asm asm-lu 0.7500 200 --checkpoint "$diastole"
-        run_case diastole-mumps mumps 0.7500 200 --checkpoint "$diastole"
-        run_case systole-mumps mumps 1.0400 200 --checkpoint "$systole"
-        run_case systole-asm asm-lu 1.0400 200 --checkpoint "$systole"
+        if [[ $mode != systole ]]; then
+            check_checkpoint "$diastole"
+        fi
+        if [[ $mode != diastole ]]; then
+            check_checkpoint "$systole"
+        fi
+        if [[ $mode != systole ]]; then
+            run_case diastole-asm asm-lu 0.7500 200 --checkpoint "$diastole"
+            run_case diastole-mumps mumps 0.7500 200 --checkpoint "$diastole"
+        fi
+        if [[ $mode != diastole ]]; then
+            run_case systole-mumps mumps 1.0400 200 --checkpoint "$systole"
+            run_case systole-asm asm-lu 1.0400 200 --checkpoint "$systole"
+        fi
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, or compare" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole, or systole" >&2
         exit 2
         ;;
 esac

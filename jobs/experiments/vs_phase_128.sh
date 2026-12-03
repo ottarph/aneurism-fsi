@@ -14,7 +14,8 @@ set -eo pipefail
 mode=${1:-}
 root=${2:?Pass the absolute experiment directory}
 cd "$root"
-[[ ${SLURM_JOB_NUM_NODES:-} == 1 && ${SLURM_NTASKS:-} == 128 ]]
+[[ ${SLURM_JOB_NUM_NODES:-} == 1 ]]
+ranks=${SLURM_NTASKS:?Request one MPI task per physical core}
 source /etc/profile
 module use /cm/shared/spack-modules/modulefiles
 module load spack
@@ -31,7 +32,10 @@ python -c 'import matplotlib.font_manager'
 mapfile -t rank_cores < <(
     lscpu -p=CPU,CORE,SOCKET,ONLINE | awk -F, '$4 == "Y" && !seen[$2 "," $3]++ { print $1 }'
 )
-[[ ${#rank_cores[@]} == 128 ]]
+if [[ ${#rank_cores[@]} != "$ranks" ]]; then
+    echo "Expected one rank per physical core, got $ranks ranks for ${#rank_cores[@]} cores" >&2
+    exit 1
+fi
 export VS_RANK_CORES="${rank_cores[*]}"
 VS_BIND_AND_RUN=$(cat <<'PY'
 import os
@@ -62,7 +66,11 @@ export VS_BIND_AND_RUN
 mesh="$root/inputs/vasp08_800k_ends_tagged.xdmf"
 initial="$root/initial"
 seed="$root/runs/continuation"
-partition="$root/partition-128"
+partition="$root/partition-$ranks"
+rank_suffix=
+if [[ $ranks != 128 ]]; then
+    rank_suffix="-r$ranks"
+fi
 relaxed_tolerances=(--snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4)
 
 check_checkpoint() {
@@ -75,7 +83,7 @@ check_checkpoint() {
 run_case() {
     local name=$1 pc=$2 start=$3 steps=$4
     shift 4
-    local output="$root/runs/$name"
+    local output="$root/runs/$name$rank_suffix"
     if [[ $mode != continue-resume && -e $output ]]; then
         echo "$output already exists" >&2
         return 1

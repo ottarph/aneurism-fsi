@@ -78,8 +78,12 @@
 #
 # A case file sets (bash; the arrays are lists of words):
 #   CASE                 the name of the case. Required.
-#   MESH_NAME            the mesh. Required. MESH_ROOT, SURFACE, COARSENING and MESH_ARGS are for the mesh stage
-#                        (see jobs/mesh/vasp_generate_meshes.sh).
+#   MESH_NAME            the mesh. Required. MESH_ROOT, SURFACE, COARSENING, MESH_ARGS and SAC_POINT are for the
+#                        mesh stage (see jobs/mesh/vasp_generate_meshes.sh).
+#   SAC_POINT            "x y z", a point on the dome in the surface's units (mm), to refine the sac in the mesh
+#                        stage: "28.77 20.68 28.61" for the vasp08 surface. The sac then gets cells of about
+#                        0.2-0.25 c mm, so pick COARSENING for the total (c = 1.31 gives about 720k cells on the
+#                        subdivided surface, against 1.04 without it).
 #   PREDEFORM            1 (default) to run on X_1; 0 to run on the tagged imaged mesh, which must then exist.
 #   PREDEFORM_PREFIX     the RUN_PREFIX of the pre-deformation. Default: predeform_CASE.
 #   REFINE               1 to run the FSI on the optimized and refined mesh (the refine stage); default 0. The
@@ -177,7 +181,7 @@ submit() {
 
 run_case() {  # the case file
     # The defaults, which the case file may replace
-    local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= PREDEFORM=1 \
+    local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= SAC_POINT= PREDEFORM=1 \
         PREDEFORM_PREFIX= REFINE=0 RIGID_ENDS=0 RIGID_DIAMETERS=1.0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
         VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
     local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=()
@@ -327,7 +331,7 @@ run_case() {  # the case file
             last=$(submit mesh "$last" jobs/mesh/vasp_generate_meshes.sh \
                 NAMES="$MESH_NAME" OUT="$MESH_ROOT" REPO="$REPO" \
                 ${SURFACE:+SURFACE="$SURFACE"} ${COARSENING:+COARSENING="$COARSENING"} \
-                ${MESH_ARGS:+MESH_ARGS="$MESH_ARGS"} -- "${MESH_SBATCH[@]}")
+                ${MESH_ARGS:+MESH_ARGS="$MESH_ARGS"} ${SAC_POINT:+SAC_POINT="$SAC_POINT"} -- "${MESH_SBATCH[@]}")
         fi
     elif [[ ! -f $imaged ]] && { has_stage predeform || { has_stage fsi && [[ $PREDEFORM == 0 ]]; }; }; then
         echo "$imaged not found: add the mesh stage" >&2

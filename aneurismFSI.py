@@ -42,7 +42,6 @@ from xfsi_solver.tools.qoi import DET_F_COLUMNS, deformation_jacobian_range, ini
 from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
-from xfsi_solver.tools.vtkhdf import VTKHDFWriter
 
 from aneurysm_qoi import (
     ANEURYSM_QOI_HEADER,
@@ -56,6 +55,7 @@ from block_convergence import BlockConvergence, BlockKSPConvergence
 from boundary_tags import CellTag, FacetTag, check_facet_tags, read_tag_info
 from pulsatile_bcs import FourierPressure, WomersleyProfile, cosine_ramp, linear_ramp, read_fourier_coefficients
 from vasp_log import NewtonPrinter, VaspLog, format_parameters
+from visualization_output import visualization_paths, visualization_writers
 
 # Block Jacobi on v_r, the velocity dofs on the solid cells of the rigid wall (away from the aneurysm sphere, or
 # in the slabs at the openings), in MUMPS_ON_SOLID below, one block per rank, with ILU(0) on each block. There
@@ -326,12 +326,13 @@ def solve(
       and outflow is untouched. The mesh is fixed on the outlets, so v is the velocity relative to the mesh
       there and the reference normal is the current one. The default, 0, leaves the outlets traction free.
 
-    The output, the restart checkpoints and the snapshots are VTKHDF files (``xfsi_solver.tools.vtkhdf``):
-    u, v and p at the nodes of the mesh, with the cell tags and the owning rank of each cell, p being 0 on
-    the solid cells. With ``output_every``, the state is written to ``output_path`` every ``output_every``
-    steps; a restart writes to ``output_path`` renamed by
-    ``xfsi_solver.tools.checkpoint.restart_output_path``. Checkpoints and snapshots of earlier runs, as
-    io4dolfinx ``.bp`` files, are read as well.
+    With ``output_every``, the solver writes u and v to ``output_path`` as VTX BP4 and p to the
+    adjacent ``<stem>_p.bp``. The fixed mesh is written once per series and cell tags go to
+    ``<stem>_cell_tags.bp``. An explicit ``.vtkhdf`` output path selects the single-file visualization
+    writer. A restart adds ``_from_t<t>`` to each output file's stem.
+
+    Restart checkpoints and snapshots are VTKHDF files. The solver also reads older ADIOS2
+    ``.bp`` checkpoints.
 
     With ``snapshot_dir``, the state at the time steps closest to the times ``snapshot_times`` is also
     kept, each in a checkpoint directory ``snapshot_dir/t<t:.4f>`` of its own, by
@@ -691,7 +692,7 @@ def solve(
 
     # (t, step) are the time and number of completed steps of the current state
     submeshes = [(fluid_mesh, fluid_cell_map)]
-    t, step, checkpointer, (output_path,) = load_start_state(
+    t, step, checkpointer, output_paths = load_start_state(
         mesh,
         checkpoint_fields,
         t0=t0,
@@ -703,7 +704,7 @@ def solve(
         checkpoint_every=checkpoint_every,
         initial_state_dir=initial_state_dir,
         submeshes=submeshes,
-        output_paths=[output_path],
+        output_paths=visualization_paths(output_path) if output_every is not None else (),
         write_vtx=output_every is not None,
         file_format="vtkhdf",
         cell_tags=cell_tags,
@@ -723,11 +724,7 @@ def solve(
         cell_tags=cell_tags,
     )
 
-    # One VTKHDF file of u, v and p, with the cell tags and owning ranks; the mesh does not move (the
-    # displacement is the field u), so it is written once, with the first time.
-    writers = []
-    if output_every is not None:
-        writers = [VTKHDFWriter(output_path, mesh, checkpoint_fields, submeshes, cell_tags)]
+    writers = visualization_writers(output_paths, mesh, checkpoint_fields, submeshes, cell_tags, t)
 
     # Quantities of interest of the aneurysm sac, see aneurysm_qoi.py
     measure_qois = aneurysm_qois(
@@ -1778,7 +1775,7 @@ def main():
     dt_val = 0.0001
     T = 1.0 + 4 * dt_val
     T = 0.0 + 4 * dt_val
-    output_path = f"output/pv/{run_name}.vtkhdf"
+    output_path = f"output/pv/{run_name}.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
     vasp_log_path = f"output/qoi/{run_name}_vasp_log.txt"

@@ -74,13 +74,12 @@
 # =True adds only the derivative of the fluid pressure's force on the interface, a lighter alternative, not with
 # INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
 #
-# OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
-# cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
-# works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
-# earlier runs, in .bp files, are still read for restarts and INITIAL_STATE_RUN. The old VTX output converts
-# with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. The pinned solver needs io4dolfinx >= 2.1.0.
-# A run from before then cannot be restarted (RESTART=True): its QoI file lacks the det(F) columns, which
-# solve() refuses to append to. Continue it as a new run from its checkpoints, with INITIAL_STATE_RUN.
+# OUTPUT_EVERY writes VTX BP4 under RUN_DIR/pv/: <run>.bp for u and v, <run>_p.bp for p, and
+# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. Restarts add
+# _from_t<t> to each of these stems. Checkpoints and snapshots are VTKHDF. The solver still reads
+# older ADIOS2 .bp checkpoints for restarts and INITIAL_STATE_RUN. The pinned solver needs io4dolfinx >= 2.1.0.
+# Runs from before the November 2026 VTKHDF port lack the det(F) QoI columns required by RESTART=True.
+# Continue them as new runs using INITIAL_STATE_RUN.
 #
 # SKIP_DIRICHLET_LIFTING=True, the default, assembles the residual without lifting the Dirichlet conditions of
 # v, whose lifting by the no-slip wall cost about a Jacobian assembly on the wall in every residual; False
@@ -448,7 +447,7 @@ solve(
     mesh_path="$MESH",
     T=$T,
     dt_val=$DT,
-    output_path="$RUN_DIR/pv/$RUN_NAME.vtkhdf",
+    output_path="$RUN_DIR/pv/$RUN_NAME.bp",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,

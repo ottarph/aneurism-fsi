@@ -506,6 +506,30 @@ def test_join_restart_vtkhdf(tmp_path, mesh_path):
         np.testing.assert_allclose(v, v_exact(x.T, t).T + (offset if t > 0.35 else 0.0), atol=1e-12)
 
 
+def test_join_restart_from_vtkhdf_to_vtx(tmp_path, mesh_path):
+    pv = tmp_path / "pv"
+    pv.mkdir()
+    run_writer(mesh_path, pv / "run.vtkhdf", None, [0.1, 0.2, 0.3, 0.4, 0.5], 1)
+    run_writer(mesh_path, pv / "run_from_t0.3000.bp", pv / "run_p_from_t0.3000.bp", [0.4, 0.5, 0.6], 2, 100.0)
+    (tmp_path / "run_info.txt").write_text(
+        '    output_path="/home/x/runs/run/pv/run.vtkhdf",\n'
+        '    output_path="/home/x/runs/run/pv/run.bp",\n'
+    )
+
+    out = tmp_path / "vasp"
+    times = export(tmp_path, mesh_path, out, pad=False)
+    assert times == [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+    fluid = read_legacy_mesh(mesh_path).vertices_of(FLUID)
+    for i, t in enumerate(times):
+        offset = 100.0 if t >= 0.4 else 0.0
+        x, v = read_step(out, "velocity", i)
+        np.testing.assert_allclose(v, v_exact(x.T, t).T + offset, atol=1e-12)
+        x, p = read_step(out, "pressure", i)
+        expected_p = np.zeros(len(x))
+        expected_p[fluid] = p_exact(x[fluid].T, t) + offset
+        np.testing.assert_allclose(p.ravel(), expected_p, atol=1e-12)
+
+
 def test_run_dir_vtkhdf(tmp_path, mesh_path):
     """A run directory of jobs/fsi/aneurismFSI.sh since VTKHDF: <run>.vtkhdf in pv/, output_every in run_info.txt,
     and a Mooney-Rivlin solid with a Robin wall, which default_variables.json names as turtleFSI does."""

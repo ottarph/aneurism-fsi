@@ -121,6 +121,7 @@ def simulation_options(args):
         "snapshot_dir": str(args.output / "snapshots") if args.snapshot_times else None,
         "snapshot_times": args.snapshot_times,
         "restart": args.restart,
+        "predict_displacements": args.predict_displacements,
         "gamma_reassemble": 0.2,
         "max_quadrature_degree": 6,
         "mesh_motion_max_quadrature_degree": 6,
@@ -334,6 +335,7 @@ def main():
     parser.add_argument("--inner-iterations", type=int, default=1)
     parser.add_argument("--snes-atol-dimensionless", type=float, default=1e-6)
     parser.add_argument("--ksp-rtol", type=float)
+    parser.add_argument("--predict-displacements", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--iterative-mesh-motion", action="store_true")
     parser.add_argument("--velocity-only-capture", action="store_true")
     args = parser.parse_args()

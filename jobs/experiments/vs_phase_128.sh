@@ -100,7 +100,11 @@ run_case() {
         cat "$root/source-revisions.txt" "${VS_LAUNCHER_MANIFEST:-$root/launchers/bound.sha256}"
     } >> "$output/run_info.txt" || return
     echo "=== $name ==="
-    PETSC_OPTIONS="-log_view :$output/petsc-$SLURM_JOB_ID.log" \
+    local petsc_options=
+    if [[ $mode != predictor-* ]]; then
+        petsc_options="-log_view :$output/petsc-$SLURM_JOB_ID.log"
+    fi
+    PETSC_OPTIONS="$petsc_options" \
         srun --mpi=pmix --cpu-bind=cores bash -c '
             output=$1
             job=$2
@@ -145,6 +149,19 @@ case "$mode" in
         run_case "$mode-asm" asm-lu "$start" 200 --checkpoint "$checkpoint" "${relaxed_tolerances[@]}" || status=$?
         exit "$status"
         ;;
+    predictor-diastole|predictor-systole)
+        start=0.7500
+        if [[ $mode == predictor-systole ]]; then
+            start=1.0400
+        fi
+        checkpoint="$seed/snapshots/t$start"
+        check_checkpoint "$checkpoint"
+        common=(--checkpoint "$checkpoint" "${relaxed_tolerances[@]}")
+        status=0
+        run_case "$mode-off" asm-lu "$start" 200 "${common[@]}" --no-predict-displacements || status=$?
+        run_case "$mode-on" asm-lu "$start" 200 "${common[@]}" --predict-displacements || status=$?
+        exit "$status"
+        ;;
     compare|diastole|systole)
         diastole="$seed/snapshots/t0.7500"
         systole="$seed/snapshots/t1.0400"
@@ -164,7 +181,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole[-relaxed], or systole[-relaxed]" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole[-relaxed], systole[-relaxed], predictor-diastole, or predictor-systole" >&2
         exit 2
         ;;
 esac

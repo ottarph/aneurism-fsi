@@ -95,6 +95,7 @@ def simulation_options(args):
         "vasp_log": False,
         "solver_options": options,
         "snes_atol_dimensionless": args.snes_atol_dimensionless,
+        "interface_load": args.interface_load,
         "requires_v_sub_IS": True,
         "mumps_sphere_margin": 1e-3,
         "inflow": "womersley",
@@ -335,6 +336,7 @@ def main():
     parser.add_argument("--inner-iterations", type=int, default=1)
     parser.add_argument("--snes-atol-dimensionless", type=float, default=1e-6)
     parser.add_argument("--ksp-rtol", type=float)
+    parser.add_argument("--interface-load", choices=("dead", "follower"), default="dead")
     parser.add_argument("--predict-displacements", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--iterative-mesh-motion", action="store_true")
     parser.add_argument("--velocity-only-capture", action="store_true")

@@ -72,6 +72,8 @@ if [[ $ranks != 128 ]]; then
     rank_suffix="-r$ranks"
 fi
 relaxed_tolerances=(--snes-atol-dimensionless 2e-6 --ksp-rtol 2e-4)
+# Follower-load seed: a link to runs/continuation-follower of job 1551804 (follower load, split Newton 2e-7, from t = 0.3).
+follower_seed="$root/seed-follower"
 
 check_checkpoint() {
     if [[ ! -s "$1/checkpoint_0.vtkhdf" && ! -s "$1/checkpoint_1.vtkhdf" ]]; then
@@ -101,7 +103,7 @@ run_case() {
     } >> "$output/run_info.txt" || return
     echo "=== $name ==="
     local petsc_options=
-    if [[ $mode != predictor-* ]]; then
+    if [[ $mode != *predictor-* ]]; then
         petsc_options="-log_view :$output/petsc-$SLURM_JOB_ID.log"
     fi
     PETSC_OPTIONS="$petsc_options" \
@@ -162,6 +164,25 @@ case "$mode" in
         run_case "$mode-on" asm-lu "$start" 200 "${common[@]}" --predict-displacements || status=$?
         exit "$status"
         ;;
+    follower-predictor-pilot|follower-predictor-diastole|follower-predictor-systole)
+        # Prediction off then on, back to back, in the 5M production configuration: follower load, overlap-2 ASM with
+        # local MUMPS LU on v_s, split Newton 1e-7 (theta stays 0.501 as in the seed run; the 5M case uses 0.5 + dt).
+        start=0.7500
+        steps=200
+        if [[ $mode != follower-predictor-diastole ]]; then
+            start=1.0400
+        fi
+        if [[ $mode == follower-predictor-pilot ]]; then
+            steps=3
+        fi
+        checkpoint="$follower_seed/snapshots/t$start"
+        check_checkpoint "$checkpoint"
+        common=(--checkpoint "$checkpoint" --interface-load follower --snes-atol-dimensionless 1e-7 --ksp-rtol 2e-4)
+        status=0
+        run_case "$mode-off" asm-lu "$start" "$steps" "${common[@]}" --no-predict-displacements || status=$?
+        run_case "$mode-on" asm-lu "$start" "$steps" "${common[@]}" --predict-displacements || status=$?
+        exit "$status"
+        ;;
     compare|diastole|systole)
         diastole="$seed/snapshots/t0.7500"
         systole="$seed/snapshots/t1.0400"
@@ -181,7 +202,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole[-relaxed], systole[-relaxed], predictor-diastole, or predictor-systole" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole[-relaxed], systole[-relaxed], predictor-diastole, predictor-systole, or follower-predictor-{pilot,diastole,systole}" >&2
         exit 2
         ;;
 esac

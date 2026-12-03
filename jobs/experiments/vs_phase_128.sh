@@ -133,12 +133,16 @@ case "$mode" in
         run_case continuation asm-lu 0.3000 7400 --restart \
             --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
-    diastole-relaxed)
-        diastole="$seed/snapshots/t0.7500"
-        check_checkpoint "$diastole"
+    diastole-relaxed|systole-relaxed)
+        start=0.7500
+        if [[ $mode == systole-relaxed ]]; then
+            start=1.0400
+        fi
+        checkpoint="$seed/snapshots/t$start"
+        check_checkpoint "$checkpoint"
         status=0
-        run_case diastole-relaxed-mumps mumps 0.7500 200 --checkpoint "$diastole" "${relaxed_tolerances[@]}" || status=$?
-        run_case diastole-relaxed-asm asm-lu 0.7500 200 --checkpoint "$diastole" "${relaxed_tolerances[@]}" || status=$?
+        run_case "$mode-mumps" mumps "$start" 200 --checkpoint "$checkpoint" "${relaxed_tolerances[@]}" || status=$?
+        run_case "$mode-asm" asm-lu "$start" 200 --checkpoint "$checkpoint" "${relaxed_tolerances[@]}" || status=$?
         exit "$status"
         ;;
     compare|diastole|systole)
@@ -160,7 +164,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole, diastole-relaxed, or systole" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole[-relaxed], or systole[-relaxed]" >&2
         exit 2
         ;;
 esac

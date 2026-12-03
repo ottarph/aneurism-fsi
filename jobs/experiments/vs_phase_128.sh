@@ -78,9 +78,9 @@ run_case() {
     local output="$root/runs/$name"
     if [[ $mode != continue-resume && -e $output ]]; then
         echo "$output already exists" >&2
-        exit 1
+        return 1
     fi
-    mkdir -p "$output"
+    mkdir -p "$output" || return
     local -a run=("$root/launchers/jobs/experiments/vs_preconditioners.py" fsi "$output"
         --mesh "$mesh" --coefficients-dir "$root/inputs" --partition "$partition"
         --pc "$pc" --start-time "$start" --steps "$steps" "$@")
@@ -89,9 +89,8 @@ run_case() {
         printf '%s\n' "CPU map $VS_RANK_CORES"
         printf '%q ' python "${run[@]}"
         printf '\n'
-        cat "$root/source-revisions.txt"
-        cat "${VS_LAUNCHER_MANIFEST:-$root/launchers/bound.sha256}"
-    } >> "$output/run_info.txt"
+        cat "$root/source-revisions.txt" "${VS_LAUNCHER_MANIFEST:-$root/launchers/bound.sha256}"
+    } >> "$output/run_info.txt" || return
     echo "=== $name ==="
     PETSC_OPTIONS="-log_view :$output/petsc-$SLURM_JOB_ID.log" \
         srun --mpi=pmix --cpu-bind=cores bash -c '
@@ -126,6 +125,14 @@ case "$mode" in
         run_case continuation asm-lu 0.3000 7400 --restart \
             --checkpoint-every 100 --snapshot-times 0.7500 1.0400 "${relaxed_tolerances[@]}"
         ;;
+    diastole-relaxed)
+        diastole="$seed/snapshots/t0.7500"
+        check_checkpoint "$diastole"
+        status=0
+        run_case diastole-relaxed-mumps mumps 0.7500 200 --checkpoint "$diastole" "${relaxed_tolerances[@]}" || status=$?
+        run_case diastole-relaxed-asm asm-lu 0.7500 200 --checkpoint "$diastole" "${relaxed_tolerances[@]}" || status=$?
+        exit "$status"
+        ;;
     compare|diastole|systole)
         diastole="$seed/snapshots/t0.7500"
         systole="$seed/snapshots/t1.0400"
@@ -145,7 +152,7 @@ case "$mode" in
         fi
         ;;
     *)
-        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole, or systole" >&2
+        echo "Use pilot, local-lu-pilot, continue, continue-resume, compare, diastole, diastole-relaxed, or systole" >&2
         exit 2
         ;;
 esac

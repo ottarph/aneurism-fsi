@@ -582,6 +582,16 @@ fi
 # serially, before the solve, so that the ranks only read it.
 export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
 "$PYTHON" -c "import matplotlib.font_manager"
+# The io4dolfinx the job imports, in run_info.txt. VTKHDF visualization output needs 2.2.1 or later: with the
+# Spack env's 2.2.0 every append gets slower (eX3 job 1561002 against 1552973; ~/fsi-library/topics/checkpointing.md),
+# so refuse to start without it (PYTHONPATH_PREPEND, above).
+IO4DOLFINX=$("$PYTHON" -c "import io4dolfinx; print(io4dolfinx.__version__, io4dolfinx.__file__)")
+echo "io4dolfinx $IO4DOLFINX" | tee -a "$RUN_DIR/run_info.txt"
+if [[ $OUTPUT_FORMAT == vtkhdf && $OUTPUT_EVERY != None ]] &&
+    ! "$PYTHON" -c "import io4dolfinx, sys; v = tuple(int(x) for x in io4dolfinx.__version__.split('.')[:3]); sys.exit(v < (2, 2, 1))"; then
+    echo "OUTPUT_FORMAT=vtkhdf needs io4dolfinx >= 2.2.1, but the job imports $IO4DOLFINX; set PYTHONPATH_PREPEND" >&2
+    exit 1
+fi
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
 # Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,

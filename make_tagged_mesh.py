@@ -8,8 +8,10 @@ inside the FSI region, the sphere ``--fsi-region x y z r`` (in metres, after ``-
 the ICA aneurysm meshes. For a mesh made by ``vasp-generate-mesh`` from a surface in mm, pass ``--scale 1e-3``
 unless it was made with ``--scale-factor-h5 0.001`` (as in VaSP's tutorials); the inlet area that is printed
 shows which. A mesh from ``vasp-predeform-mesh`` goes through like the mesh it was made from.
-With ``--plane-ends``, the solid end rings are rigid and the whole lumen and outer wall can move. The
-FSI sphere still identifies the aneurysm for the displacement QoIs.
+By default (``--plane-ends``), only the solid end rings are rigid and the whole lumen and outer wall can move;
+the FSI sphere then only identifies the aneurysm for the displacement QoIs, and aneurismFSI.solve defaults to
+``pin_v_r=False`` and the tapered end Robin spring on such a mesh. ``--no-plane-ends`` splits the wall at the FSI
+sphere instead, rigid outside it, as before (and as retag_rigid_ends.py then reshapes into rigid slabs).
 
 Next to the output, ``*_tags.json`` records the FSI region, the dome point and normal of the displacement QoIs
 (those of the ICA aneurysm with the default region, else ``--dome-point`` or the FSI vertex farthest from the
@@ -86,7 +88,11 @@ def main():
         "--fsi-region", nargs=4, type=float, metavar=("X", "Y", "Z", "R"),
         help=f"centre and radius of the FSI sphere in metres (default: {(*SPHERE_CENTER, SPHERE_RADIUS)})",
     )
-    parser.add_argument("--plane-ends", action="store_true", help="pin the solid end rings and release the wall")
+    parser.add_argument(
+        "--plane-ends", action=argparse.BooleanOptionalAction, default=True,
+        help="pin only the solid end rings and release the whole wall (default); --no-plane-ends: rigid outside the "
+        "FSI sphere",
+    )
     parser.add_argument("--scale", type=float, default=1.0, help="multiply the coordinates by this (default 1)")
     parser.add_argument("--mesh-info", help="VaSP _info.json (default: <infile stem>_info.json if it exists)")
     parser.add_argument(

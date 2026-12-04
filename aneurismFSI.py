@@ -96,6 +96,10 @@ DEFAULT_V_R_OPTIONS = {
 # Since snes_atol_dimensionless became the default of solve(), snes_atol is used only with
 # snes_atol_dimensionless=None, and ksp_atol is lowered to the tighter block tolerance.
 ABSOLUTE_TOLERANCES = {"snes_atol": 1.0e-6, "ksp_atol": 1.0e-7}
+# The peak of the tapered end Robin spring on a --plane-ends mesh (solve's end_robin_k_s), over one opening
+# diameter: the lowest worst turning score of the tapered Robin inflations of 2026-12-02 on 400k and 800k
+# (~/fsi-library, aneurysm/predeformation.md, "Tapered Robin and plane-only ends: the kink at the rigid slabs")
+DEFAULT_END_ROBIN_K_S = 1.0e8
 DEFAULT_DIRECT_SOLVER_OPTIONS = fsi3d.DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": ABSOLUTE_TOLERANCES["snes_atol"]}
 DEFAULT_ITERATIVE_SOLVER_OPTIONS = fsi3d.DEFAULT_ITERATIVE_SOLVER_OPTIONS | ABSOLUTE_TOLERANCES
 MUMPS_ON_SOLID = (
@@ -192,7 +196,7 @@ def solve(
     det_F_lattice_degree=4,
     requires_v_sub_IS=None,
     mumps_sphere_margin=1.0e-3,
-    pin_v_r=True,
+    pin_v_r=None,
     scale_atol_by_dt=True,
     snes_atol_v=None,
     snes_atol_p=None,
@@ -224,7 +228,7 @@ def solve(
     steady_state_window=10,
     snes_converged_reason_on=True,
     *,
-    end_robin_k_s=0.0,
+    end_robin_k_s=None,
     end_robin_diameters=1.0,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
@@ -322,8 +326,10 @@ def solve(
       2012), in Pa/m and Pa s/m, with the theta weighting of the solid stress, as in turtleFSI's
       ``solid.py``. ``predeform.py`` has k_s = 1e5 and c_s = 10; the default, 0 and 0, is traction free.
     - ``end_robin_k_s`` and ``end_robin_diameters``: added outer-wall stiffness (Pa/m) at each opening
-      tapering linearly with inward distance in the reference mesh. Use a mesh tagged with
-      ``--plane-ends`` and set ``pin_v_r=False``.
+      tapering linearly with inward distance in the reference mesh, over ``end_robin_diameters`` opening
+      diameters. It needs a mesh tagged with ``--plane-ends`` (the default of ``make_tagged_mesh.py``). The
+      default, ``None``, is ``DEFAULT_END_ROBIN_K_S`` (1e8 Pa/m, the best of the tapered Robin inflations of
+      2026-12-02 at 1 diameter) on such a mesh and 0 on any other; 0 on a plane-ends mesh is plane-only pins.
     - ``backflow_beta``: backflow stabilisation on the outlets (Bazilevs et al., Comput. Methods Appl. Mech.
       Engrg. 198, 2009; Esmaily Moghadam et al., Comput. Mech. 48, 2011), the traction
       beta rho_f / 2 (v . n)_- v with (v . n)_- = min(v . n, 0) and n the outward normal, theta-weighted as the
@@ -345,7 +351,8 @@ def solve(
     A new run removes the snapshots of an earlier run in ``snapshot_dir``, and a restart keeps those up
     to the step it resumes from.
 
-    With ``pin_v_r=True``, the default, v = 0 is imposed on every node of the solid cells farther than
+    ``pin_v_r=None``, the default, is ``False`` on a mesh tagged with ``--plane-ends``, which has no rigid
+    wall to pin, and ``True`` on any other. With ``pin_v_r=True``, v = 0 is imposed on every node of the solid cells farther than
     ``mumps_sphere_margin`` from the elastic wall: the dofs of v_r in ``MUMPS_ON_SOLID``, with any solver. That
     wall is clamped on both faces already (RIGID outside, NO_SLIP on the lumen), so the fluid sees v = 0 there
     either way; the condition removes the free dofs inside it, whose block ILU(0) solved badly for the nearly
@@ -458,7 +465,7 @@ def solve(
     pulsatile = inflow == "womersley" or interface_pressure == "fourier"
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
-    if not (0.0 <= end_robin_k_s < np.inf and 0.0 < end_robin_diameters < np.inf):
+    if not ((end_robin_k_s is None or 0.0 <= end_robin_k_s < np.inf) and 0.0 < end_robin_diameters < np.inf):
         raise ValueError("The end Robin stiffness must be nonnegative and its length positive and finite")
     if interface_load not in ("dead", "follower"):
         raise ValueError(f"interface_load must be 'dead' or 'follower', not {interface_load!r}")
@@ -529,6 +536,12 @@ def solve(
     unique_facet_tags_global = np.unique(np.concatenate(unique_facet_tags_gathered))
     tag_info = read_tag_info(mesh_path)
     plane_ends = tag_info.plane_ends
+    # The defaults follow the mesh: plane-end pins with the tapered end Robin on a --plane-ends mesh, the
+    # pinned rigid wall on any other
+    if pin_v_r is None:
+        pin_v_r = not plane_ends
+    if end_robin_k_s is None:
+        end_robin_k_s = DEFAULT_END_ROBIN_K_S if plane_ends else 0.0
     outlet_tags = check_facet_tags(unique_facet_tags_global, plane_ends=plane_ends)
     rigid_region = tag_info.opening_region()
     if plane_ends:
@@ -930,7 +943,7 @@ def solve(
     if pin_v_r:
         if not skip_dirichlet_lifting:
             raise ValueError(
-                "pin_v_r=True (the default) needs skip_dirichlet_lifting=True, so that the pinned dofs are not "
+                "pin_v_r=True (the default without plane ends) needs skip_dirichlet_lifting=True, so that the pinned dofs are not "
                 "lifted; pass pin_v_r=False to lift"
             )
         solid_v_nodes = dolfinx.fem.locate_dofs_topological(V, mesh.topology.dim, cell_tags.find(CellTag.SOLID))

@@ -173,12 +173,29 @@
 #SBATCH -t 0-12:00:00
 #SBATCH -o /home/hellanottar/aneurismFSI/logs/%x_%j.txt
 
-# Before set -u, since the Spack shell setup may read unset variables
-module use /cm/shared/spack-modules/modulefiles
-module load spack
-spack env activate fenicsx-v011-25112026
+# LAUNCHER=srun (the default) runs on eX3, in the Spack environment below. LAUNCHER=mpirun runs on a workstation, with
+# NRANKS ranks of the mpirun and PYTHON (default python) of the calling environment, e.g. from the checkout:
+#   OMP_NUM_THREADS=1 conda run --no-capture-output -n fenicsx-env env LAUNCHER=mpirun NRANKS=16 \
+#       PYTHON=$PWD/.venv/bin/python REPO=$PWD RUNS=$PWD/output/runs BCS=predeform MESH=... bash jobs/fsi/aneurismFSI.sh
+# It keeps the FFCx cache in ~/.cache/fenics, so start runs whose forms are not cached yet one at a time.
+LAUNCHER=${LAUNCHER:-srun}
+if [[ $LAUNCHER == srun ]]; then
+    # Before set -u, since the Spack shell setup may read unset variables
+    module use /cm/shared/spack-modules/modulefiles
+    module load spack
+    spack env activate fenicsx-v011-25112026
+elif [[ $LAUNCHER != mpirun ]]; then
+    echo "LAUNCHER must be srun or mpirun, not $LAUNCHER" >&2
+    exit 1
+fi
 
 set -euo pipefail
+
+PYTHON=${PYTHON:-python}
+if [[ $LAUNCHER == mpirun && -z ${NRANKS:-} ]]; then
+    echo "LAUNCHER=mpirun needs NRANKS" >&2
+    exit 1
+fi
 
 REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 XFSI=$REPO/external/fenicsx_fsi_solver
@@ -280,7 +297,7 @@ if [[ $BCS == vasp || $BCS == predeform ]]; then
             echo "MESH_INFO $MESH_INFO not found" >&2
             exit 1
         fi
-        Q_MEAN=$(python -c "import json, sys; print(f\"{0.31 * json.load(open(sys.argv[1]))['inlet_area'] * 1e-6:.6e}\")" \
+        Q_MEAN=$("$PYTHON" -c "import json, sys; print(f\"{0.31 * json.load(open(sys.argv[1]))['inlet_area'] * 1e-6:.6e}\")" \
             "$MESH_INFO")
         echo "Q_MEAN = $Q_MEAN m^3/s, the generator's flow of $MESH_INFO"
     fi
@@ -506,7 +523,7 @@ EOF
 
 # Record which code and arguments this run (or restart) used
 {
-    echo "=== job ${SLURM_JOB_ID:-none} on $(hostname), $(date -Iseconds), ${SLURM_NTASKS:-?} ranks"
+    echo "=== job ${SLURM_JOB_ID:-none} on $(hostname), $(date -Iseconds), ${SLURM_NTASKS:-${NRANKS:-?}} ranks"
     git -C "$REPO" log -1 --format="%H %s"
     git -C "$REPO" status --short
     echo "fenicsx_fsi_solver: $(git -C "$XFSI" log -1 --format="%H %s")"
@@ -539,13 +556,15 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
 export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job
-export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
+if [[ $LAUNCHER == srun ]]; then
+    export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
+fi
 # Matplotlib (imported by aneurismFSI.py) would otherwise keep its font cache in that empty directory too,
 # and every rank would rebuild it at once. Each rebuild runs fc-list, which locks files in ~/.fontconfig on
 # NFS: in job 1496285 all 56 ranks deadlocked there. Keep the cache in one shared place and build it once,
 # serially, before the solve, so that the ranks only read it.
 export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
-python -c "import matplotlib.font_manager"
+"$PYTHON" -c "import matplotlib.font_manager"
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
 # Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,
@@ -564,11 +583,15 @@ export OMPI_MCA_coll=^han
 #
 # Plot also after a failed solve, to see how far it got, but still let the job fail with it
 status=0
-srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
+if [[ $LAUNCHER == srun ]]; then
+    srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
+else
+    mpirun -n "$NRANKS" "$PYTHON" -u -c "$PY" || status=$?
+fi
 
 # Without the solve's PETSC_OPTIONS: with -log_view to a file, the plot step, which also initialises PETSc,
 # overwrote the solve's profile (1496341)
-PETSC_OPTIONS= python -u -c "$PLOT"
+PETSC_OPTIONS= "$PYTHON" -u -c "$PLOT"
 # A login shell (bash -l) runs ~/.bash_logout at `exit`. On eX3 that runs clear_console when SHLVL is 1,
 # as in jobs submitted over a non-interactive ssh, and it fails without a terminal: under set -e that
 # made the job exit with 1 after a successful run.

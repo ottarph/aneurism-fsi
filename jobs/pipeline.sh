@@ -94,7 +94,11 @@
 #                        each opening and elastic elsewhere (the retag stage); default 0, the wall elastic only in
 #                        the FSI sphere. The pre-deformation still inflates the wall split at the FSI sphere:
 #                        predeform_iterate.py finds the FSI wall of the legacy mesh by the sphere.
-#   LEGACY_MESH          with REFINE=1, the legacy mesh.h5 of the refined mesh, which the post stage needs
+#   FSI_MESH             a tagged mesh made outside the pipeline (meshed, pre-deformed and retagged by hand) for the
+#                        fsi stage to run on. The mesh, predeform, refine and retag stages are then left out, and
+#                        REFINE, RIGID_ENDS and PREDEFORM have no effect. MESH_ROOT/MESH_NAME/MESH_NAME_info.json must
+#                        still exist at FLOW=generator, for the flow. The post stage needs LEGACY_MESH.
+#   LEGACY_MESH          with REFINE=1 or FSI_MESH, the legacy mesh.h5 of the mesh the FSI runs on, which the post stage needs
 #                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library/aneurysm/
 #                        predeformation.md, "The 5M mesh has no legacy mesh.h5 (2026-11-23)"), so without it the
 #                        post stage is skipped.
@@ -186,7 +190,7 @@ run_case() {  # the case file
     # The defaults, which the case file may replace
     local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= SAC_POINT= PREDEFORM=1 \
         PREDEFORM_PREFIX= REFINE=0 RIGID_ENDS=0 RIGID_DIAMETERS=1.0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
-        VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
+        FSI_MESH= VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
     local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=()
     local MESH_SBATCH=(-p slowq -t 0-01:00:00)
     local PREDEFORM_SBATCH=(-p defq --exclusive --ntasks=32 --ntasks-per-socket=16 -t 0-06:00:00)
@@ -206,6 +210,18 @@ run_case() {  # the case file
     if [[ -z $CASE || -z $MESH_NAME ]]; then
         echo "$1 must set CASE and MESH_NAME" >&2
         return 1
+    fi
+    # FSI_MESH: the mesh is made outside the pipeline, so the stages that make it have nothing to do (this runs in
+    # the case's subshell, so the next case gets STAGES unchanged)
+    if [[ -n $FSI_MESH ]]; then
+        local stage kept=
+        for stage in $STAGES; do
+            case $stage in
+                mesh | predeform | refine | retag) echo "$stage: FSI_MESH is set; skipped" ;;
+                *) kept+=" $stage" ;;
+            esac
+        done
+        STAGES=${kept# }
     fi
     PREDEFORM_PREFIX=${PREDEFORM_PREFIX:-predeform_$CASE}
 
@@ -296,7 +312,22 @@ run_case() {  # the case file
     if [[ $RIGID_ENDS == 1 ]]; then
         fsi_mesh=${tagged%_tagged.xdmf}_ends_tagged.xdmf
     fi
+    if [[ -n $FSI_MESH ]]; then
+        fsi_mesh=$FSI_MESH
+        legacy_mesh=$LEGACY_MESH
+        if has_stage fsi && [[ ! -f $FSI_MESH ]]; then
+            echo "FSI_MESH $FSI_MESH not found; copy it (.xdmf, .h5 and _tags.json) to the checkout" >&2
+            return 1
+        fi
+        if has_stage fsi && [[ $FLOW == generator && ! -f ${imaged%.h5}_info.json ]]; then
+            echo "${imaged%.h5}_info.json not found: the generator's flow is computed from it" >&2
+            return 1
+        fi
+    fi
 
+    if [[ -n $FSI_MESH ]]; then
+        predeform_label="made outside the pipeline, FSI_MESH"
+    fi
     echo "=== $CASE ($1): flow $FLOW (pre-deformation: $predeform_label), stages $STAGES"
     if [[ $RIGID_ENDS == 1 && $PREDEFORM == 1 ]] && has_stage predeform; then
         echo "Note: the pre-deformation inflates the wall split at the FSI sphere; the FSI run's wall is elastic" \
@@ -389,15 +420,15 @@ run_case() {  # the case file
             echo "$run exists: leave out the fsi stage, or choose another CASE" >&2
             return 1
         fi
-        if [[ $REFINE == 1 && ! -f $tagged ]] && ! has_stage refine; then
+        if [[ -n $FSI_MESH ]]; then
+            :  # checked above
+        elif [[ $REFINE == 1 && ! -f $tagged ]] && ! has_stage refine; then
             echo "$tagged not found: add the refine stage" >&2
             return 1
-        fi
-        if [[ $RIGID_ENDS == 1 && ! -f $fsi_mesh ]] && ! has_stage retag; then
+        elif [[ $RIGID_ENDS == 1 && ! -f $fsi_mesh ]] && ! has_stage retag; then
             echo "$fsi_mesh not found: add the retag stage" >&2
             return 1
-        fi
-        if [[ ! -f $tagged && ! -f $base ]]; then
+        elif [[ ! -f $tagged && ! -f $base ]]; then
             if [[ $PREDEFORM == 1 ]] && ! has_stage predeform; then
                 echo "$base not found: add the predeform stage" >&2
                 return 1
@@ -414,7 +445,7 @@ run_case() {  # the case file
 
     local post=0
     if has_stage post && [[ -z $legacy_mesh ]]; then
-        echo "post: skipped: no legacy mesh.h5 of the refined mesh $fsi_mesh; set LEGACY_MESH" \
+        echo "post: skipped: no legacy mesh.h5 of $fsi_mesh; set LEGACY_MESH" \
             "(~/fsi-library/aneurysm/predeformation.md, 'The 5M mesh has no legacy mesh.h5 (2026-11-23)')"
     elif has_stage post; then
         post=1

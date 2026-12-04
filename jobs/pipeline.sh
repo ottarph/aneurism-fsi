@@ -71,15 +71,21 @@
 # Nearly all of the inflation comes from the pressure; the flow adds its own pressure on the wall, about 170 Pa at
 # VaSP's flow and 940 Pa at the generator's (area means over the FSI wall). Raising P_MEAN by the difference
 # reproduced the generator-flow inflation of vasp08_200k, 400k and 800k to 15 um (2% of max |u_0|; 5 um in the mean),
-# against 40 um without it (~/fsi-library inbox 2026-11-19-predeform-pressure-boost-vasp08.md). The difference hardly
-# depends on the mesh (742, 767 and 769 Pa on 200k, 400k, 800k), so for a mesh of the vasp08 surface, take that of
-# 800k: PREDEFORM_P_MEAN=11960.8 (the default P_MEAN = 11200 Pa, whose cycle mean is 11322.2 Pa, plus 769 Pa). Another
-# surface needs its own difference, from inflations of one mesh at both flows.
+# against 40 um without it (~/fsi-library/aneurysm/predeformation.md, "Flow's share of the inflation, and the
+# pressure boost (2026-11-19)"). The difference hardly depends on the mesh (742, 767 and 769 Pa on 200k, 400k,
+# 800k), so for a mesh of the vasp08 surface, take that of 800k: PREDEFORM_P_MEAN=11960.8 (the default
+# P_MEAN = 11200 Pa, whose cycle mean is 11322.2 Pa, plus 769 Pa). Another surface needs its own difference, from
+# inflations of one mesh at both flows.
 #
 # A case file sets (bash; the arrays are lists of words):
 #   CASE                 the name of the case. Required.
-#   MESH_NAME            the mesh. Required. MESH_ROOT, SURFACE, COARSENING and MESH_ARGS are for the mesh stage
-#                        (see jobs/mesh/vasp_generate_meshes.sh).
+#   MESH_NAME            the mesh. Required. MESH_ROOT, SURFACE, COARSENING, MESH_ARGS and SAC_POINT are for the
+#                        mesh stage (see jobs/mesh/vasp_generate_meshes.sh).
+#   SAC_POINT            "x y z", a point on the dome in the surface's units (mm), to refine the sac in the mesh
+#                        stage. Default: the mesh stage's, "28.77 20.68 28.61", the vasp08 surface's dome, so the
+#                        sac is refined unless SAC_POINT=none. The sac then gets cells of about 0.2-0.25 c mm, so
+#                        pick COARSENING for the total (c = 1.31 gives about 720k cells on the subdivided surface,
+#                        against 1.04 without it).
 #   PREDEFORM            1 (default) to run on X_1; 0 to run on the tagged imaged mesh, which must then exist.
 #   PREDEFORM_PREFIX     the RUN_PREFIX of the pre-deformation. Default: predeform_CASE.
 #   REFINE               1 to run the FSI on the optimized and refined mesh (the refine stage); default 0. The
@@ -93,8 +99,9 @@
 #                        REFINE, RIGID_ENDS and PREDEFORM have no effect. MESH_ROOT/MESH_NAME/MESH_NAME_info.json must
 #                        still exist at FLOW=generator, for the flow. The post stage needs LEGACY_MESH.
 #   LEGACY_MESH          with REFINE=1 or FSI_MESH, the legacy mesh.h5 of the mesh the FSI runs on, which the post stage needs
-#                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library inbox
-#                        2026-11-23-refined-mesh-no-legacy-h5.md), so without it the post stage is skipped.
+#                        (jobs/post/vasp_export.sh). No code writes one yet (~/fsi-library/aneurysm/
+#                        predeformation.md, "The 5M mesh has no legacy mesh.h5 (2026-11-23)"), so without it the
+#                        post stage is skipped.
 #   FLOW                 generator (default) or vasp, see above.
 #   PREDEFORM_FLOW       same (default): inflate at FLOW; or boosted (FLOW=generator only, see above), with
 #   PREDEFORM_P_MEAN     P_MEAN of the boosted inflation, e.g. 11960.8 for the vasp08 surface. Required for boosted.
@@ -181,7 +188,7 @@ submit() {
 
 run_case() {  # the case file
     # The defaults, which the case file may replace
-    local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= PREDEFORM=1 \
+    local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= SAC_POINT= PREDEFORM=1 \
         PREDEFORM_PREFIX= REFINE=0 RIGID_ENDS=0 RIGID_DIAMETERS=1.0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
         FSI_MESH= VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
     local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=()
@@ -358,7 +365,7 @@ run_case() {  # the case file
             last=$(submit mesh "$last" jobs/mesh/vasp_generate_meshes.sh \
                 NAMES="$MESH_NAME" OUT="$MESH_ROOT" REPO="$REPO" \
                 ${SURFACE:+SURFACE="$SURFACE"} ${COARSENING:+COARSENING="$COARSENING"} \
-                ${MESH_ARGS:+MESH_ARGS="$MESH_ARGS"} -- "${MESH_SBATCH[@]}")
+                ${MESH_ARGS:+MESH_ARGS="$MESH_ARGS"} ${SAC_POINT:+SAC_POINT="$SAC_POINT"} -- "${MESH_SBATCH[@]}")
         fi
     elif [[ ! -f $imaged ]] && { has_stage predeform || { has_stage fsi && [[ $PREDEFORM == 0 ]]; }; }; then
         echo "$imaged not found: add the mesh stage" >&2
@@ -439,7 +446,7 @@ run_case() {  # the case file
     local post=0
     if has_stage post && [[ -z $legacy_mesh ]]; then
         echo "post: skipped: no legacy mesh.h5 of $fsi_mesh; set LEGACY_MESH" \
-            "(~/fsi-library inbox 2026-11-23-refined-mesh-no-legacy-h5.md)"
+            "(~/fsi-library/aneurysm/predeformation.md, 'The 5M mesh has no legacy mesh.h5 (2026-11-23)')"
     elif has_stage post; then
         post=1
     fi

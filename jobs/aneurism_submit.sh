@@ -9,19 +9,21 @@
 #
 # Run it on an eX3 login node, in the checkout. jobs/pipeline.sh describes the stages, the variables below and where
 # the files go. Sub-project 08's run matrix, which this file replaced, is at ba37221:jobs/vasp08_submit.sh. The
-# numbers below are from the inbox of 2026-11-19 and 2026-12-01 (~/fsi-library/inbox, or the pages once merged).
+# numbers below are from 2026-11-19 and 2026-12-01; the library page and section of each is in ~/fsi-library, as cited.
 #
 # The mesh is made and pre-deformed on the workstation, outside the pipeline (FSI_MESH), so the chain on eX3 is:
-#   mesh, predeform, refine, retag   skipped (FSI_MESH). How the mesh was made (~/fsi-library inbox, 2026-12-01):
+#   mesh, predeform, refine, retag   skipped (FSI_MESH). How the mesh was made (2026-12-01):
 #              - the surface subdivided once (vmtksurfacesubdivision -method butterfly), which lets VaSP's generator
 #                mesh it at c = 0.5 with a clean 0.25 mm wall: aneurysm_5M, 5.34M cells (meshes/5M/aneurysm_5M/;
-#                2026-12-01-surface-subdivision-clean-5m-wall.md). On the unsubdivided surface the generator broke
+#                ~/fsi-library/aneurysm/full-pipeline.md, "A clean 5M wall from a subdivided surface
+#                (2026-12-01)"). On the unsubdivided surface the generator broke
 #                the wall at c = 0.5, which is why the earlier 5M mesh was vasp08_800k refined;
 #              - pre-deformed from an 800k mesh of the same surface: its inflation (BCS=predeform with the wall of this
 #                run, rigid ends and backflow stabilisation, at VaSP's flow with the boosted pressure P_MEAN = 11960.8)
 #                moved onto aneurysm_5M by transfer_displacement.py, then X_1 = x - u (predeform_iterate.py update).
 #                Moving 400k onto 800k differed from 800k's own inflation by at most 3.4% of max |u| = 1.02 mm
-#                (2026-12-01-coarse-inflation-transfer-validation.md);
+#                (~/fsi-library/aneurysm/predeformation.md, "The 5M mesh: moving an 800k inflation onto it
+#                (2026-12-01)");
 #              - X_1 optimized with gmsh (optimize_tagged_mesh.py) and retagged with rigid ends of one diameter
 #                (retag_rigid_ends.py): aneurysm_5M_predeformed_opt_ends_tagged, 5,183,719 cells, smallest dihedral
 #                angle 6.9 degrees in the fluid and 11.9 in the solid.
@@ -39,7 +41,8 @@
 #     0.31 m/s times the inlet area of aneurysm_5M_info.json (11.53 mm^2, 3.575e-6 m^3/s).
 #   - Time stepping: theta = 0.5 + dt, and dt = 1e-4. The FSI wall edges of aneurysm_5M (0.17 mm in the mean) are half
 #     those of vasp08_800k (0.34 mm), as on the refined mesh this dt was chosen for: a peak cell CFL of about
-#     1.0-1.2 (2026-11-19-cost-model-5m-run.md; not measured on this mesh). Two cycles are 19,020 steps. Output every
+#     1.0-1.2 (~/fsi-library/aneurysm/full-pipeline-qg.md, "Cost per step of the 800k runs and an estimate for 5M
+#     (2026-11-19)"; not measured on this mesh). Two cycles are 19,020 steps. Output every
 #     1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
 #   - Solver: MUMPS_ON_SOLID with its default ILU(0) on the fluid velocity block, pin_v_r (the default).
 #   - Wall: VaSP's "medium" three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the default D1;
@@ -50,11 +53,11 @@
 #     (3.83, 2.65 and 1.60 mm) and 1.5 diameters about its axis; the rest of the wall is elastic. On the old refined
 #     mesh this made MUMPS_ON_SOLID's MUMPS block 2.70M solid velocity dofs at the 1 mm margin; MUMPS on a block of that
 #     size (2.65M dofs) was benchmarked as feasible on one defq node: 46 GB, 15 s per refactorization
-#     (2026-11-19-mumps-elastic-solid-5m.md). Not counted on this mesh, which has 686k solid cells against 602k.
+#     (~/fsi-library/topics/fsi3d-linear-solvers.md, "MUMPS_ON_SOLID on the 5M mesh (2026-11-19)"). Not counted on this mesh, which has 686k solid cells against 602k.
 #
 # Cost (estimates from the old refined mesh, nothing measured past t = 0.003 at 5M): 40-48 s per step on one defq
 # node with 64 ranks with the elastic wall: about 9-10 days for two cycles. xeonmaxq was 1.5 times and genoaxq 2.2
-# times faster than defq at 800k (2026-11-19-cost-model-5m-run.md). The 5M smoke run (job 1530992, defq, 64 ranks)
+# times faster than defq at 800k (the same page and section as the time step above). The 5M smoke run (job 1530992, defq, 64 ranks)
 # peaked at 6.6 GB per rank, about 420 GB on the node; genoaxq's memory is not in the library, so the run stays on
 # defq, where that was measured. Output: about 45 MB per output time at 5M, about 90 GB for the run.
 

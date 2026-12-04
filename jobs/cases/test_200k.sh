@@ -4,7 +4,8 @@
 # that the mesh stage runs, on slowq); its one-step pre-deformation at VaSP's flow with the boosted pressure (13 min
 # for vasp08_200k at that flow in sub-project 08, on 32 defq ranks); 100 steps of dt = 1e-4 at the generator's flow
 # (t up to 0.01, at the start of the ramps; VaSP's max CFL of 200k qg was 21 at dt = 1e-3), with theta = 0.5 + dt and
-# ILU(0); and all of the post-processing and figures on those steps (each job some minutes).
+# ILU(0); and all of the post-processing and figures on those steps (each job some minutes). The mesh stage refines
+# the sac by default, so the mesh has about 301k cells rather than vasp08_200k's 174k (SAC_POINT=none for those).
 #
 #   bash jobs/pipeline.sh jobs/cases/test_200k.sh
 #   SUBMIT=1 bash jobs/pipeline.sh jobs/cases/test_200k.sh

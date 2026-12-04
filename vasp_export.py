@@ -25,13 +25,12 @@ no adios2):
     python vasp_export.py run.bp meshes/final_mesh_100k.h5 out --p run_p.bp
 
 ``<run_dir>`` is a run directory of jobs/fsi/aneurismFSI.sh, with the output in ``pv/`` and ``run_info.txt``.
-Since fenicsx_fsi_solver 4b538e0 the output is one VTKHDF file, ``<run>.vtkhdf``, of u, v and p at the P2
-nodes, each node once. Runs before it wrote VTX files: u and v in ``<run>.bp`` and p in ``<run>_p.bp``, each
-block of a rank with its ghost nodes. A ``.vtkhdf`` or ``.bp`` path is the (u, v) file instead of a run
-directory; p is read from the same VTKHDF file, or from the VTX file next to it as ``<stem>_p.bp``, or from the
-file given by ``--p``; ``--p none`` skips the pressure. Restarted runs wrote ``<stem>_from_t<t>.vtkhdf`` (or
-``.bp``) next to the first file (``xfsi_solver.tools.checkpoint.restart_output_path``); these are joined, the
-later file taking over from its first time.
+The VTX output is split between the parent mesh's ``<run>.bp`` for u and v and the fluid submesh's
+``<run>_p.bp`` for p. VTKHDF output stores all three fields in one ``<run>.vtkhdf`` file. Give a run
+directory or a visualization path. Pressure is read from the matching output file unless ``--p``
+selects a file or ``--p none`` skips it. Restart files carry ``_from_t<t>`` in their stems. For a run
+directory, the exporter joins VTX and VTKHDF segments, with a later segment taking over from its
+first time.
 
 VaSP's ``fsi_region``, the sphere its spectra sample in, comes from the ``<tagged>_tags.json`` that
 make_tagged_mesh.py writes next to the run's tagged mesh: that given by ``--tagged-mesh``, or else the
@@ -298,11 +297,30 @@ def vtx_times(path):
     return times
 
 
-def restart_files(path):
-    """``path`` and the files ``<stem>_from_t<t><suffix>`` of its restarts next to it."""
+RESTART_SUFFIX = r"_from_t[0-9.eE+-]+"
+
+
+def restart_files(path, suffixes=None):
+    """The original output and existing restart segments of the requested format(s)."""
     path = Path(path)
-    pattern = re.compile(re.escape(path.stem) + r"_from_t[0-9.eE+-]+" + re.escape(path.suffix) + "$")
-    return [path] + sorted(p for p in path.parent.iterdir() if pattern.fullmatch(p.name))
+    extensions = "|".join(map(re.escape, suffixes or (path.suffix,)))
+    pattern = re.compile(rf"{re.escape(path.stem)}(?:{RESTART_SUFFIX})?(?:{extensions})")
+    if not path.parent.is_dir():
+        return []
+    # When identical times appear in both formats, prefer the format recorded by the latest job.
+    return sorted(
+        (p for p in path.parent.iterdir() if pattern.fullmatch(p.name)),
+        key=lambda p: (p.suffix == path.suffix, p.name),
+    )
+
+
+def pressure_file(path):
+    """Find the companion of a VTX segment, with the restart suffix after ``_p``."""
+    if path.suffix == VTKHDF_SUFFIX:
+        return path
+    restart = re.search(rf"{RESTART_SUFFIX}$", path.stem)
+    stem, suffix = (path.stem[: restart.start()], restart[0]) if restart else (path.stem, "")
+    return path.with_name(f"{stem}_p{suffix}.bp")
 
 
 def join_series(files, t_min=-np.inf, t_max=np.inf, stride=1, tol=1e-9):
@@ -581,38 +599,33 @@ def output_every(run_info):
     return None
 
 
-def find_inputs(source, p_arg):
-    """The (u, v) output file, the p file or None, and the run record (or {}) of a run dir or of an output file.
-    The p file of a VTKHDF file is the file itself."""
+def find_output_files(source):
+    """The visualization segments of a run directory or output path and its run record."""
     source = Path(source).expanduser()
-    run_info = {}
     if source.suffix in (".bp", VTKHDF_SUFFIX):
         uv = source
-        if (source.parent.parent / "run_info.txt").exists():
-            run_info = parse_run_info(source.parent.parent / "run_info.txt")
+        files = restart_files(uv)
+        record = source.parent.parent / "run_info.txt"
+        run_info = parse_run_info(record) if record.exists() else {}
     else:
-        if (source / "run_info.txt").exists():
-            run_info = parse_run_info(source / "run_info.txt")
-        if "output_path" in run_info and (source / "pv" / Path(run_info["output_path"]).name).exists():
-            uv = source / "pv" / Path(run_info["output_path"]).name
-        else:
+        directory = source / "pv"
+        record = source / "run_info.txt"
+        run_info = parse_run_info(record) if record.exists() else {}
+        uv = directory / Path(run_info["output_path"]).name if "output_path" in run_info else None
+        files = restart_files(uv, (".bp", VTKHDF_SUFFIX)) if uv is not None else []
+        if not files:
             candidates = [
-                p
-                for p in sorted([*(source / "pv").glob("*.bp"), *(source / "pv").glob(f"*{VTKHDF_SUFFIX}")])
-                if not re.search(r"(_p|_cell_tags|_from_t[0-9.eE+-]+)\.(bp|vtkhdf)$", p.name)
+                path
+                for path in sorted([*directory.glob("*.bp"), *directory.glob(f"*{VTKHDF_SUFFIX}")])
+                if not re.search(rf"(_p|_cell_tags|{RESTART_SUFFIX})\.(bp|vtkhdf)$", path.name)
             ]
             if len(candidates) != 1:
-                raise FileNotFoundError(f"Expected one (u, v) output file in {source / 'pv'}, found {candidates}")
+                raise FileNotFoundError(f"Expected one (u, v) output file in {directory}, found {candidates}")
             uv = candidates[0]
-    if p_arg is not None:
-        p = None if p_arg.lower() == "none" else Path(p_arg).expanduser()
-    elif uv.suffix == VTKHDF_SUFFIX:
-        p = uv
-    else:
-        p = uv.with_name(f"{uv.stem}_p.bp")
-        if not p.exists():
-            raise FileNotFoundError(f"No pressure file {p}; give it with --p, or --p none")
-    return uv, p, run_info
+            files = restart_files(uv, (".bp", VTKHDF_SUFFIX))
+    if not files:
+        raise FileNotFoundError(f"No visualization files for {uv}")
+    return uv, files, run_info
 
 
 def export(
@@ -633,13 +646,13 @@ def export(
     the legacy mesh."""
     if save_deg not in (1, 2):
         raise ValueError(f"save_deg must be 1 or 2, not {save_deg}")
-    uv_path, p_path, run_info = find_inputs(source, p)
+    uv_path, uv_files, run_info = find_output_files(source)
     if fsi_region is None:
         fsi_region = find_fsi_region(tagged_mesh, run_info)
     out = Path(out).expanduser()
     mesh = read_legacy_mesh(mesh_path)
 
-    uv_plan = join_series(restart_files(uv_path), t_min, t_max, stride)
+    uv_plan = join_series(uv_files, t_min, t_max, stride)
     times = [t for _, ts in uv_plan for t in ts]
     if len(times) < 2:
         raise ValueError(f"{len(times)} steps of {uv_path} in [{t_min}, {t_max}]; VaSP needs at least two")
@@ -648,7 +661,7 @@ def export(
     if pad and times[0] < 0.5 * interval:
         # turtleFSI writes no step at t = 0, and VaSP takes the first step to be at t = interval
         print(f"Leaving out the step at t = {times[0]:g}")
-        uv_plan = join_series(restart_files(uv_path), max(t_min, 0.5 * interval), t_max, stride)
+        uv_plan = join_series(uv_files, max(t_min, 0.5 * interval), t_max, stride)
         times = [t for _, ts in uv_plan for t in ts]
     if np.any(np.abs(steps - interval) > 1e-6 * interval):
         print(f"Warning: uneven time steps between {steps.min()} and {steps.max()}")
@@ -684,36 +697,40 @@ def export(
     for w in writers.values():
         w.close()
 
-    if p_path is not None:
-        fluid_vertices = mesh.vertices_of(FLUID_ID)
-
-        if p_path.suffix == VTKHDF_SUFFIX:
-            # p is stored at every P2 node, 0 outside the fluid: match all of them, and write the vertices,
-            # which come first
-            p_targets, p_num_written = p2_points, len(mesh.coordinates)
-
-            def p_coverage(src):
-                if np.any(src < 0):
-                    raise ValueError(f"{np.count_nonzero(src < 0)} P2 nodes of the mesh have no point in {p_path}")
-
+    if p is None or str(p).lower() != "none":
+        if p is None:
+            p_plan = [(pressure_file(file), steps) for file, steps in uv_plan]
         else:
-            # A VTX file of p holds the vertices of the fluid cells only
-            p_targets, p_num_written = mesh.coordinates, None
+            p_path = Path(p).expanduser()
+            p_plan = join_series(restart_files(p_path), times[0], times[-1])
+            p_plan = [(f, [t for t in ts if np.min(np.abs(np.array(times) - t)) < 1e-9]) for f, ts in p_plan]
 
-            def p_coverage(src):
-                if not np.array_equal(np.flatnonzero(src >= 0), fluid_vertices):
-                    raise ValueError(f"The points of {p_path} are not the vertices of the fluid cells")
-
+        fluid_vertices = mesh.vertices_of(FLUID_ID)
         writer = SeriesWriter(out / "Visualization", "pressure", mesh.coordinates, mesh.cells, 1)
         writer.pad(padding)
-        p_plan = join_series(restart_files(p_path), times[0], times[-1])
-        p_plan = [(f, [t for t in ts if np.min(np.abs(np.array(times) - t)) < 1e-9]) for f, ts in p_plan]
-        p_written = convert_series(
-            [s for s in p_plan if s[1]], ["p"], {"p": writer}, p_targets, 0.0, p_coverage, p_num_written
-        )
+        p_written = []
+        for p_path, steps in p_plan:
+            if not steps:
+                continue
+            if not p_path.exists():
+                raise FileNotFoundError(f"No pressure file {p_path}; give it with --p, or --p none")
+            vtkhdf = p_path.suffix == VTKHDF_SUFFIX
+            # VTKHDF stores p at every P2 node, with zeros outside the fluid. VTX stores only fluid vertices.
+            p_targets = p2_points if vtkhdf else mesh.coordinates
+            p_num_written = len(mesh.coordinates) if vtkhdf else None
+
+            def p_coverage(src, vtkhdf=vtkhdf, p_path=p_path):
+                if vtkhdf and np.any(src < 0):
+                    raise ValueError(f"{np.count_nonzero(src < 0)} P2 nodes of the mesh have no point in {p_path}")
+                if not vtkhdf and not np.array_equal(np.flatnonzero(src >= 0), fluid_vertices):
+                    raise ValueError(f"The points of {p_path} are not the vertices of the fluid cells")
+
+            p_written.extend(
+                convert_series([(p_path, steps)], ["p"], {"p": writer}, p_targets, 0.0, p_coverage, p_num_written)
+            )
         writer.close()
         if len(p_written) != len(written) or not np.allclose(p_written, written, rtol=0, atol=1e-9):
-            raise ValueError(f"{p_path} does not have the times of {uv_path}")
+            raise ValueError(f"The pressure output does not have the times of {uv_path}")
 
     variables = default_variables(interval, written[-1], run_info, fsi_region, save_deg)
     (out / "Checkpoint" / "default_variables.json").write_text(json.dumps(variables, indent=2) + "\n")

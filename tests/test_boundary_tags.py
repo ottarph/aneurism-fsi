@@ -158,6 +158,26 @@ def test_bc_facet_tags_by_area(cube):
     assert check_facet_tags(list(n_new)) == [2, 3, 102]
 
 
+def test_plane_ends_keep_only_legacy_end_rings_rigid(cube):
+    domain, _, ft = cube
+    ids = legacy_ids_by_area(domain, ft)
+    tags = bc_facet_tags(domain, ft, ids, *CUBE_SPHERE, plane_ends=True)
+    original = counts(domain, ft)
+    expected = {
+        FacetTag.INLET: original[ids.inlet],
+        FacetTag.FSI: original[ids.interface],
+        FacetTag.RIGID: original[ids.solid_ends],
+        FacetTag.OUTER_FREE: original[ids.outer],
+        **{outlet_tag(k): original[legacy] for k, legacy in enumerate(ids.outlets)},
+    }
+    assert counts(domain, tags) == expected
+    assert check_facet_tags(list(expected), plane_ends=True) == [2, 3, 102]
+    with pytest.raises(RuntimeError, match="NO_SLIP"):
+        check_facet_tags([*expected, FacetTag.NO_SLIP], plane_ends=True)
+    with pytest.raises(RuntimeError, match="missing"):
+        check_facet_tags(list(expected))
+
+
 def write_info(path, **overrides):
     info = {"inlet_id": [5], "outlet_ids": [7, 2, 4], "solid_side_wall_id": 11, "interface_fsi_id": 22,
             "solid_outer_wall_id": 33, "fluid_volume_id": 0, "solid_volume_id": 1, "inlet_area": 0.25}
@@ -237,13 +257,14 @@ def test_vasp_file(shared_tmp):
     assert vasp_file(shared_tmp / "m.h5", "_info.json") is None
 
 
-def test_tag_info_roundtrip(shared_tmp):
+@pytest.mark.parametrize("plane_ends", [False, True])
+def test_tag_info_roundtrip(shared_tmp, plane_ends):
     xdmf = shared_tmp / "mesh_tagged.xdmf"
     with pytest.warns(UserWarning, match="not found"):
         default = read_tag_info(xdmf)
     assert (default.fsi_center, default.fsi_radius, default.dome_point) == (SPHERE_CENTER, SPHERE_RADIUS, None)
     info = TagInfo(fsi_center=(1.0, 2.0, 3.0), fsi_radius=0.5, dome_point=(1.0, 2.0, 3.5),
-                   dome_normal=(0.0, 0.0, 1.0), outlet_tags=[2, 3, 102], scale=1e-3)
+                   dome_normal=(0.0, 0.0, 1.0), outlet_tags=[2, 3, 102], scale=1e-3, plane_ends=plane_ends)
     if comm.rank == 0:
         write_tag_info(xdmf, info)
     comm.barrier()

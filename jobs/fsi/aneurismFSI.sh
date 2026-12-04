@@ -82,7 +82,10 @@
 # INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
 #
 # OUTPUT_EVERY writes VTX BP4 under RUN_DIR/pv/: <run>.bp for u and v, <run>_p.bp for p, and
-# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. Restarts add
+# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. OUTPUT_FORMAT=vtkhdf
+# writes one VTKHDF file instead, RUN_DIR/pv/<run>.vtkhdf, with u, v, p and the cell tags, gzip-compressed
+# with shuffle (xfsi_solver.tools.vtkhdf); with io4dolfinx before 2.2.1 its appends slow down with every
+# write, so put 2.2.1 first with PYTHONPATH_PREPEND (below). Restarts add
 # _from_t<t> to each of these stems. Checkpoints and snapshots are VTKHDF. The solver still reads
 # older ADIOS2 .bp checkpoints for restarts and INITIAL_STATE_RUN. The pinned solver needs io4dolfinx >= 2.1.0.
 # Runs from before the November 2026 VTKHDF port lack the det(F) QoI columns required by RESTART=True.
@@ -265,6 +268,15 @@ T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
 OUTPUT_EVERY=${OUTPUT_EVERY:-${VTX_SAVE_EVERY:-$DEFAULT_OUTPUT_EVERY}}
+OUTPUT_FORMAT=${OUTPUT_FORMAT:-vtx}
+case $OUTPUT_FORMAT in
+    vtx) OUTPUT_SUFFIX=.bp ;;
+    vtkhdf) OUTPUT_SUFFIX=.vtkhdf ;;
+    *)
+        echo "OUTPUT_FORMAT must be vtx or vtkhdf, not \"$OUTPUT_FORMAT\"" >&2
+        exit 1
+        ;;
+esac
 NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-$DEFAULT_NUM_SNAPSHOTS}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
@@ -473,7 +485,7 @@ solve(
     mesh_path="$MESH",
     T=$T,
     dt_val=$DT,
-    output_path="$RUN_DIR/pv/$RUN_NAME.bp",
+    output_path="$RUN_DIR/pv/$RUN_NAME$OUTPUT_SUFFIX",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
@@ -554,7 +566,8 @@ EOF
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # PYTHONPATH_PREPEND: directories put before everything, the Spack env included, e.g. pure-Python packages newer
-# than the env's (installed with pip install --no-deps --target). Not needed for io4dolfinx since the env has 2.1.0.
+# than the env's (installed with pip install --no-deps --target). For OUTPUT_FORMAT=vtkhdf, io4dolfinx 2.2.1:
+#   PYTHONPATH_PREPEND=/home/hellanottar/aneurismFSI/venvs/io4dolfinx-2.2.1/lib/python3.13/site-packages
 # A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
 export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job

@@ -113,7 +113,8 @@
 #                        labelled fsi1, fsi2, ... Each end but the last must fall on a restart checkpoint (a multiple
 #                        of CHECKPOINT_EVERY steps of DT): a run writes no checkpoint at its last step, so the next job
 #                        would redo the steps since the last one. Set SNAPSHOT_TIMES in FSI_VARS too, since each job
-#                        would otherwise place its NUM_SNAPSHOTS snapshots by its own T. Default: one job, to T.
+#                        would otherwise place its NUM_SNAPSHOTS snapshots by its own T; each job is given those up to
+#                        its end time. Default: one job, to T.
 #   EXPORT_VARS          VAR=value words for jobs/post/vasp_export.sh, e.g. T_MIN=0.951
 #   POST_VARS            VAR=value words for each jobs/post/vasp_postprocess.sh job, e.g. "BANDS=25 100"
 #   HIPASS               1 to run hipass too. Default: 0.
@@ -449,13 +450,24 @@ run_case() {  # the case file
                 "${SHARED_VARS[@]}" "${FSI_VARS[@]}" REPO="$REPO" RUNS="$RUNS" MESH="$fsi_mesh" RUN_NAME="$CASE" \
                 -- "${FSI_SBATCH[@]}")
         else
-            # One job per end time, chained; the later words (T, RESTART) replace those of FSI_VARS
-            local k=0 end restart=False
+            # One job per end time, chained; the later words (T, RESTART, SNAPSHOT_TIMES) replace those of FSI_VARS.
+            # The solver refuses snapshot times after its T, so each job gets those of SNAPSHOT_TIMES up to its end
+            # (a restart keeps the snapshots the jobs before it wrote).
+            local k=0 end restart=False word all_snapshots= snapshots
+            for word in "${FSI_VARS[@]}"; do
+                [[ $word == SNAPSHOT_TIMES=* ]] && all_snapshots=${word#SNAPSHOT_TIMES=}
+            done
             for end in "${FSI_STAGES[@]}"; do
                 k=$((k + 1))
+                snapshots=()
+                if [[ -n $all_snapshots ]]; then
+                    snapshots=("SNAPSHOT_TIMES=$(LC_ALL=C awk -v end="$end" \
+                        '{ for (i = 1; i <= NF; i++) if ($i <= end * (1 + 1e-9)) printf "%s%s", (n++ ? " " : ""), $i }' \
+                        <<< "$all_snapshots")")
+                fi
                 last=$(submit "fsi$k" "$last" jobs/fsi/aneurismFSI.sh \
                     "${SHARED_VARS[@]}" "${FSI_VARS[@]}" REPO="$REPO" RUNS="$RUNS" MESH="$fsi_mesh" RUN_NAME="$CASE" \
-                    T="$end" RESTART=$restart -- "${FSI_SBATCH[@]}")
+                    T="$end" RESTART=$restart "${snapshots[@]}" -- "${FSI_SBATCH[@]}")
                 restart=True
             done
         fi

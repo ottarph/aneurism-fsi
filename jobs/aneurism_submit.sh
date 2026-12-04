@@ -104,8 +104,19 @@
 # With the 800k runs' counts at dt = 1e-4 (2.4-2.6 Newton iterations per step, 21-23 FGMRES per Newton iteration),
 # taken as 2.5 and 25, a step takes about 37 s on one node and 19 s on two: about 8 and 4 days for two cycles (6-11
 # and 3.2-5.7 days for 2.0-3.0 Newton and 22-30 FGMRES). The counts are not measured at 5M in a loaded state, and
-# output is not included. milanq has no time limit; the run is five jobs of 3 days each (below). Output:
-# about 45 MB per output time at 5M, about 170 GB for the run at 2 kHz.
+# output is not included. milanq has no time limit; the run is five jobs of 3 days each (below).
+#
+# Output: one compressed VTKHDF file per job (OUTPUT_FORMAT=vtkhdf, gzip 4 with shuffle; the user's decision of
+# 2026-12-04, in place of VTX), with io4dolfinx 2.2.1 from a venv put in front of the Spack env (PYTHONPATH_PREPEND),
+# since with 2.2.0 every append got slower. On the 5.19M-cell rigid-slab mesh at 256 milanq ranks writing to home,
+# 2.2.1 appended in 10-12 s with no trend over 200 appends, each adding 320 MB (job 1561002,
+# ~/aneurismFSI/experiments/io-vtkhdf-221-20261204/ on eX3); VTX adds 464 MB per write (job 1552973,
+# ~/aneurismFSI/experiments/io-backends-20261202/). So, at 2 kHz:
+#   - size: 3,804 output times of 320 MB, about 1.2 TB, plus 20 snapshots of 0.55 GB and two checkpoint slots of
+#     0.58 GB (VTX would be about 1.8 TB);
+#   - time: an append every 5 steps is about 2.2 s per step at home's 11 s, 11% of a 19 s step, or about 0.5 days
+#     over the run. D1 appended VTKHDF 3-5 times faster than home on n022 (~/fsi-library/infrastructure/ex3.md,
+#     "Storage and paths"), which is not measured with 2.2.1 or on milanq.
 
 # As a script: run jobs/pipeline.sh on this file
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
@@ -135,7 +146,9 @@ MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg
 # before wrote at its end: steps 3750, 7500, 11250, 15000 and 19020, on the restart checkpoints every 250 steps. The 20
 # snapshots are fixed at k T / 20 of the whole run, so the jobs agree on them.
 FSI_STAGES=(0.375 0.75 1.125 1.5 1.902)
-FSI_VARS=(T=1.902 DT=1e-4 THETA_SHIFT=0.001 OUTPUT_EVERY=5 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
+FSI_VARS=(T=1.902 DT=1e-4 THETA_SHIFT=0.001 OUTPUT_EVERY=5 OUTPUT_FORMAT=vtkhdf
+    PYTHONPATH_PREPEND=/home/hellanottar/aneurismFSI/venvs/io4dolfinx-2.2.1/lib/python3.13/site-packages
+    CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
     MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG" SOLVER=asm_on_solid SNES_ATOL_DIMENSIONLESS=1e-7
     "SNAPSHOT_TIMES=0.0951 0.1902 0.2853 0.3804 0.4755 0.5706 0.6657 0.7608 0.8559 0.951 1.0461 1.1412 1.2363 1.3314 1.4265 1.5216 1.6167 1.7118 1.8069 1.902")
 # n015 and n016: the milanq nodes without GPU jobs (n013 and n014 run them). 3 days per job, about 3 times the

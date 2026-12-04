@@ -13,6 +13,9 @@
 #     13.36 in the solid. The 5M mesh had the displacement interpolated from this 800k mesh, so the two X_1 differ only
 #     by that transfer (fine solid vertices at most 33 um outside the coarse solid);
 #   - the flow: the inlet area of aneurysm_800k_sac_info.json (MESH_NAME), 11.53 mm^2 as on the 5M mesh;
+#   - theta: 0.5 + c dt with c = 10 (THETA_SHIFT=None RELATIVE_THETA_SHIFT=10; the user's choice of 2026-12-04), in place
+#     of the 5M case's fixed 0.5 + 0.001. At the case's dt = 1e-4 both are 0.501; the relative form keeps c = 10 if the
+#     twin's dt is changed;
 #   - the machine: one defq node, 64 ranks, 2 days per job (defq has no time limit). 800k on 112 xeonmaxq ranks took
 #     2.2-3.0 s per step with these solver settings (jobs 1560117 and 1560118, aneurism-fsi@1b8536e:
 #     jobs/experiments/vs_phase_128.sh); defq was about 1.5 times slower than xeonmaxq on 800k (~/fsi-library/
@@ -39,3 +42,4 @@ MESH_NAME=aneurysm_800k_sac
 MESH_ROOT=$REPO/meshes/5M
 FSI_MESH=$REPO/new_meshes/aneurysm_800k_sac_predeformed_opt_tagged.xdmf
 FSI_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 2-00:00:00)
+FSI_VARS+=(THETA_SHIFT=None RELATIVE_THETA_SHIFT=10)

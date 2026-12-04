@@ -44,7 +44,14 @@
 #     1.0-1.2 (~/fsi-library/aneurysm/full-pipeline-qg.md, "Cost per step of the 800k runs and an estimate for 5M
 #     (2026-11-19)"; not measured on this mesh). Two cycles are 19,020 steps. Output every
 #     1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
-#   - Solver: MUMPS_ON_SOLID with its default ILU(0) on the fluid velocity block, pin_v_r (the default).
+#   - Solver: ASM_ON_SOLID (SOLVER=asm_on_solid): the fieldsplit of MUMPS_ON_SOLID, with additive Schwarz of overlap 2
+#     and a local MUMPS LU per subdomain on the solid velocity block within 1 mm of the elastic wall, its default ILU(0)
+#     on the fluid velocity block, and pin_v_r (the default on this rigid-slab mesh). The Newton test is the split
+#     dimensionless one at 1e-7 (SNES_ATOL_DIMENSIONLESS=1e-7, against the default 1e-6). On 800k under the follower
+#     load, this solid block at 1e-7 converged every step of 200 in early systole and 200 in late diastole with the
+#     displacement prediction, at 2.4 and 1.6 Newton iterations and 3.0 and 2.2 s per step on 112 xeonmaxq ranks
+#     (jobs 1560117 and 1560118; aneurism-fsi@1b8536e:jobs/experiments/vs_phase_128.sh, which ran FGMRES at rtol 2e-4
+#     rather than the default 1e-4 used here). Not run at 5M.
 #   - Mesh motion: CG to rtol 1e-3 with one GAMG V-cycle on the x component, applied to all three
 #     (IdenticalInterleavedBlocksPC; the cg_gamg_block of mesh_motion_bench.py), not the default MUMPS LU. On the 5M mesh
 #     (xeonmaxq, 112 ranks) it took 1.13 s per solve against 2.0-2.2 s for MUMPS, and 7 s of set-up against 212 s
@@ -63,11 +70,13 @@
 #     mesh (~/fsi-library topics/fsi3d-linear-solvers.md, items 8 and 9). The pre-deformation used the same wall.
 #   - Rigid region: a slab at each opening, from its plane one equivalent diameter into the vessel along its normal
 #     (3.83, 2.65 and 1.60 mm) and 1.5 diameters about its axis; the rest of the wall is elastic. On the old refined
-#     mesh this made MUMPS_ON_SOLID's MUMPS block 2.70M solid velocity dofs at the 1 mm margin; MUMPS on a block of that
-#     size (2.65M dofs) was benchmarked as feasible on one defq node: 46 GB, 15 s per refactorization
+#     mesh this made MUMPS_ON_SOLID's MUMPS block 2.70M solid velocity dofs at the 1 mm margin, the block that
+#     ASM_ON_SOLID now splits over the ranks; global MUMPS on a block of that size (2.65M dofs) was benchmarked as
+#     feasible on one defq node: 46 GB, 15 s per refactorization
 #     (~/fsi-library/topics/fsi3d-linear-solvers.md, "MUMPS_ON_SOLID on the 5M mesh (2026-11-19)"). Not counted on this mesh, which has 686k solid cells against 602k.
 #
-# Cost (estimates from the old refined mesh, nothing measured past t = 0.003 at 5M): 40-48 s per step on one defq
+# Cost (estimates from the old refined mesh with MUMPS_ON_SOLID, not redone for ASM_ON_SOLID; nothing measured past
+# t = 0.003 at 5M): 40-48 s per step on one defq
 # node with 64 ranks with the elastic wall: about 9-10 days for two cycles. xeonmaxq was 1.5 times and genoaxq 2.2
 # times faster than defq at 800k (the same page and section as the time step above). The 5M smoke run (job 1530992, defq, 64 ranks)
 # peaked at 6.6 GB per rank, about 420 GB on the node; genoaxq's memory is not in the library, so the run stays on
@@ -90,7 +99,7 @@ MESH_MOTION_GAMG='{"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max
 MESH_MOTION_GAMG+='"pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", '
 MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg"}'
 FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
-    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG")
+    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG" SOLVER=asm_on_solid SNES_ATOL_DIMENSIONLESS=1e-7)
 FSI_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 14-00:00:00)
 
 # For the post stage, once the mesh of the run has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled

@@ -35,6 +35,8 @@
 # the fluid dofs, each by block Jacobi with ILU; run with requires_v_sub_IS=True), direct
 # (DEFAULT_DIRECT_SOLVER_OPTIONS, MUMPS LU, about 4.6 times slower on 100k), or iterative
 # (DEFAULT_ITERATIVE_SOLVER_OPTIONS, the Schur fieldsplit with GAMG on the velocity), which was slow on this mesh.
+# asm_on_solid (ASM_ON_SOLID) is mumps_on_solid with additive Schwarz of overlap 2 and a local MUMPS LU on each
+# subdomain in place of the global MUMPS LU on those solid dofs.
 #
 # BCS=predeform with PREDEFORM_SOLID=vasp inflates with the wall of predeform.py instead of ours (measurement
 # caveat 16): VaSP's compressible three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the
@@ -375,18 +377,18 @@ MESH_MOTION_OPTIONS=${MESH_MOTION_OPTIONS:-None}
 # instead, e.g. CPU_BIND=map_cpu:0,1,...,15.
 CPU_BIND=${CPU_BIND:-cores}
 
-# Only MUMPS_ON_SOLID splits the velocity block
+# Only MUMPS_ON_SOLID and ASM_ON_SOLID split the velocity block
 REQUIRES_V_SUB_IS_ARG=
 case $SOLVER in
     direct) SOLVER_OPTIONS=DEFAULT_DIRECT_SOLVER_OPTIONS ;;
     iterative) SOLVER_OPTIONS=DEFAULT_ITERATIVE_SOLVER_OPTIONS ;;
-    mumps_on_solid)
-        SOLVER_OPTIONS=MUMPS_ON_SOLID
+    mumps_on_solid | asm_on_solid)
+        SOLVER_OPTIONS=${SOLVER^^}
         REQUIRES_V_SUB_IS_ARG="    requires_v_sub_IS=True,
     mumps_sphere_margin=$MUMPS_SPHERE_MARGIN,"
         ;;
     *)
-        echo "SOLVER must be direct, iterative or mumps_on_solid, not $SOLVER" >&2
+        echo "SOLVER must be direct, iterative, mumps_on_solid or asm_on_solid, not $SOLVER" >&2
         exit 1
         ;;
 esac

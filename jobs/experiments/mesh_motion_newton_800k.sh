@@ -9,7 +9,8 @@
 #   mumps_pred   mumps with the displacement prediction, the reference for turning it off
 #
 # All but mumps_pred run with PREDICT_DISPLACEMENTS=False, which saves one mesh-motion solve per step (2.2 s on the
-# 5M mesh; ~/fsi-library inbox 2026-12-01-mesh-motion-cost-5m.md). Each is an exclusive job on one node with
+# 5M mesh; ~/fsi-library/topics/mesh-motion.md, "The aneurysm's harmonic mesh motion at 5M and 800k, MUMPS
+# against CG with GAMG (2026-12-01)"). Each is an exclusive job on one node with
 # -log_view, so the Mesh motion stage and the step times compare across them; Slurm runs them one after another.
 # Compare the Newton iterations and FGMRES iterations per step, the step time, and the QoIs against mumps.
 #

@@ -20,7 +20,6 @@ import ufl
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
-
 from xfsi_solver.fsi.forms import FSIForms
 from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, default_mesh_motion_solver_options
 from xfsi_solver.petsc_options.fsi3d import (
@@ -54,7 +53,8 @@ from xfsi_solver.tools.qoi import (
 from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
-from xfsi_solver.tools.vtkhdf import VTKHDFWriter
+
+from visualization_output import visualization_paths, visualization_writers
 
 PHYSICAL_MARKERS = {
     "solid": 1,
@@ -181,14 +181,13 @@ def solve(
     ``xfsi_solver.tools.newton_log.NewtonLog``, with the norms on the blocks v and p, as in
     fsi2_simplified.
 
-    The output, the restart checkpoints and the snapshots are VTKHDF files of the same layout
-    (``xfsi_solver.tools.vtkhdf``), each of which opens in ParaView: u, v and p at the nodes of the
-    mesh, with the cell tags and the owning rank of each cell. p, on the fluid submesh, is 0 on the
-    solid cells, so in ParaView its values there blend from the interface value to 0 across the
-    solid cells at the interface; a Threshold on ``cell_tags`` shows the fluid alone. With
-    ``output_every``, the state is written to ``output_path`` every ``output_every`` steps; a restart
-    writes a new file, ``output_path`` renamed by ``xfsi_solver.tools.checkpoint.restart_output_path``,
-    so the output before it is kept.
+    With ``output_every``, the solver writes u and v to ``output_path`` as VTX BP4 and p to the
+    adjacent ``<stem>_p.bp``. The fixed mesh is written once per series and cell tags go to
+    ``<stem>_cell_tags.bp``. An explicit ``.vtkhdf`` output path selects the single-file visualization
+    writer. A restart adds ``_from_t<t>`` to each output file's stem.
+
+    Restart checkpoints and snapshots are VTKHDF files. The solver also reads older ADIOS2
+    ``.bp`` checkpoints.
 
     Checkpoints store the displacement as one function u on the parent mesh, with v and p, as the 3d
     solvers do, so runs can restart from or start from each other's states: the checkpoints of the
@@ -430,7 +429,7 @@ def solve(
 
     # (t, step) are the time and number of completed steps of the current state
     submeshes = [(fluid_mesh, fluid_cell_map)]
-    t, step, checkpointer, (output_path,) = load_start_state(
+    t, step, checkpointer, output_paths = load_start_state(
         mesh,
         checkpoint_fields,
         t0=t0,
@@ -442,7 +441,7 @@ def solve(
         checkpoint_every=checkpoint_every,
         initial_state_dir=initial_state_dir,
         submeshes=submeshes,
-        output_paths=[output_path],
+        output_paths=visualization_paths(output_path) if output_every is not None else (),
         write_vtx=output_every is not None,
         file_format="vtkhdf",
         cell_tags=cell_tags,
@@ -462,9 +461,7 @@ def solve(
         cell_tags=cell_tags,
     )
 
-    writers = []
-    if output_every is not None:
-        writers = [VTKHDFWriter(output_path, mesh, checkpoint_fields, submeshes, cell_tags)]
+    writers = visualization_writers(output_paths, mesh, checkpoint_fields, submeshes, cell_tags, t)
 
     # Quantities of interest: the displacement at the point B on the back face of the beam, and
     # the drag and lift on the obstacle and on the fluid side of the solid-fluid interface.
@@ -1092,7 +1089,7 @@ def main():
     run_name = "threeDfsi_simplified_medium"
     dt_val = 0.004
     T = 10.0 + 8 * dt_val
-    output_path = f"output/pv/{run_name}.vtkhdf"
+    output_path = f"output/pv/{run_name}.bp"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
     checkpoint_dir = f"output/checkpoints/{run_name}"

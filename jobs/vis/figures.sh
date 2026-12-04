@@ -12,7 +12,7 @@
 #   - copies the figures of the post-processing in OUT, if there is one, into RUN/figures/post/: crosscheck.png
 #     (jobs/post/vasp_crosscheck.sh) and the spectra, spectrograms and chromagrams in OUT/Spectrograms/.
 # The QoI figures are already in RUN/figures/<job>, from the end of jobs/fsi/aneurismFSI.sh. Field views (ParaView
-# on RUN/pv/<run>.vtkhdf, or the XDMF files in OUT) are not made here.
+# on RUN/pv/<run>.bp, or the XDMF files in OUT) are not made here.
 #
 # Variables:
 #   RUN       the run directory of jobs/fsi/aneurismFSI.sh. Required.

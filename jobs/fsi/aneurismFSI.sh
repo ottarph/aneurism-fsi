@@ -43,9 +43,14 @@
 # BCS. MOONEY_RIVLIN_3 is a Python dict, whose commas end a variable of --export, so set it outside:
 #   MOONEY_RIVLIN_3='{"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}' sbatch --export=ALL,SOLID_MATERIAL=mooney_rivlin_3 ...
 #
-# PIN_V_R=True (the default) sets v = 0 on the solid nodes farther than MUMPS_SPHERE_MARGIN from the elastic wall,
-# inside the rigid wall (aneurismFSI.solve's pin_v_r), without lifting; it needs SKIP_DIRICHLET_LIFTING=True.
-# PIN_V_R=False leaves them free, as before the option existed.
+# The defaults of PIN_V_R and END_ROBIN_K_S (None) follow the mesh. On a mesh tagged with plane ends (the default of
+# make_tagged_mesh.py), only the solid end rings are rigid, PIN_V_R is False, and END_ROBIN_K_S is 1e8 Pa/m: a
+# spring on the outer wall at each opening that tapers to zero over END_ROBIN_DIAMETERS (default 1) local
+# diameters (aneurismFSI.DEFAULT_END_ROBIN_K_S; END_ROBIN_K_S=0 is plane-only pins). On a mesh split at the FSI
+# sphere (make_tagged_mesh.py --no-plane-ends) or with rigid slabs (retag_rigid_ends.py), END_ROBIN_K_S is 0 and
+# PIN_V_R is True: v = 0 on the solid nodes farther than MUMPS_SPHERE_MARGIN from the elastic wall, inside the
+# rigid wall (aneurismFSI.solve's pin_v_r), without lifting; it needs SKIP_DIRICHLET_LIFTING=True. PIN_V_R=False
+# leaves them free, as before the option existed.
 #
 # BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
 # beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.
@@ -74,13 +79,12 @@
 # =True adds only the derivative of the fluid pressure's force on the interface, a lighter alternative, not with
 # INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
 #
-# OUTPUT_EVERY writes u, v and p every that many steps to one VTKHDF file, RUN_DIR/pv/<run>.vtkhdf, with the
-# cell tags and the rank of each cell, which ParaView opens (VTX_SAVE_EVERY, its name before VTKHDF, still
-# works). A restart writes to <run>_from_t<t>.vtkhdf. Checkpoints and snapshots are VTKHDF files too; those of
-# earlier runs, in .bp files, are still read for restarts and INITIAL_STATE_RUN. The old VTX output converts
-# with python -m xfsi_solver.scripts.convert_to_vtkhdf <mesh.xdmf> <run dir>. The pinned solver needs io4dolfinx >= 2.1.0.
-# A run from before then cannot be restarted (RESTART=True): its QoI file lacks the det(F) columns, which
-# solve() refuses to append to. Continue it as a new run from its checkpoints, with INITIAL_STATE_RUN.
+# OUTPUT_EVERY writes VTX BP4 under RUN_DIR/pv/: <run>.bp for u and v, <run>_p.bp for p, and
+# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. Restarts add
+# _from_t<t> to each of these stems. Checkpoints and snapshots are VTKHDF. The solver still reads
+# older ADIOS2 .bp checkpoints for restarts and INITIAL_STATE_RUN. The pinned solver needs io4dolfinx >= 2.1.0.
+# Runs from before the November 2026 VTKHDF port lack the det(F) QoI columns required by RESTART=True.
+# Continue them as new runs using INITIAL_STATE_RUN.
 #
 # SKIP_DIRICHLET_LIFTING=True, the default, assembles the residual without lifting the Dirichlet conditions of
 # v, whose lifting by the no-slip wall cost about a Jacobian assembly on the wall in every residual; False
@@ -169,12 +173,29 @@
 #SBATCH -t 0-12:00:00
 #SBATCH -o /home/hellanottar/aneurismFSI/logs/%x_%j.txt
 
-# Before set -u, since the Spack shell setup may read unset variables
-module use /cm/shared/spack-modules/modulefiles
-module load spack
-spack env activate fenicsx-v011-25112026
+# LAUNCHER=srun (the default) runs on eX3, in the Spack environment below. LAUNCHER=mpirun runs on a workstation, with
+# NRANKS ranks of the mpirun and PYTHON (default python) of the calling environment, e.g. from the checkout:
+#   OMP_NUM_THREADS=1 conda run --no-capture-output -n fenicsx-env env LAUNCHER=mpirun NRANKS=16 \
+#       PYTHON=$PWD/.venv/bin/python REPO=$PWD RUNS=$PWD/output/runs BCS=predeform MESH=... bash jobs/fsi/aneurismFSI.sh
+# It keeps the FFCx cache in ~/.cache/fenics, so start runs whose forms are not cached yet one at a time.
+LAUNCHER=${LAUNCHER:-srun}
+if [[ $LAUNCHER == srun ]]; then
+    # Before set -u, since the Spack shell setup may read unset variables
+    module use /cm/shared/spack-modules/modulefiles
+    module load spack
+    spack env activate fenicsx-v011-25112026
+elif [[ $LAUNCHER != mpirun ]]; then
+    echo "LAUNCHER must be srun or mpirun, not $LAUNCHER" >&2
+    exit 1
+fi
 
 set -euo pipefail
+
+PYTHON=${PYTHON:-python}
+if [[ $LAUNCHER == mpirun && -z ${NRANKS:-} ]]; then
+    echo "LAUNCHER=mpirun needs NRANKS" >&2
+    exit 1
+fi
 
 REPO=${REPO:-/home/hellanottar/code/aneurism-fsi}
 XFSI=$REPO/external/fenicsx_fsi_solver
@@ -222,8 +243,10 @@ SOLID_MATERIAL=${SOLID_MATERIAL:-$DEFAULT_SOLID_MATERIAL}
 MOONEY_RIVLIN_3=${MOONEY_RIVLIN_3:-$DEFAULT_MOONEY_RIVLIN_3}
 ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
 ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
+END_ROBIN_K_S=${END_ROBIN_K_S:-None}
+END_ROBIN_DIAMETERS=${END_ROBIN_DIAMETERS:-1.0}
 BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
-PIN_V_R=${PIN_V_R:-True}
+PIN_V_R=${PIN_V_R:-None}
 SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
 SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
@@ -274,7 +297,7 @@ if [[ $BCS == vasp || $BCS == predeform ]]; then
             echo "MESH_INFO $MESH_INFO not found" >&2
             exit 1
         fi
-        Q_MEAN=$(python -c "import json, sys; print(f\"{0.31 * json.load(open(sys.argv[1]))['inlet_area'] * 1e-6:.6e}\")" \
+        Q_MEAN=$("$PYTHON" -c "import json, sys; print(f\"{0.31 * json.load(open(sys.argv[1]))['inlet_area'] * 1e-6:.6e}\")" \
             "$MESH_INFO")
         echo "Q_MEAN = $Q_MEAN m^3/s, the generator's flow of $MESH_INFO"
     fi
@@ -448,7 +471,7 @@ solve(
     mesh_path="$MESH",
     T=$T,
     dt_val=$DT,
-    output_path="$RUN_DIR/pv/$RUN_NAME.vtkhdf",
+    output_path="$RUN_DIR/pv/$RUN_NAME.bp",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
@@ -458,6 +481,8 @@ $BCS_ARGS
     mooney_rivlin_3=$MOONEY_RIVLIN_3,
     robin_k_s=$ROBIN_K_S,
     robin_c_s=$ROBIN_C_S,
+    end_robin_k_s=$END_ROBIN_K_S,
+    end_robin_diameters=$END_ROBIN_DIAMETERS,
     backflow_beta=$BACKFLOW_BETA,
     pin_v_r=$PIN_V_R,
     scale_atol_by_dt=$SCALE_ATOL_BY_DT,
@@ -498,7 +523,7 @@ EOF
 
 # Record which code and arguments this run (or restart) used
 {
-    echo "=== job ${SLURM_JOB_ID:-none} on $(hostname), $(date -Iseconds), ${SLURM_NTASKS:-?} ranks"
+    echo "=== job ${SLURM_JOB_ID:-none} on $(hostname), $(date -Iseconds), ${SLURM_NTASKS:-${NRANKS:-?}} ranks"
     git -C "$REPO" log -1 --format="%H %s"
     git -C "$REPO" status --short
     echo "fenicsx_fsi_solver: $(git -C "$XFSI" log -1 --format="%H %s")"
@@ -531,13 +556,15 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
 export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job
-export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
+if [[ $LAUNCHER == srun ]]; then
+    export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-${SLURM_JOB_ID:-none}
+fi
 # Matplotlib (imported by aneurismFSI.py) would otherwise keep its font cache in that empty directory too,
 # and every rank would rebuild it at once. Each rebuild runs fc-list, which locks files in ~/.fontconfig on
 # NFS: in job 1496285 all 56 ranks deadlocked there. Keep the cache in one shared place and build it once,
 # serially, before the solve, so that the ranks only read it.
 export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
-python -c "import matplotlib.font_manager"
+"$PYTHON" -c "import matplotlib.font_manager"
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
 # Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,
@@ -556,11 +583,15 @@ export OMPI_MCA_coll=^han
 #
 # Plot also after a failed solve, to see how far it got, but still let the job fail with it
 status=0
-srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
+if [[ $LAUNCHER == srun ]]; then
+    srun --mpi=pmix --cpu-bind="$CPU_BIND" python -u -c "$PY" || status=$?
+else
+    mpirun -n "$NRANKS" "$PYTHON" -u -c "$PY" || status=$?
+fi
 
 # Without the solve's PETSC_OPTIONS: with -log_view to a file, the plot step, which also initialises PETSc,
 # overwrote the solve's profile (1496341)
-PETSC_OPTIONS= python -u -c "$PLOT"
+PETSC_OPTIONS= "$PYTHON" -u -c "$PLOT"
 # A login shell (bash -l) runs ~/.bash_logout at `exit`. On eX3 that runs clear_console when SHLVL is 1,
 # as in jobs submitted over a non-interactive ssh, and it fails without a terminal: under set -e that
 # made the job exit with 1 after a successful run.

@@ -81,9 +81,10 @@
 #   MESH_NAME            the mesh. Required. MESH_ROOT, SURFACE, COARSENING, MESH_ARGS and SAC_POINT are for the
 #                        mesh stage (see jobs/mesh/vasp_generate_meshes.sh).
 #   SAC_POINT            "x y z", a point on the dome in the surface's units (mm), to refine the sac in the mesh
-#                        stage: "28.77 20.68 28.61" for the vasp08 surface. The sac then gets cells of about
-#                        0.2-0.25 c mm, so pick COARSENING for the total (c = 1.31 gives about 720k cells on the
-#                        subdivided surface, against 1.04 without it).
+#                        stage. Default: the mesh stage's, "28.77 20.68 28.61", the vasp08 surface's dome, so the
+#                        sac is refined unless SAC_POINT=none. The sac then gets cells of about 0.2-0.25 c mm, so
+#                        pick COARSENING for the total (c = 1.31 gives about 720k cells on the subdivided surface,
+#                        against 1.04 without it).
 #   PREDEFORM            1 (default) to run on X_1; 0 to run on the tagged imaged mesh, which must then exist.
 #   PREDEFORM_PREFIX     the RUN_PREFIX of the pre-deformation. Default: predeform_CASE.
 #   REFINE               1 to run the FSI on the optimized and refined mesh (the refine stage); default 0. The

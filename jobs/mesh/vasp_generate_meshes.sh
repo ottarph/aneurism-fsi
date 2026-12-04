@@ -16,8 +16,11 @@
 #     and -sch5 0.001: only the coordinates of NAME.h5 are scaled to metres. NAME_info.json (areas,
 #     inlet and outlet points, mean_flow_rate) and the fluid probes NAME_probe_point.json stay in mm;
 #     make_tagged_mesh.py scales the probes to the mesh. MESH_ARGS replaces these arguments (not -i, -c).
-#   - With SAC_POINT="x y z" (a point on the dome, in the surface's units), the sac is refined too:
-#     -m diameter -r -rp SAC_POINT is added to the arguments. VaSP then caps the cell size by a sizing that grows
+#   - The sac is refined too, by default: with SAC_POINT="x y z" (a point on the dome, in the surface's units;
+#     default "28.77 20.68 28.61", the dome point of the vasp08 surface), -m diameter -r -rp SAC_POINT is added
+#     to the arguments. SAC_POINT=none meshes without it, as before; it is needed to remake the vasp08 meshes of
+#     FACTORS below at their cell counts, and the default point fits no other surface than vasp08's (or its
+#     subdivision). VaSP then caps the cell size by a sizing that grows
 #     linearly from 0.2 mm (times the coarsening factor, the floor is in mm) at the middle of the sac, so the
 #     sac and its surroundings get cells of about 0.2-0.25 c mm and the rest is meshed as without it. For the
 #     vasp08 surface, the dome point of its tagged meshes: SAC_POINT="28.77 20.68 28.61". On that surface,
@@ -66,8 +69,8 @@ PYTHON=${PYTHON:-$REPO/.venv/bin/python}
 TAG=${TAG:-0}
 FSI_BOX=${FSI_BOX:-0.016 0.032 0.012 0.028 0.022 0.038}  # x, y, z ranges of the FSI sphere's bounding box
 MESH_ARGS=${MESH_ARGS:--viz False -st constant -stp 0.25 -sch5 0.001}
-SAC_POINT=${SAC_POINT:-}  # x y z on the dome, in the surface's units, to refine the sac
-if [[ -n $SAC_POINT ]]; then
+SAC_POINT=${SAC_POINT:-28.77 20.68 28.61}  # x y z on the dome, in the surface's units, to refine the sac; or none
+if [[ $SAC_POINT != none ]]; then
     read -ra sac_xyz <<< "$SAC_POINT"
     if [[ ${#sac_xyz[@]} != 3 ]]; then
         echo "SAC_POINT must be three coordinates, x y z; got '$SAC_POINT'" >&2
@@ -76,6 +79,8 @@ if [[ -n $SAC_POINT ]]; then
     MESH_ARGS="$MESH_ARGS -m diameter -r -rp ${sac_xyz[*]}"
 fi
 
+# The factors of the vasp08 meshes, made without the sac refinement (SAC_POINT=none); with it, c = 1.84 gives
+# 301k cells instead of 174k
 declare -A FACTORS=([vasp08_200k]=1.84 [vasp08_400k]=1.37 [vasp08_800k]=1.04)
 if [[ $# -gt 0 ]]; then
     NAMES=("$@")

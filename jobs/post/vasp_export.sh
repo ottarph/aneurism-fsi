@@ -1,7 +1,7 @@
 #!/bin/bash -l
-# Convert the output of an aneurismFSI.py run (a run directory of jobs/fsi/aneurismFSI.sh: its VTKHDF file, or the
-# VTX files of runs before fenicsx_fsi_solver 4b538e0) into a VaSP run folder with vasp_export.py, for
-# jobs/post/vasp_postprocess.sh. The first job of stage 4 of jobs/pipeline.sh. Serial and streaming: one step in
+# Convert the VTX or VTKHDF visualization output of an aneurismFSI.py run into a VaSP run folder
+# with vasp_export.py, for jobs/post/vasp_postprocess.sh. The first job of stage 4 of jobs/pipeline.sh.
+# Serial and streaming: one step in
 # memory at a time. Runs under Slurm on eX3 or with bash on a workstation, e.g.
 #
 #   sbatch --export=ALL,RUN=$HOME/aneurismFSI/runs/aneurismFSI_final_mesh_600k,T_MIN=0.2 jobs/post/vasp_export.sh
@@ -46,7 +46,7 @@ fi
 set -euo pipefail
 
 if [[ -z ${RUN:-} ]]; then
-    echo "Set RUN to a run directory or a (u, v) VTX file" >&2
+    echo "Set RUN to a run directory, a VTKHDF file, or a (u, v) VTX file" >&2
     exit 1
 fi
 RUN=$(realpath "$RUN")
@@ -56,7 +56,7 @@ else
     PYTHON=${PYTHON:-python}
 fi
 
-if [[ -d $RUN ]]; then
+if [[ -d $RUN && $RUN != *.bp ]]; then
     RUN_NAME=$(basename "$RUN")
     RECORD=$RUN/run_info.txt
 else

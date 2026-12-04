@@ -37,7 +37,7 @@
 #                the fluid and 14.1 in the solid.
 #              The rigid-slab mesh this case ran on until 2026-12-04, aneurysm_5M_predeformed_opt_ends_tagged
 #              (5,183,719 cells, rigid ends of one diameter, pin_v_r), is kept in new_meshes/.
-#   fsi        two cycles at dt = 1e-4 on that mesh.
+#   fsi        two cycles at dt = 1e-4 on that mesh, as five chained jobs of about 20% (FSI_STAGES).
 #   post       skipped: the gmsh optimization changes the cells, so no legacy mesh.h5 matches the mesh of the run
 #              (LEGACY_MESH). The unoptimized X_1 (meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed.h5) does not.
 #   vis        the VaSP log plots of the run.
@@ -95,7 +95,7 @@
 # With the 800k runs' counts at dt = 1e-4 (2.4-2.6 Newton iterations per step, 21-23 FGMRES per Newton iteration),
 # taken as 2.5 and 25, a step takes about 37 s on one node and 19 s on two: about 8 and 4 days for two cycles (6-11
 # and 3.2-5.7 days for 2.0-3.0 Newton and 22-30 FGMRES). The counts are not measured at 5M in a loaded state, and
-# output is not included. milanq has no time limit; the 21-day limit below is about 5 times the estimate. Output:
+# output is not included. milanq has no time limit; the run is five jobs of 3 days each (below). Output:
 # about 45 MB per output time at 5M, about 90 GB for the run.
 
 # As a script: run jobs/pipeline.sh on this file
@@ -122,10 +122,17 @@ SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01":
 MESH_MOTION_GAMG='{"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max_it": 500, "pc_type": "python", '
 MESH_MOTION_GAMG+='"pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", '
 MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg"}'
+# Five chained jobs of about 20% each (the user's decision of 2026-12-04), each restarting from the checkpoint the one
+# before wrote at its end: steps 3750, 7500, 11250, 15000 and 19020, on the restart checkpoints every 250 steps. The 20
+# snapshots are fixed at k T / 20 of the whole run, so the jobs agree on them.
+FSI_STAGES=(0.375 0.75 1.125 1.5 1.902)
 FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
-    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG" SOLVER=asm_on_solid SNES_ATOL_DIMENSIONLESS=1e-7)
-FSI_SBATCH=(-p milanq --exclusive -N 2 --ntasks=256 --ntasks-per-node=128 --ntasks-per-socket=64 --hint=nomultithread
-    -t 21-00:00:00)
+    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG" SOLVER=asm_on_solid SNES_ATOL_DIMENSIONLESS=1e-7
+    "SNAPSHOT_TIMES=0.0951 0.1902 0.2853 0.3804 0.4755 0.5706 0.6657 0.7608 0.8559 0.951 1.0461 1.1412 1.2363 1.3314 1.4265 1.5216 1.6167 1.7118 1.8069 1.902")
+# n015 and n016: the milanq nodes without GPU jobs (n013 and n014 run them). 3 days per job, about 3 times the
+# estimate of 0.85 days for 3,804 steps.
+FSI_SBATCH=(-p milanq -w n015,n016 --exclusive -N 2 --ntasks=256 --ntasks-per-node=128 --ntasks-per-socket=64
+    --hint=nomultithread -t 3-00:00:00)
 
 # For the post stage, once the mesh of the run has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled
 # from 800k (hemo 3.5-4.3 h, stress 30 min, the spectra up to 50 min each; about 330 GiB per cycle, so about 2 TB here)

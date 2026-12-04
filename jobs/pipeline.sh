@@ -108,6 +108,12 @@
 #   SHARED_VARS          VAR=value words for both predeform and fsi, e.g. Q_MEAN=3e-6 to set the flow outright
 #   PREDEFORM_VARS       VAR=value words for jobs/predeform/predeform_iterate.sh (and the aneurismFSI.sh it runs)
 #   FSI_VARS             VAR=value words for jobs/fsi/aneurismFSI.sh, e.g. T=1.902 DT=1e-3 (two cycles)
+#   FSI_STAGES           end times, e.g. "0.375 0.75 1.902": the fsi stage as one job per end time, each waiting for the
+#                        one before and restarting from its checkpoints (T=<end time>, RESTART=True after the first),
+#                        labelled fsi1, fsi2, ... Each end but the last must fall on a restart checkpoint (a multiple
+#                        of CHECKPOINT_EVERY steps of DT): a run writes no checkpoint at its last step, so the next job
+#                        would redo the steps since the last one. Set SNAPSHOT_TIMES in FSI_VARS too, since each job
+#                        would otherwise place its NUM_SNAPSHOTS snapshots by its own T. Default: one job, to T.
 #   EXPORT_VARS          VAR=value words for jobs/post/vasp_export.sh, e.g. T_MIN=0.951
 #   POST_VARS            VAR=value words for each jobs/post/vasp_postprocess.sh job, e.g. "BANDS=25 100"
 #   HIPASS               1 to run hipass too. Default: 0.
@@ -191,7 +197,7 @@ run_case() {  # the case file
     local CASE= MESH_NAME= MESH_ROOT=$REPO/meshes/pipeline SURFACE= COARSENING= MESH_ARGS= SAC_POINT= PREDEFORM=1 \
         PREDEFORM_PREFIX= REFINE=0 RIGID_ENDS=0 RIGID_DIAMETERS=1.0 LEGACY_MESH= HIPASS=0 FLOW=generator PREDEFORM_FLOW=same PREDEFORM_P_MEAN= \
         FSI_MESH= VASP_FC_DIR=/home/hellanottar/aneurismFSI/vasp_fc
-    local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=()
+    local SHARED_VARS=() PREDEFORM_VARS=() FSI_VARS=() EXPORT_VARS=() POST_VARS=() FSI_STAGES=()
     local MESH_SBATCH=(-p slowq -t 0-01:00:00)
     local PREDEFORM_SBATCH=(-p defq --exclusive --ntasks=32 --ntasks-per-socket=16 -t 0-06:00:00)
     local REFINE_SBATCH=(-p defq --ntasks=1 -t 0-02:00:00)
@@ -438,9 +444,21 @@ run_case() {  # the case file
                 return 1
             fi
         fi
-        last=$(submit fsi "$last" jobs/fsi/aneurismFSI.sh \
-            "${SHARED_VARS[@]}" "${FSI_VARS[@]}" REPO="$REPO" RUNS="$RUNS" MESH="$fsi_mesh" RUN_NAME="$CASE" \
-            -- "${FSI_SBATCH[@]}")
+        if [[ ${#FSI_STAGES[@]} -eq 0 ]]; then
+            last=$(submit fsi "$last" jobs/fsi/aneurismFSI.sh \
+                "${SHARED_VARS[@]}" "${FSI_VARS[@]}" REPO="$REPO" RUNS="$RUNS" MESH="$fsi_mesh" RUN_NAME="$CASE" \
+                -- "${FSI_SBATCH[@]}")
+        else
+            # One job per end time, chained; the later words (T, RESTART) replace those of FSI_VARS
+            local k=0 end restart=False
+            for end in "${FSI_STAGES[@]}"; do
+                k=$((k + 1))
+                last=$(submit "fsi$k" "$last" jobs/fsi/aneurismFSI.sh \
+                    "${SHARED_VARS[@]}" "${FSI_VARS[@]}" REPO="$REPO" RUNS="$RUNS" MESH="$fsi_mesh" RUN_NAME="$CASE" \
+                    T="$end" RESTART=$restart -- "${FSI_SBATCH[@]}")
+                restart=True
+            done
+        fi
     fi
 
     local post=0

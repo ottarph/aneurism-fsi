@@ -45,6 +45,18 @@
 #     (2026-11-19)"; not measured on this mesh). Two cycles are 19,020 steps. Output every
 #     1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
 #   - Solver: MUMPS_ON_SOLID with its default ILU(0) on the fluid velocity block, pin_v_r (the default).
+#   - Mesh motion: CG to rtol 1e-3 with one GAMG V-cycle on the x component, applied to all three
+#     (IdenticalInterleavedBlocksPC; the cg_gamg_block of mesh_motion_bench.py), not the default MUMPS LU. On the 5M mesh
+#     (xeonmaxq, 112 ranks) it took 1.13 s per solve against 2.0-2.2 s for MUMPS, and 7 s of set-up against 212 s
+#     (jobs/experiments/mesh_motion_5m.sh); on 800k at full load it changed neither the Newton nor the FGMRES
+#     iterations, and the QoIs by at most 2.4e-5 relative (jobs/experiments/mesh_motion_newton_800k.sh;
+#     ~/fsi-library/topics/mesh-motion.md, "The aneurysm's harmonic mesh motion at 5M and 800k, MUMPS against CG with
+#     GAMG (2026-12-01)").
+#     The displacement prediction stays on (PREDICT_DISPLACEMENTS=True, the default): on 800k at the follower load,
+#     with Schwarz on the solid block and Newton at 1e-7, it saved 20% of the Newton iterations and 16-45% of the step
+#     time in early systole and late diastole, where without it diastole reassembled the Jacobian in 70% of the steps
+#     (xeonmaxq jobs 1560117 and 1560118, aneurism-fsi@1b8536e:jobs/experiments/vs_phase_128.sh, modes
+#     follower-predictor-systole and -diastole; tag archive/claude-follower-predictor-1e-7-03691d).
 #   - Wall: VaSP's "medium" three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the default D1;
 #     the user's decision of 2026-12-01) with VaSP's Robin outer wall (k_s = 1e5 Pa/m, c_s = 10 Pa s/m), and outlet
 #     backflow stabilisation (beta = 1), which this wall needed to pass t = 0.043 of the ramps on the rigid-ends 800k
@@ -74,7 +86,11 @@ FSI_MESH=$REPO/new_meshes/aneurysm_5M_predeformed_opt_ends_tagged.xdmf
 
 SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}'
     ROBIN_K_S=1.0e5 ROBIN_C_S=10.0 BACKFLOW_BETA=1.0)
-FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250)
+MESH_MOTION_GAMG='{"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max_it": 500, "pc_type": "python", '
+MESH_MOTION_GAMG+='"pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", '
+MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg"}'
+FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
+    MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG")
 FSI_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 14-00:00:00)
 
 # For the post stage, once the mesh of the run has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled

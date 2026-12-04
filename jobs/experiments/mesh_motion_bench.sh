@@ -9,6 +9,11 @@
 #   sbatch jobs/experiments/mesh_motion_bench.sh
 #   sbatch --export=ALL,MESH_NAME=600k,CHECKPOINT_RUN=mtest_600k_warmup_n64 jobs/experiments/mesh_motion_bench.sh
 #   sbatch --export=ALL,VARIANTS=cg_gamg_block,RTOLS=1e-4 jobs/experiments/mesh_motion_bench.sh
+#
+# SNAPSHOT_RUN takes the Dirichlet values from the two snapshots of that run instead (RUN_DIR/snapshots/t*/, as
+# NUM_SNAPSHOTS=2 of jobs/fsi/aneurismFSI.sh writes them), linked into RUN_DIR/mesh_motion_bench_input/, since each
+# snapshot directory holds a checkpoint_0 of its own; jobs/experiments/mesh_motion_5m.sh uses it. The job ends with
+# the peak memory (MaxRSS) of the bench's ranks from sacct, mostly that of the direct solve's factorization.
 #SBATCH -J mesh-motion-bench
 #SBATCH -p defq
 #SBATCH -N 1
@@ -32,12 +37,29 @@ RUNS=${RUNS:-/home/hellanottar/aneurismFSI/runs}
 MESH_NAME=${MESH_NAME:-800k}
 MESH=${MESH:-$REPO/new_meshes/final_mesh_${MESH_NAME}_tagged.xdmf}
 CHECKPOINT_RUN=${CHECKPOINT_RUN:-mtest_${MESH_NAME}_warmup_n64}
+SNAPSHOT_RUN=${SNAPSHOT_RUN:-}
 SOLVES=${SOLVES:-20}
 RTOLS=${RTOLS:-1e-3,1e-6}
 VARIANTS=${VARIANTS:-cg_gamg,cg_gamg_block,cg_hypre}
 
-if [[ ! -d $RUNS/$CHECKPOINT_RUN/checkpoints ]]; then
-    echo "No checkpoints in $RUNS/$CHECKPOINT_RUN" >&2
+if [[ -n $SNAPSHOT_RUN ]]; then
+    CHECKPOINT_DIR=$RUNS/$SNAPSHOT_RUN/mesh_motion_bench_input
+    mapfile -t snapshots < <(find "$RUNS/$SNAPSHOT_RUN/snapshots" -maxdepth 2 -path '*/t*/checkpoint_*' | sort)
+    if [[ ${#snapshots[@]} != 2 ]]; then
+        echo "Need two snapshots in $RUNS/$SNAPSHOT_RUN/snapshots, found ${#snapshots[@]}" >&2
+        exit 1
+    fi
+    rm -rf "$CHECKPOINT_DIR"
+    mkdir -p "$CHECKPOINT_DIR"
+    for i in 0 1; do
+        name=$(basename "${snapshots[i]}")
+        ln -s "${snapshots[i]}" "$CHECKPOINT_DIR/checkpoint_$i.${name#*.}"
+    done
+else
+    CHECKPOINT_DIR=$RUNS/$CHECKPOINT_RUN/checkpoints
+fi
+if [[ ! -d $CHECKPOINT_DIR ]]; then
+    echo "No checkpoints in $CHECKPOINT_DIR" >&2
     exit 1
 fi
 
@@ -52,5 +74,10 @@ export OMPI_MCA_pml=ucx
 # HAN aborts multi-node runs in MPI_Finalize (see jobs/fsi/aneurismFSI.sh)
 export OMPI_MCA_coll=^han
 
-srun --mpi=pmix --cpu-bind=cores python -u "$REPO/mesh_motion_bench.py" "$MESH" "$RUNS/$CHECKPOINT_RUN/checkpoints" \
+srun --mpi=pmix --cpu-bind=cores python -u "$REPO/mesh_motion_bench.py" "$MESH" "$CHECKPOINT_DIR" \
     --solves "$SOLVES" --rtols "$RTOLS" --variants "$VARIANTS"
+
+if [[ -n ${SLURM_JOB_ID:-} ]]; then
+    echo "Peak memory of the bench (the job step above), per rank:"
+    sacct -j "$SLURM_JOB_ID" --format=JobID,MaxRSS,MaxRSSTask,AveRSS,Elapsed --units=G || true
+fi

@@ -108,6 +108,14 @@ CASE=aneurism_5M_qg
 MESH_NAME=aneurysm_5M_sac_c063
 MESH_ROOT=$REPO/meshes/5M
 FSI_MESH=$REPO/new_meshes/aneurysm_5M_sac_c063_predeformed_opt_tagged.xdmf
+# The run, its pipeline record and the VaSP folder go to D1 (BeeGFS), not home (the user's decision of 2026-12-04);
+# the Slurm logs stay in ~/aneurismFSI/logs. D1 is not backed up. In October D1 failed on appends from n003; a
+# preflight on n022 on 2026-12-02 (job 1553616) passed, and VTKHDF appends there were 3-5 times faster than on home
+# (~/fsi-library/infrastructure/ex3.md, "Storage and paths"). Make the folders before the first submission:
+#   mkdir -p /global/D1/homes/hellanottar/aneurismFSI/runs /global/D1/homes/hellanottar/aneurismFSI_vasp
+D1=/global/D1/homes/hellanottar
+RUNS=$D1/aneurismFSI/runs
+VASP_RUNS=$D1/aneurismFSI_vasp
 
 SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}'
     ROBIN_K_S=1.0e5 ROBIN_C_S=10.0 BACKFLOW_BETA=1.0)

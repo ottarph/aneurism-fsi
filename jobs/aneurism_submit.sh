@@ -38,13 +38,18 @@
 #              The rigid-slab mesh this case ran on until 2026-12-04, aneurysm_5M_predeformed_opt_ends_tagged
 #              (5,183,719 cells, rigid ends of one diameter, pin_v_r), is kept in new_meshes/.
 #   fsi        two cycles at dt = 1e-4 on that mesh, as five chained jobs of about 20% (FSI_STAGES).
-#   post       skipped: the gmsh optimization changes the cells, so no legacy mesh.h5 matches the mesh of the run
-#              (LEGACY_MESH). The unoptimized X_1 (meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed.h5) does not.
+#   post       VaSP's post-processing of the second cycle, on LEGACY_MESH: the gmsh optimization changes the cells, so the
+#              unoptimized X_1 (meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed.h5) does not match the
+#              run's mesh; tagged_to_legacy.py wrote the legacy mesh.h5 of the run's mesh instead,
+#              aneurysm_5M_sac_c063_predeformed_opt.h5 (30 s, 1.7 GB on the workstation), with VaSP's ids (inlet 4,
+#              outlets 2 and 3, rings 11, interface 22, outer wall 33, fluid 1, solid 2) and without VaSP's id 1.
 #   vis        the VaSP log plots of the run.
 #
 # Before submitting, copy to the checkout on eX3, from the workstation's (done for the pilot of 2026-12-04):
 #   new_meshes/aneurysm_5M_sac_c063_predeformed_opt_tagged.{xdmf,h5} and new_meshes/aneurysm_5M_sac_c063_predeformed_opt_tagged_tags.json
 #   meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_info.json   (the inlet area, for the generator's flow)
+# and, for the post stage, not yet copied:
+#   meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed_opt.h5   (LEGACY_MESH, 0.85 GB)
 #
 # The settings:
 #   - Flow: the generator's (FLOW=generator, the default): VaSP's pulsatile inflow and pressure, with the mean flow
@@ -128,6 +133,8 @@ CASE=aneurism_5M_qg
 MESH_NAME=aneurysm_5M_sac_c063
 MESH_ROOT=$REPO/meshes/5M
 FSI_MESH=$REPO/new_meshes/aneurysm_5M_sac_c063_predeformed_opt_tagged.xdmf
+# Its legacy mesh.h5, for vasp_export.py and VaSP: python tagged_to_legacy.py $FSI_MESH $LEGACY_MESH
+LEGACY_MESH=$REPO/meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed_opt.h5
 # The run, its pipeline record and the VaSP folder go to D1 (BeeGFS), not home (the user's decision of 2026-12-04);
 # the Slurm logs stay in ~/aneurismFSI/logs. D1 is not backed up. In October D1 failed on appends from n003; a
 # preflight on n022 on 2026-12-02 (job 1553616) passed, and VTKHDF appends there were 3-5 times faster than on home
@@ -156,7 +163,7 @@ FSI_VARS=(T=1.902 DT=1e-4 THETA_SHIFT=0.001 OUTPUT_EVERY=5 OUTPUT_FORMAT=vtkhdf
 FSI_SBATCH=(-p milanq -w n015,n016 --exclusive -N 2 --ntasks=256 --ntasks-per-node=128 --ntasks-per-socket=64
     --hint=nomultithread -t 3-00:00:00)
 
-# For the post stage, once the mesh of the run has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled
+# For the post stage: the second cycle, and limits scaled
 # from 800k (hemo 3.5-4.3 h, stress 30 min, the spectra up to 50 min each; about 330 GiB per cycle at 1 kHz, so about
 # 4 TB here at 2 kHz, and the post limits below were set for 1 kHz)
 EXPORT_VARS=(T_MIN=0.951)

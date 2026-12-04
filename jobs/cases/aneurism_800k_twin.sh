@@ -2,7 +2,7 @@
 # The 800k twin of the large run (jobs/aneurism_submit.sh): the same model and parameters on the sac-refined 800k mesh
 # of the same surface, the mesh whose inflation was moved onto the 5M mesh. To run alongside the 5M run (the user's
 # request of 2026-12-04). It sources the 5M case, so every solver, physics, output and staging setting there (wall,
-# Robin, backflow, theta, dt, T, the five chained jobs, VTKHDF output, D1) carries over, and replaces only:
+# Robin, backflow, theta, dt, T, the five chained jobs, VTKHDF output) carries over, and replaces only:
 #   - the mesh: aneurysm_800k_sac (meshes/5M/aneurysm_800k_sac/, VaSP's generator with the sac refinement, 722,287
 #     cells), pre-deformed by its own plane-ends inflation (output/runs/predeform_5m_sac/predeform_aneurysm_800k_sac_plane
 #     on the workstation: the medium Mooney-Rivlin wall, k_s = 1e5, the tapered end Robin, backflow stabilisation, VaSP's
@@ -25,6 +25,12 @@
 #         (steps 1875, 3750, 5625, 7500 and 9510);
 #       - output every 2 steps, 0.4 ms (2.5 kHz, Nyquist 1.25 kHz), since 0.5 ms is not a whole number of steps;
 #       - the 20 snapshots at the steps closest to the 5M run's times (k T / 20 is not on the grid of 2e-4 for odd k);
+#   - the storage: the run and its VaSP folder go to home, not D1 (the user's decision of 2026-12-04). The first
+#     submission on defq n001 (job 1561202) stopped at step 88 when rank 0's append to its VaSP log on D1 failed with
+#     OSError [Errno 121] Remote I/O error, the error D1 gave on appends from defq n003 in October
+#     (~/fsi-library/infrastructure/ex3.md, "Storage and paths"); the other ranks then hung. Home has room for the
+#     twin's output (about 45 MB per output time, about 210 GB for the 4,755 of the run), and io4dolfinx 2.2.1 appended
+#     VTKHDF on home at a steady time per write (job 1561002);
 #   - the machine: one defq node, 64 ranks, 2 days per job (defq has no time limit). 800k on 112 xeonmaxq ranks took
 #     2.2-3.0 s per step with these solver settings (jobs 1560117 and 1560118, aneurism-fsi@1b8536e:
 #     jobs/experiments/vs_phase_128.sh); defq was about 1.5 times slower than xeonmaxq on 800k (~/fsi-library/
@@ -52,3 +58,5 @@ MESH_ROOT=$REPO/meshes/5M
 FSI_MESH=$REPO/new_meshes/aneurysm_800k_sac_predeformed_opt_tagged.xdmf
 FSI_SBATCH=(-p defq --exclusive --ntasks=64 --ntasks-per-socket=32 -t 2-00:00:00)
 FSI_VARS+=(DT=2e-4 THETA_SHIFT=None RELATIVE_THETA_SHIFT=10 CHECKPOINT_EVERY=125 OUTPUT_EVERY=2)
+RUNS=$HOME/aneurismFSI/runs
+VASP_RUNS=$HOME/aneurismFSI_vasp

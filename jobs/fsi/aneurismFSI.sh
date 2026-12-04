@@ -82,7 +82,10 @@
 # INTERFACE_ALE; INTERFACE_PRESSURE_TRACTION_QUADRATURE_DEGREE sets its degree.
 #
 # OUTPUT_EVERY writes VTX BP4 under RUN_DIR/pv/: <run>.bp for u and v, <run>_p.bp for p, and
-# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. Restarts add
+# <run>_cell_tags.bp for the static cell tags. VTX_SAVE_EVERY is also accepted. OUTPUT_FORMAT=vtkhdf
+# writes one VTKHDF file instead, RUN_DIR/pv/<run>.vtkhdf, with u, v, p and the cell tags, gzip-compressed
+# with shuffle (xfsi_solver.tools.vtkhdf); with io4dolfinx before 2.2.1 its appends slow down with every
+# write, so put 2.2.1 first with PYTHONPATH_PREPEND (below). Restarts add
 # _from_t<t> to each of these stems. Checkpoints and snapshots are VTKHDF. The solver still reads
 # older ADIOS2 .bp checkpoints for restarts and INITIAL_STATE_RUN. The pinned solver needs io4dolfinx >= 2.1.0.
 # Runs from before the November 2026 VTKHDF port lack the det(F) QoI columns required by RESTART=True.
@@ -265,6 +268,15 @@ T=${T:-1.0}
 DT=${DT:-$DEFAULT_DT}
 CHECKPOINT_EVERY=${CHECKPOINT_EVERY:-$DEFAULT_CHECKPOINT_EVERY}
 OUTPUT_EVERY=${OUTPUT_EVERY:-${VTX_SAVE_EVERY:-$DEFAULT_OUTPUT_EVERY}}
+OUTPUT_FORMAT=${OUTPUT_FORMAT:-vtx}
+case $OUTPUT_FORMAT in
+    vtx) OUTPUT_SUFFIX=.bp ;;
+    vtkhdf) OUTPUT_SUFFIX=.vtkhdf ;;
+    *)
+        echo "OUTPUT_FORMAT must be vtx or vtkhdf, not \"$OUTPUT_FORMAT\"" >&2
+        exit 1
+        ;;
+esac
 NUM_SNAPSHOTS=${NUM_SNAPSHOTS:-$DEFAULT_NUM_SNAPSHOTS}
 GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
@@ -280,7 +292,8 @@ P_IN_MAX=${P_IN_MAX:-5333.0}
 # FC_MCA_10 scaled by Q_MEAN, and the interface pressure FC_Pressure scaled by P_MEAN, both of period
 # T_CYCLE and ramped up by cosine ramps over 0.25 s and 0.2 s, with rho_f = 1000 kg/m^3 and VaSP's fixed
 # theta = 0.501 (0.5 + 0.001 at any DT, where the steady set-up has 0.5 + DT; THETA_SHIFT changes the
-# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55; THETA_SHIFT=None gives 0.5 + DT, as jobs/pipeline.sh runs). The coefficient
+# 0.001, e.g. THETA_SHIFT=0.05 for theta = 0.55; THETA_SHIFT=None gives 0.5 + DT, as jobs/pipeline.sh runs, and
+# THETA_SHIFT=None RELATIVE_THETA_SHIFT=c gives 0.5 + c DT). The coefficient
 # files are read from VASP_FC_DIR, e.g. src/vasp/simulations of a VaSP checkout (not vendored: GPL).
 # BCS=predeform: VaSP's pre-deformation (predeform.py), the steady means of BCS=vasp, from the same
 # variables: a parabolic inflow of the flux Q_MEAN, cosine-ramped over [0, 0.2] s, and the interface
@@ -338,7 +351,8 @@ case $BCS in
     interface_pressure=\"fourier\",
     flow_coefficients_path=\"$VASP_FC_DIR/FC_MCA_10\",
 $VASP_ARGS
-    absolute_theta_shift=${THETA_SHIFT:-0.001},"
+    absolute_theta_shift=${THETA_SHIFT:-0.001},
+    relative_theta_shift=${RELATIVE_THETA_SHIFT:-None},"
         ;;
     predeform)
         T_RAMP_U=${T_RAMP_U:-0.2}
@@ -473,7 +487,7 @@ solve(
     mesh_path="$MESH",
     T=$T,
     dt_val=$DT,
-    output_path="$RUN_DIR/pv/$RUN_NAME.bp",
+    output_path="$RUN_DIR/pv/$RUN_NAME$OUTPUT_SUFFIX",
     qoi_path="$RUN_DIR/qoi/$RUN_NAME.txt",
     newton_log_path="$RUN_DIR/qoi/${RUN_NAME}_newton.txt",
     solver_options=$SOLVER_OPTIONS_ARG,
@@ -554,7 +568,8 @@ EOF
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 # PYTHONPATH_PREPEND: directories put before everything, the Spack env included, e.g. pure-Python packages newer
-# than the env's (installed with pip install --no-deps --target). Not needed for io4dolfinx since the env has 2.1.0.
+# than the env's (installed with pip install --no-deps --target). For OUTPUT_FORMAT=vtkhdf, io4dolfinx 2.2.1:
+#   PYTHONPATH_PREPEND=/home/hellanottar/aneurismFSI/venvs/io4dolfinx-2.2.1/lib/python3.13/site-packages
 # A PYTHONPATH given to the job does not do this: `spack env activate` above puts the env's site-packages first.
 export PYTHONPATH=${PYTHONPATH_PREPEND:+$PYTHONPATH_PREPEND:}$REPO:$XFSI/src${PYTHONPATH:+:$PYTHONPATH}
 # FFCx JIT cache on node-local disk, one per job
@@ -567,6 +582,16 @@ fi
 # serially, before the solve, so that the ranks only read it.
 export MPLCONFIGDIR=${MPLCONFIGDIR:-$HOME/.cache/matplotlib}
 "$PYTHON" -c "import matplotlib.font_manager"
+# The io4dolfinx the job imports, in run_info.txt. VTKHDF visualization output needs 2.2.1 or later: with the
+# Spack env's 2.2.0 every append gets slower (eX3 job 1561002 against 1552973; ~/fsi-library/topics/checkpointing.md),
+# so refuse to start without it (PYTHONPATH_PREPEND, above).
+IO4DOLFINX=$("$PYTHON" -c "import io4dolfinx; print(io4dolfinx.__version__, io4dolfinx.__file__)")
+echo "io4dolfinx $IO4DOLFINX" | tee -a "$RUN_DIR/run_info.txt"
+if [[ $OUTPUT_FORMAT == vtkhdf && $OUTPUT_EVERY != None ]] &&
+    ! "$PYTHON" -c "import io4dolfinx, sys; v = tuple(int(x) for x in io4dolfinx.__version__.split('.')[:3]); sys.exit(v < (2, 2, 1))"; then
+    echo "OUTPUT_FORMAT=vtkhdf needs io4dolfinx >= 2.2.1, but the job imports $IO4DOLFINX; set PYTHONPATH_PREPEND" >&2
+    exit 1
+fi
 # InfiniBand (and shared memory on the node) through UCX
 export OMPI_MCA_pml=ucx
 # Without Open MPI's HAN collectives (coll/han), which only take over on more than one node. With them,

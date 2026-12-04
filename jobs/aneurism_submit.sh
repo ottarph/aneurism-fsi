@@ -49,14 +49,18 @@
 # The settings:
 #   - Flow: the generator's (FLOW=generator, the default): VaSP's pulsatile inflow and pressure, with the mean flow
 #     0.31 m/s times the inlet area of aneurysm_5M_sac_c063_info.json (11.53 mm^2, 3.575e-6 m^3/s).
-#   - Time stepping: theta = 0.5 + dt, and dt = 1e-4. The FSI wall edges of aneurysm_5M (0.17 mm in the mean, the unrefined c = 0.5 mesh) are half
+#   - Time stepping: theta = 0.501 (THETA_SHIFT=0.001, VaSP's and turtleFSI's shifted Crank-Nicolson, as in Bruneau et
+#     al. 2023 and Yamamoto et al. 2025; the user's decision of 2026-12-04, in place of the pipeline's 0.5 + dt =
+#     0.5001), and dt = 1e-4. The FSI wall edges of aneurysm_5M (0.17 mm in the mean, the unrefined c = 0.5 mesh) are half
 #     those of vasp08_800k (0.34 mm), as on the refined mesh this dt was chosen for: a peak cell CFL of about
 #     1.0-1.2 (~/fsi-library/aneurysm/full-pipeline-qg.md, "Cost per step of the 800k runs and an estimate for 5M
 #     (2026-11-19)"; not measured on this mesh). The sac refinement makes the cells near the dome finer still (sac
 #     floor 0.2 c = 0.13 mm); on the 800k meshes it raised the cell CFL within 4 mm of the dome 2.3 times, still
 #     below the global peak in the ACA (~/fsi-library/aneurysm/full-pipeline-qg.md, "Cell CFL on the sac mesh
 #     (2026-12-03)"). Two cycles are 19,020 steps. Output every
-#     1 ms (the 1 kHz sampling of VaSP's spectra), checkpoints every 25 ms.
+#     0.5 ms (OUTPUT_EVERY=5, 2 kHz sampling and a Nyquist frequency of 1 kHz; the user's decision of 2026-12-04, twice
+#     the 1 kHz of the 800k runs, whose 500 Hz Nyquist frequency is close to the 360-475 Hz wall modes that Bruneau et
+#     al. 2023 and Yamamoto et al. 2025 report; Yamamoto et al. sampled at 5 kHz), checkpoints every 25 ms.
 #   - Solver: ASM_ON_SOLID (SOLVER=asm_on_solid): the fieldsplit of MUMPS_ON_SOLID, with additive Schwarz of overlap 2
 #     and a local MUMPS LU per subdomain on the solid velocity block, its default ILU(0) on the fluid velocity block.
 #     With plane ends the whole solid is elastic, so the Schwarz block holds all 2,975,283 solid velocity dofs and
@@ -79,9 +83,14 @@
 #     (xeonmaxq jobs 1560117 and 1560118, aneurism-fsi@1b8536e:jobs/experiments/vs_phase_128.sh, modes
 #     follower-predictor-systole and -diastole; tag archive/claude-follower-predictor-1e-7-03691d).
 #   - Wall: VaSP's "medium" three-term Mooney-Rivlin solid (C10 = 0, C01 = 0.02 MPa, C11 = 1.8 MPa, the default D1;
-#     the user's decision of 2026-12-01) with VaSP's Robin outer wall (k_s = 1e5 Pa/m, c_s = 10 Pa s/m), and outlet
+#     the user's decision of 2026-12-01) with a viscous Robin outer wall (k_s = 0, c_s = 10 Pa s/m: the damping of the
+#     cerebrospinal fluid with no elastic support, as in Yamamoto et al. 2025, Int J Numer Meth Biomed Eng 41:e70101,
+#     section 2.4; the user's decision of 2026-12-04, in place of VaSP's predeform.py k_s = 1e5 Pa/m), and outlet
 #     backflow stabilisation (beta = 1), which this wall needed to pass t = 0.043 of the ramps on the rigid-ends 800k
-#     mesh (~/fsi-library topics/fsi3d-linear-solvers.md, items 8 and 9). The pre-deformation used the same wall.
+#     mesh (~/fsi-library topics/fsi3d-linear-solvers.md, items 8 and 9). The pre-deformation used the same wall but
+#     with k_s = 1e5 Pa/m (about 1% of the wall's stiffness under the mean pressure). Every earlier run of this wall,
+#     the rigid-ends 800k runs, had k_s = 1e5, so k_s = 0 is not tested on it; a twin 800k run is to start with
+#     this one.
 #   - Ends: plane ends (above). The solid end rings are pinned in the opening planes, the fluid mesh is fixed there,
 #     and the outer wall has the background Robin plus a spring that tapers from 1e8 Pa/m at each opening to zero one
 #     local diameter inward (aneurismFSI.DEFAULT_END_ROBIN_K_S). On 400k and 800k inflations this cut the kink that
@@ -95,8 +104,19 @@
 # With the 800k runs' counts at dt = 1e-4 (2.4-2.6 Newton iterations per step, 21-23 FGMRES per Newton iteration),
 # taken as 2.5 and 25, a step takes about 37 s on one node and 19 s on two: about 8 and 4 days for two cycles (6-11
 # and 3.2-5.7 days for 2.0-3.0 Newton and 22-30 FGMRES). The counts are not measured at 5M in a loaded state, and
-# output is not included. milanq has no time limit; the run is five jobs of 3 days each (below). Output:
-# about 45 MB per output time at 5M, about 90 GB for the run.
+# output is not included. milanq has no time limit; the run is five jobs of 3 days each (below).
+#
+# Output: one compressed VTKHDF file per job (OUTPUT_FORMAT=vtkhdf, gzip 4 with shuffle; the user's decision of
+# 2026-12-04, in place of VTX), with io4dolfinx 2.2.1 from a venv put in front of the Spack env (PYTHONPATH_PREPEND),
+# since with 2.2.0 every append got slower. On the 5.19M-cell rigid-slab mesh at 256 milanq ranks writing to home,
+# 2.2.1 appended in 10-12 s with no trend over 200 appends, each adding 320 MB (job 1561002,
+# ~/aneurismFSI/experiments/io-vtkhdf-221-20261204/ on eX3); VTX adds 464 MB per write (job 1552973,
+# ~/aneurismFSI/experiments/io-backends-20261202/). So, at 2 kHz:
+#   - size: 3,804 output times of 320 MB, about 1.2 TB, plus 20 snapshots of 0.55 GB and two checkpoint slots of
+#     0.58 GB (VTX would be about 1.8 TB);
+#   - time: an append every 5 steps is about 2.2 s per step at home's 11 s, 11% of a 19 s step, or about 0.5 days
+#     over the run. D1 appended VTKHDF 3-5 times faster than home on n022 (~/fsi-library/infrastructure/ex3.md,
+#     "Storage and paths"), which is not measured with 2.2.1 or on milanq.
 
 # As a script: run jobs/pipeline.sh on this file
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
@@ -118,7 +138,7 @@ RUNS=$D1/aneurismFSI/runs
 VASP_RUNS=$D1/aneurismFSI_vasp
 
 SHARED_VARS=(SOLID_MATERIAL=mooney_rivlin_3 'MOONEY_RIVLIN_3={"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}'
-    ROBIN_K_S=1.0e5 ROBIN_C_S=10.0 BACKFLOW_BETA=1.0)
+    ROBIN_K_S=0.0 ROBIN_C_S=10.0 BACKFLOW_BETA=1.0)
 MESH_MOTION_GAMG='{"ksp_type": "cg", "ksp_rtol": 1e-3, "ksp_atol": 0.0, "ksp_max_it": 500, "pc_type": "python", '
 MESH_MOTION_GAMG+='"pc_python_type": "xfsi_solver.tools.petsc_reuse.IdenticalInterleavedBlocksPC", '
 MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg"}'
@@ -126,7 +146,9 @@ MESH_MOTION_GAMG+='"identical_interleaved_blocks_num": 3, "block_pc_type": "gamg
 # before wrote at its end: steps 3750, 7500, 11250, 15000 and 19020, on the restart checkpoints every 250 steps. The 20
 # snapshots are fixed at k T / 20 of the whole run, so the jobs agree on them.
 FSI_STAGES=(0.375 0.75 1.125 1.5 1.902)
-FSI_VARS=(T=1.902 DT=1e-4 OUTPUT_EVERY=10 CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
+FSI_VARS=(T=1.902 DT=1e-4 THETA_SHIFT=0.001 OUTPUT_EVERY=5 OUTPUT_FORMAT=vtkhdf
+    PYTHONPATH_PREPEND=/home/hellanottar/aneurismFSI/venvs/io4dolfinx-2.2.1/lib/python3.13/site-packages
+    CHECKPOINT_EVERY=250 PREDICT_DISPLACEMENTS=True
     MESH_MOTION_OPTIONS="$MESH_MOTION_GAMG" SOLVER=asm_on_solid SNES_ATOL_DIMENSIONLESS=1e-7
     "SNAPSHOT_TIMES=0.0951 0.1902 0.2853 0.3804 0.4755 0.5706 0.6657 0.7608 0.8559 0.951 1.0461 1.1412 1.2363 1.3314 1.4265 1.5216 1.6167 1.7118 1.8069 1.902")
 # n015 and n016: the milanq nodes without GPU jobs (n013 and n014 run them). 3 days per job, about 3 times the
@@ -135,7 +157,8 @@ FSI_SBATCH=(-p milanq -w n015,n016 --exclusive -N 2 --ntasks=256 --ntasks-per-no
     --hint=nomultithread -t 3-00:00:00)
 
 # For the post stage, once the mesh of the run has a legacy mesh.h5 (LEGACY_MESH): the second cycle, and limits scaled
-# from 800k (hemo 3.5-4.3 h, stress 30 min, the spectra up to 50 min each; about 330 GiB per cycle, so about 2 TB here)
+# from 800k (hemo 3.5-4.3 h, stress 30 min, the spectra up to 50 min each; about 330 GiB per cycle at 1 kHz, so about
+# 4 TB here at 2 kHz, and the post limits below were set for 1 kHz)
 EXPORT_VARS=(T_MIN=0.951)
 EXPORT_SBATCH=(-p defq --ntasks=1 -t 0-12:00:00)
 PREP_SBATCH=(-p defq --ntasks=1 -t 0-12:00:00)

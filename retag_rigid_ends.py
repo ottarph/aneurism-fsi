@@ -70,6 +70,7 @@ def main():
     if args.facets:
         write_facet_xdmf(args.outfile.removesuffix(".xdmf") + "_facets.xdmf", mesh, retagged)
     info.rigid_region = region.to_dict()
+    info.plane_ends = False
     info.source_mesh = str(args.source)
 
     before = {tag: tagged_area(mesh, facet_tags, tag) for tag in WALL_TAGS}

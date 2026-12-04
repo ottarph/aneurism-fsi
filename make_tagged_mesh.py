@@ -8,6 +8,10 @@ inside the FSI region, the sphere ``--fsi-region x y z r`` (in metres, after ``-
 the ICA aneurysm meshes. For a mesh made by ``vasp-generate-mesh`` from a surface in mm, pass ``--scale 1e-3``
 unless it was made with ``--scale-factor-h5 0.001`` (as in VaSP's tutorials); the inlet area that is printed
 shows which. A mesh from ``vasp-predeform-mesh`` goes through like the mesh it was made from.
+By default (``--plane-ends``), only the solid end rings are rigid and the whole lumen and outer wall can move;
+the FSI sphere then only identifies the aneurysm for the displacement QoIs, and aneurismFSI.solve defaults to
+``pin_v_r=False`` and the tapered end Robin spring on such a mesh. ``--no-plane-ends`` splits the wall at the FSI
+sphere instead, rigid outside it, as before (and as retag_rigid_ends.py then reshapes into rigid slabs).
 
 Next to the output, ``*_tags.json`` records the FSI region, the dome point and normal of the displacement QoIs
 (those of the ICA aneurysm with the default region, else ``--dome-point`` or the FSI vertex farthest from the
@@ -84,6 +88,11 @@ def main():
         "--fsi-region", nargs=4, type=float, metavar=("X", "Y", "Z", "R"),
         help=f"centre and radius of the FSI sphere in metres (default: {(*SPHERE_CENTER, SPHERE_RADIUS)})",
     )
+    parser.add_argument(
+        "--plane-ends", action=argparse.BooleanOptionalAction, default=True,
+        help="pin only the solid end rings and release the whole wall (default); --no-plane-ends: rigid outside the "
+        "FSI sphere",
+    )
     parser.add_argument("--scale", type=float, default=1.0, help="multiply the coordinates by this (default 1)")
     parser.add_argument("--mesh-info", help="VaSP _info.json (default: <infile stem>_info.json if it exists)")
     parser.add_argument(
@@ -102,7 +111,7 @@ def main():
     center, radius = (SPHERE_CENTER, SPHERE_RADIUS) if args.fsi_region is None else (
         tuple(args.fsi_region[:3]), args.fsi_region[3])
 
-    ft = bc_facet_tags(domain, legacy_ft, ids, center, radius)
+    ft = bc_facet_tags(domain, legacy_ft, ids, center, radius, plane_ends=args.plane_ends)
     ct = bc_cell_tags(domain, legacy_ct, ids.fluid_volume, ids.solid_volume)
     if not (present_values(domain, ft) == FacetTag.FSI).any():
         raise ValueError(f"no FSI facets: the FSI region {center}, r = {radius} misses the wall")
@@ -118,7 +127,11 @@ def main():
     elif args.fsi_region is None:
         dome_point, dome_normal = DOME_POINT.tolist(), DOME_NORMAL.tolist()
     else:
-        dome_point, dome_normal = (x.tolist() for x in dome_from_mesh(domain, ft, ct))
+        # The sphere still identifies the dome when the whole lumen is coupled.
+        dome_tags = bc_facet_tags(domain, legacy_ft, ids, center, radius) if args.plane_ends else ft
+        if not (present_values(domain, dome_tags) == FacetTag.FSI).any():
+            raise ValueError(f"cannot locate the dome: the FSI region {center}, r = {radius} misses the wall")
+        dome_point, dome_normal = (x.tolist() for x in dome_from_mesh(domain, dome_tags, ct))
     outlets = [tag for tag in present_values(domain, ft) if is_outlet_tag(tag)]
     probes = {}
     for key, suffix in (("probe_points", "_probe_point.json"), ("solid_probe_points", "_solid_probe.json")):
@@ -134,7 +147,7 @@ def main():
     info = TagInfo(
         fsi_center=tuple(float(c) for c in center), fsi_radius=float(radius),
         dome_point=tuple(dome_point), dome_normal=tuple(dome_normal), outlet_tags=[int(t) for t in outlets],
-        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale, **probes,
+        legacy_ids=asdict(ids), source_mesh=str(args.infile), scale=args.scale, plane_ends=args.plane_ends, **probes,
     )
     if domain.comm.rank == 0:
         write_tag_info(args.outfile, info)

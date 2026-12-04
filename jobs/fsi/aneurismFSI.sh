@@ -43,9 +43,14 @@
 # BCS. MOONEY_RIVLIN_3 is a Python dict, whose commas end a variable of --export, so set it outside:
 #   MOONEY_RIVLIN_3='{"C10": 0.0, "C01": 0.02e6, "C11": 1.8e6}' sbatch --export=ALL,SOLID_MATERIAL=mooney_rivlin_3 ...
 #
-# PIN_V_R=True (the default) sets v = 0 on the solid nodes farther than MUMPS_SPHERE_MARGIN from the elastic wall,
-# inside the rigid wall (aneurismFSI.solve's pin_v_r), without lifting; it needs SKIP_DIRICHLET_LIFTING=True.
-# PIN_V_R=False leaves them free, as before the option existed.
+# The defaults of PIN_V_R and END_ROBIN_K_S (None) follow the mesh. On a mesh tagged with plane ends (the default of
+# make_tagged_mesh.py), only the solid end rings are rigid, PIN_V_R is False, and END_ROBIN_K_S is 1e8 Pa/m: a
+# spring on the outer wall at each opening that tapers to zero over END_ROBIN_DIAMETERS (default 1) local
+# diameters (aneurismFSI.DEFAULT_END_ROBIN_K_S; END_ROBIN_K_S=0 is plane-only pins). On a mesh split at the FSI
+# sphere (make_tagged_mesh.py --no-plane-ends) or with rigid slabs (retag_rigid_ends.py), END_ROBIN_K_S is 0 and
+# PIN_V_R is True: v = 0 on the solid nodes farther than MUMPS_SPHERE_MARGIN from the elastic wall, inside the
+# rigid wall (aneurismFSI.solve's pin_v_r), without lifting; it needs SKIP_DIRICHLET_LIFTING=True. PIN_V_R=False
+# leaves them free, as before the option existed.
 #
 # BACKFLOW_BETA (default 0: traction-free outlets) turns on backflow stabilisation on the outlets, the traction
 # beta rho_f / 2 (v . n)_- v (aneurismFSI.solve's backflow_beta); 1 cancels the kinetic energy that inflow brings in.
@@ -222,8 +227,10 @@ SOLID_MATERIAL=${SOLID_MATERIAL:-$DEFAULT_SOLID_MATERIAL}
 MOONEY_RIVLIN_3=${MOONEY_RIVLIN_3:-$DEFAULT_MOONEY_RIVLIN_3}
 ROBIN_K_S=${ROBIN_K_S:-$DEFAULT_ROBIN_K_S}
 ROBIN_C_S=${ROBIN_C_S:-$DEFAULT_ROBIN_C_S}
+END_ROBIN_K_S=${END_ROBIN_K_S:-None}
+END_ROBIN_DIAMETERS=${END_ROBIN_DIAMETERS:-1.0}
 BACKFLOW_BETA=${BACKFLOW_BETA:-0.0}
-PIN_V_R=${PIN_V_R:-True}
+PIN_V_R=${PIN_V_R:-None}
 SCALE_ATOL_BY_DT=${SCALE_ATOL_BY_DT:-True}
 SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
@@ -458,6 +465,8 @@ $BCS_ARGS
     mooney_rivlin_3=$MOONEY_RIVLIN_3,
     robin_k_s=$ROBIN_K_S,
     robin_c_s=$ROBIN_C_S,
+    end_robin_k_s=$END_ROBIN_K_S,
+    end_robin_diameters=$END_ROBIN_DIAMETERS,
     backflow_beta=$BACKFLOW_BETA,
     pin_v_r=$PIN_V_R,
     scale_atol_by_dt=$SCALE_ATOL_BY_DT,

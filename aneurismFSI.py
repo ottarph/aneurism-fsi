@@ -107,6 +107,21 @@ MUMPS_ON_SOLID = (
     | {f"fieldsplit_v_0_fieldsplit_r_{k}": v for k, v in DEFAULT_V_R_OPTIONS.items()}
     | ABSOLUTE_TOLERANCES
 )
+#: MUMPS_ON_SOLID with additive Schwarz of overlap 2 and a local MUMPS LU per subdomain on the solid velocity block
+#: instead of one global MUMPS LU: the solid block of the follower-load phase restarts on 800k at a split Newton
+#: tolerance of 1e-7 (aneurism-fsi@1b8536e:jobs/experiments/vs_preconditioners.py, "asm-lu"; xeonmaxq jobs 1560117
+#: and 1560118, every step of both phases converged). Each Newton iteration then needs no global factorization.
+SOLID_BLOCK_PREFIX = "fieldsplit_v_0_fieldsplit_s_"
+ASM_ON_SOLID = {key: value for key, value in MUMPS_ON_SOLID.items() if not key.startswith(SOLID_BLOCK_PREFIX)} | {
+    f"{SOLID_BLOCK_PREFIX}{key}": value
+    for key, value in {
+        "ksp_type": "preonly",
+        "pc_type": "asm",
+        "pc_asm_overlap": 2,
+        "sub_pc_type": "lu",
+        "sub_pc_factor_mat_solver_type": "mumps",
+    }.items()
+}
 
 
 @contextlib.contextmanager

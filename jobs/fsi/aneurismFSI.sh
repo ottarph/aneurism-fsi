@@ -481,8 +481,9 @@ cd "$RUN_DIR"
 
 # Every rank runs the call from -c; a script on stdin would only reach rank 0
 PY=$(cat <<EOF
-from aneurismFSI import $SOLVER_OPTIONS, solve
+from aneurismFSI import $SOLVER_OPTIONS, abort_on_uncaught_exception, solve
 
+abort_on_uncaught_exception()
 solve(
     mesh_path="$MESH",
     T=$T,

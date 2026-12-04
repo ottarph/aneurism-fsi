@@ -152,6 +152,26 @@ def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
     print("\n".join(lines), flush=True)
 
 
+def abort_on_uncaught_exception() -> None:
+    """Make an exception that nothing catches on one rank print its traceback and abort every rank at once.
+
+    Without it the other ranks wait in their next collective until the job's time limit, and the jobs chained after
+    it with ``--dependency=afterok`` never start: job 1561202 (800k twin, defq n001, 2026-12-04) stopped at step 88
+    when rank 0's write to its VaSP log on D1 raised OSError [Errno 121] Remote I/O error, and its 63 other ranks hung
+    at full CPU until cancelled. ``python -m mpi4py`` is not enough: it calls MPI_Abort only at interpreter exit,
+    after petsc4py's exit handler has entered the collective PetscFinalize on the failing rank, so that rank hangs
+    too (4 workstation ranks, rank 0's VaSP log on /dev/full: still running 4 minutes after the traceback)."""
+
+    def excepthook(exc_type, exc, tb):
+        sys.__excepthook__(exc_type, exc, tb)
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        MPI.COMM_WORLD.Abort(1)
+
+    sys.excepthook = excepthook
+
+
 #: The absolute tolerances of the Newton and linear solvers, which scale_absolute_tolerances multiplies by dt.
 ABSOLUTE_TOLERANCE_KEYS = ("snes_atol", "ksp_atol")
 
@@ -1892,4 +1912,5 @@ def main():
 
 
 if __name__ == "__main__":
+    abort_on_uncaught_exception()
     main()

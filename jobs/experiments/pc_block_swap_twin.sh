@@ -42,7 +42,9 @@
 # Variables: SNAPSHOTS (default t1.1412, systole at the peak plateau, and t0.8560, late diastole), VARIANTS (default
 # the first nine above), STEPS, PREFIX (default pcswap_twin), PARTITION, NTASKS, NTASKS_PER_SOCKET (default defq, 64,
 # 32), TIME_LIMIT, START_RUN (default aneurism_800k_twin_qg), MESH, MESH_MOTION (the MESH_MOTION_OPTIONS of all but
-# mm_mumps; default the twin's CG + GAMG, None with LOCAL=1), RUNS, REPO, SUBMIT, LOCAL, PYTHON (LOCAL only).
+# mm_mumps; default the twin's CG + GAMG, None with LOCAL=1), RUNS, REPO, SUBMIT, LOCAL, PYTHON (LOCAL only),
+# EXCLUSIVE (default 1; 0 lets jobs share a node, one core per rank by jobs/fsi/aneurismFSI.sh's --hint=nomultithread:
+# the iteration counts stay comparable, the step times do not).
 # The twin's mesh is in the checkout it ran from; on eX3 pass
 #   MESH=~/code/aneurism-fsi-5M/new_meshes/aneurysm_800k_sac_predeformed_opt_tagged.xdmf
 set -euo pipefail
@@ -61,6 +63,7 @@ NTASKS_PER_SOCKET=${NTASKS_PER_SOCKET:-32}
 TIME_LIMIT=${TIME_LIMIT:-0-02:00:00}
 SUBMIT=${SUBMIT:-0}
 LOCAL=${LOCAL:-0}
+EXCLUSIVE=${EXCLUSIVE:-1}
 
 # The twin's settings (jobs/cases/aneurism_800k_twin.sh on jobs/aneurism_submit.sh, as its run_info.txt records them)
 DT=2e-4
@@ -131,7 +134,8 @@ if [[ $SUBMIT == 1 || $LOCAL == 1 ]] && ((missing)); then
     exit 1
 fi
 
-NODE=(-p "$PARTITION" -N 1 --exclusive --ntasks="$NTASKS" --ntasks-per-socket="$NTASKS_PER_SOCKET" -t "$TIME_LIMIT")
+NODE=(-p "$PARTITION" -N 1 --ntasks="$NTASKS" --ntasks-per-socket="$NTASKS_PER_SOCKET" -t "$TIME_LIMIT")
+[[ $EXCLUSIVE == 1 ]] && NODE+=(--exclusive)
 for snapshot in $SNAPSHOTS; do
     t0=${snapshot#t}
     T=$(LC_ALL=C awk -v t0="$t0" -v n="$STEPS" -v dt="$DT" 'BEGIN { printf "%.10g", t0 + n * dt }')

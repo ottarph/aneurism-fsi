@@ -20,6 +20,13 @@
 #   f_ilu1      ILU(1) on the fluid blocks
 #   f_asm       ASM overlap 1 with ILU(0) on the fluid block
 #   no_pred     the displacement prediction off
+#   s_ovl4      ASM on the solid with overlap 4 instead of 2 (and s_ovl6, overlap 6): one-level Schwarz without a
+#               coarse space degrades as the overlap thins against the subdomains, and the sac refinement makes two
+#               cell layers physically thinner there (about 0.5 mm in the twin against 1.3 mm on vasp08_800k_ends)
+#
+# The other classical term, the number of subdomains, by a rank sweep of base and s_mumps (the gap between them is
+# what the Schwarz solid block costs at that rank count), each with its own PREFIX, e.g.
+#   SUBMIT=1 SNAPSHOTS=t1.1412 VARIANTS="base s_mumps" NTASKS=16 NTASKS_PER_SOCKET=8 PREFIX=pcswap_twin_r16 ...
 #
 # The run whose block is slow comes back to about 6-9 FGMRES iterations per decade when it is swapped. Compare with
 #   python jobs/experiments/pc_block_swap_summary.py ~/aneurismFSI/logs/pcswap_twin_*.txt
@@ -84,6 +91,7 @@ lu() {  # options prefix: MUMPS LU on that block
     echo "\"$1pc_type\": \"lu\", \"$1pc_factor_mat_solver_type\": \"mumps\""
 }
 F=fieldsplit_v_0_fieldsplit_f_
+S=fieldsplit_v_0_fieldsplit_s_
 variant_vars() {  # variant -> the words for jobs/fsi/aneurismFSI.sh that differ from base
     local solver=asm_on_solid update=""
     case $1 in
@@ -99,6 +107,8 @@ variant_vars() {  # variant -> the words for jobs/fsi/aneurismFSI.sh that differ
         f_ilu1) update="{\"${F}sub_pc_factor_levels\": 1}" ;;
         f_asm) update="{\"${F}pc_type\": \"asm\", \"${F}pc_asm_overlap\": 1, \"${F}sub_pc_type\": \"ilu\"}" ;;
         no_pred) echo PREDICT_DISPLACEMENTS=False ;;
+        s_ovl4) update="{\"${S}pc_asm_overlap\": 4}" ;;
+        s_ovl6) update="{\"${S}pc_asm_overlap\": 6}" ;;
         *) echo "Unknown variant $1" >&2; return 1 ;;
     esac
     echo "SOLVER=$solver"

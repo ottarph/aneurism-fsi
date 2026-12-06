@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -l
 # Run jobs/experiments/vs_coarse_screen.py on eX3 on a saved solid velocity block, with as many ranks as the capture
 # run had (pc_block_swap_twin.sh, variant capture), e.g. after capture job <id> of 64 ranks:
 #   sbatch -p genoaxq -N 1 --exclusive --ntasks=64 --ntasks-per-socket=32 --dependency=afterok:<id> \

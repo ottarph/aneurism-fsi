@@ -68,6 +68,8 @@
 # SNES_ATOL_DIMENSIONLESS=None without them is PETSc's test of the whole residual with snes_atol (of SOLVER and
 # SOLVER_OPTIONS_UPDATE), which the block tests otherwise leave unused. KSP_BLOCK_CONVERGENCE=True (with block tolerances) makes FGMRES stop by the same
 # blocks, each at ksp_rtol of its part of the right-hand side or below its Newton tolerance.
+# SOLID_BLOCK_SAVE_DIR saves the solid velocity block of the first Jacobian, with its residual rows and node
+# coordinates, there (aneurismFSI.solve's solid_block_save_dir; jobs/experiments/vs_coarse_screen.py reads it).
 #
 # INTERFACE_LOAD=follower (the default) applies the interface pressure on the deformed area and normal,
 # p cof(F) N dA; INTERFACE_LOAD=dead (VaSP's code) on the reference ones. BCS=predeform inflates with the same
@@ -257,6 +259,11 @@ SNES_ATOL_V=${SNES_ATOL_V:-None}
 SNES_ATOL_P=${SNES_ATOL_P:-None}
 SNES_ATOL_DIMENSIONLESS=${SNES_ATOL_DIMENSIONLESS:-$DEFAULT_SNES_ATOL_DIMENSIONLESS}
 KSP_BLOCK_CONVERGENCE=${KSP_BLOCK_CONVERGENCE:-False}
+if [[ -n ${SOLID_BLOCK_SAVE_DIR:-} ]]; then
+    SOLID_BLOCK_SAVE_DIR_ARG="\"$SOLID_BLOCK_SAVE_DIR\""
+else
+    SOLID_BLOCK_SAVE_DIR_ARG=None
+fi
 INTERFACE_LOAD=${INTERFACE_LOAD:-follower}
 INTERFACE_ALE=${INTERFACE_ALE:-False}
 INTERFACE_ALE_QUADRATURE_DEGREE=${INTERFACE_ALE_QUADRATURE_DEGREE:-None}
@@ -507,6 +514,7 @@ $BCS_ARGS
     snes_atol_p=$SNES_ATOL_P,
     snes_atol_dimensionless=$SNES_ATOL_DIMENSIONLESS,
     ksp_block_convergence=$KSP_BLOCK_CONVERGENCE,
+    solid_block_save_dir=$SOLID_BLOCK_SAVE_DIR_ARG,
     interface_load="$INTERFACE_LOAD",
     interface_ale=$INTERFACE_ALE,
     interface_ale_quadrature_degree=$INTERFACE_ALE_QUADRATURE_DEGREE,

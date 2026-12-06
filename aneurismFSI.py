@@ -152,6 +152,33 @@ def print_rank_balance(comm: MPI.Comm, counts: dict[str, int]) -> None:
     print("\n".join(lines), flush=True)
 
 
+def save_solid_block(
+    directory: Path, velocity_matrix: PETSc.Mat, residual: PETSc.Vec, is_v_s: PETSc.IS, coordinates: np.ndarray
+) -> None:
+    """Save the solid velocity block of ``velocity_matrix`` (rows and columns ``is_v_s``) to ``matrix.petsc``,
+    the rows ``is_v_s`` of the velocity part of the nest ``residual`` and the coordinates of the owned solid
+    nodes to ``rank-<rank>.npz``, and the owned rows per rank to ``layout.json``, all in ``directory``."""
+    comm = velocity_matrix.getComm().tompi4py()
+    if comm.rank == 0:
+        directory.mkdir(parents=True, exist_ok=True)
+    comm.Barrier()
+    block = velocity_matrix.createSubMatrix(is_v_s, is_v_s)
+    velocity_residual = residual.getNestSubVecs()[0]
+    rhs = velocity_residual.getSubVector(is_v_s)
+    try:
+        np.savez(directory / f"rank-{comm.rank}.npz", rhs=rhs.getArray(readonly=True), coordinates=coordinates)
+    finally:
+        velocity_residual.restoreSubVector(is_v_s, rhs)
+    viewer = PETSc.Viewer().createBinary(str(directory / "matrix.petsc"), "w", comm=comm)
+    block.view(viewer)
+    viewer.destroy()
+    rows = comm.gather(block.getLocalSize()[0], root=0)
+    block.destroy()
+    if comm.rank == 0:
+        (directory / "layout.json").write_text(f"{rows}\n")
+    PETSc.Sys.Print(f"Solid velocity block saved to {directory}")
+
+
 def abort_on_uncaught_exception() -> None:
     """Make an exception that nothing catches on one rank print its traceback and abort every rank at once.
 
@@ -265,6 +292,7 @@ def solve(
     *,
     end_robin_k_s=None,
     end_robin_diameters=1.0,
+    solid_block_save_dir=None,
 ):
     """Solve the FSI problem of a sidewall aneurysm on the internal carotid artery, with the set-up of the
     turtleFSI runs of Aneu10a.py and Souche & Valen-Sendstad (J. Biomech. 145, 2022): a St. Venant-Kirchhoff
@@ -475,6 +503,12 @@ def solve(
     not go together. ``interface_pressure_traction_quadrature_degree`` sets its quadrature degree, which by
     default is UFL's estimate, capped at ``max_quadrature_degree``.
 
+    With the velocity sub-split (``requires_v_sub_IS``), ``solid_block_save_dir`` saves the solid velocity
+    block of the first assembled Jacobian, the matching rows of the residual at that iterate and the
+    reference coordinates of the owned solid nodes, for testing preconditioners of that block on its own
+    (``jobs/experiments/vs_coarse_screen.py``). The block keeps the run's row distribution, so it must be
+    loaded on the same number of ranks. The run continues as usual.
+
     Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
     (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
     ``det_F_lattice_degree`` on each cell; a J <= 0 raises ``RuntimeError`` after its row is written.
@@ -539,6 +573,8 @@ def solve(
     if requires_v_sub_IS is None:
         # The inner split of the velocity block: set by MUMPS_ON_SOLID's options for the split of v_0
         requires_v_sub_IS = any(key.startswith("fieldsplit_v_0_fieldsplit_") for key in solver_options)
+    if solid_block_save_dir is not None and not (requires_v_sub_IS and solver_options.get("pc_type") == "fieldsplit"):
+        raise ValueError("solid_block_save_dir needs the velocity sub-split (requires_v_sub_IS) of a fieldsplit")
     # The option set as given, which the summary at the end names
     given_solver_options = solver_options
     if scale_atol_by_dt:
@@ -1370,6 +1406,14 @@ def solve(
         jacobian_state["num_assemblies"] += 1
 
         if use_fieldsplit and requires_v_sub_IS and not jacobian_state["inner_split_set"]:
+            if solid_block_save_dir is not None:
+                save_solid_block(
+                    Path(solid_block_save_dir),
+                    J.getNestSubMatrix(0, 0),
+                    snes.getFunction()[0],
+                    is_v_s,
+                    node_coordinates[solid_split == "s"],
+                )
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.
             # Once, in the time step solve stage, where the PCSetUp of later Jacobians runs too.

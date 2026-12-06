@@ -20,6 +20,8 @@
 #   f_ilu1      ILU(1) on the fluid blocks
 #   f_asm       ASM overlap 1 with ILU(0) on the fluid block
 #   no_pred     the displacement prediction off
+#   capture     base for STEPS steps (use STEPS=1) that saves the solid velocity block of its first Jacobian to
+#               RUNS/<run>/solid_block, for jobs/experiments/vs_coarse_screen.py on the same number of ranks
 #   s_ovl4      ASM on the solid with overlap 4 instead of 2 (and s_ovl6, overlap 6): one-level Schwarz without a
 #               coarse space degrades as the overlap thins against the subdomains, and the sac refinement makes two
 #               cell layers physically thinner there (about 0.5 mm in the twin against 1.3 mm on vasp08_800k_ends)
@@ -95,7 +97,7 @@ lu() {  # options prefix: MUMPS LU on that block
 }
 F=fieldsplit_v_0_fieldsplit_f_
 S=fieldsplit_v_0_fieldsplit_s_
-variant_vars() {  # variant -> the words for jobs/fsi/aneurismFSI.sh that differ from base
+variant_vars() {  # variant, snapshot -> the words for jobs/fsi/aneurismFSI.sh that differ from base
     local solver=asm_on_solid update=""
     case $1 in
         base) ;;
@@ -110,6 +112,7 @@ variant_vars() {  # variant -> the words for jobs/fsi/aneurismFSI.sh that differ
         f_ilu1) update="{\"${F}sub_pc_factor_levels\": 1}" ;;
         f_asm) update="{\"${F}pc_type\": \"asm\", \"${F}pc_asm_overlap\": 1, \"${F}sub_pc_type\": \"ilu\"}" ;;
         no_pred) echo PREDICT_DISPLACEMENTS=False ;;
+        capture) echo "SOLID_BLOCK_SAVE_DIR=$RUNS/${PREFIX}_${2}_capture/solid_block" ;;
         s_ovl4) update="{\"${S}pc_asm_overlap\": 4}" ;;
         s_ovl6) update="{\"${S}pc_asm_overlap\": 6}" ;;
         *) echo "Unknown variant $1" >&2; return 1 ;;
@@ -126,7 +129,7 @@ done
 for snapshot in $SNAPSHOTS; do
     [[ -d $RUNS/$START_RUN/snapshots/$snapshot ]] || { echo "$RUNS/$START_RUN/snapshots/$snapshot not found" >&2; missing=1; }
     for variant in $VARIANTS; do
-        variant_vars "$variant" > /dev/null || missing=1
+        variant_vars "$variant" "$snapshot" > /dev/null || missing=1
         [[ -e $RUNS/${PREFIX}_${snapshot}_$variant ]] && { echo "$RUNS/${PREFIX}_${snapshot}_$variant exists" >&2; missing=1; }
     done
 done
@@ -141,7 +144,7 @@ for snapshot in $SNAPSHOTS; do
     T=$(LC_ALL=C awk -v t0="$t0" -v n="$STEPS" -v dt="$DT" 'BEGIN { printf "%.10g", t0 + n * dt }')
     echo "=== $snapshot: $STEPS steps of $DT from $START_RUN/$snapshot to t = $T; $NTASKS ranks" >&2
     for variant in $VARIANTS; do
-        mapfile -t vars < <(variant_vars "$variant")
+        mapfile -t vars < <(variant_vars "$variant" "$snapshot")
         run=${PREFIX}_${snapshot}_$variant
         common=(REPO="$REPO" RUNS="$RUNS" MESH="$MESH" RUN_NAME="$run"
             INITIAL_STATE_RUN="$START_RUN" INITIAL_STATE_SNAPSHOT="$snapshot" T="$T" "${TWIN[@]}" "${vars[@]}"

@@ -43,6 +43,7 @@ from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_descr
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 
+import solid_coarse
 from aneurysm_qoi import (
     ANEURYSM_QOI_HEADER,
     ANEURYSM_QOI_LABELS,
@@ -122,6 +123,27 @@ ASM_ON_SOLID = {key: value for key, value in MUMPS_ON_SOLID.items() if not key.s
         "sub_pc_factor_mat_solver_type": "mumps",
     }.items()
 }
+#: ASM_ON_SOLID with a coarse space on the solid velocity block: multiplicative two-level Schwarz
+#: (solid_coarse.TwoLevelSchwarz) with the 12 affine modes on each of 16 parts of every rank's solid nodes, factored
+#: by MUMPS, around ASM_ON_SOLID's overlap-2 Schwarz (its options moved under ``local_``). On the frozen solid block
+#: of the twin at systole, FGMRES to 1e-8 took 21 iterations on 32 to 128 ranks against 55 to 71 with ASM alone
+#: (aneurism-fsi@eab23f8:jobs/experiments/vs_coarse_screen.py, aff16_asm2). solve() registers the solid node
+#: coordinates the coarse space needs.
+TWO_LEVEL_ON_SOLID = (
+    {key: value for key, value in ASM_ON_SOLID.items() if not key.startswith(SOLID_BLOCK_PREFIX)}
+    | {
+        f"{SOLID_BLOCK_PREFIX}ksp_type": "preonly",
+        f"{SOLID_BLOCK_PREFIX}pc_type": "python",
+        f"{SOLID_BLOCK_PREFIX}pc_python_type": "solid_coarse.TwoLevelSchwarz",
+        f"{SOLID_BLOCK_PREFIX}coarse_space": "aff",
+        f"{SOLID_BLOCK_PREFIX}coarse_space_parts": 16,
+    }
+    | {
+        f"{SOLID_BLOCK_PREFIX}local_{key.removeprefix(SOLID_BLOCK_PREFIX)}": value
+        for key, value in ASM_ON_SOLID.items()
+        if key.startswith(SOLID_BLOCK_PREFIX) and key != f"{SOLID_BLOCK_PREFIX}ksp_type"
+    }
+)
 
 
 @contextlib.contextmanager
@@ -1341,6 +1363,10 @@ def solve(
             for name in ("s", "r", "f")
         )
         if requires_v_sub_IS:
+            # For a two-level preconditioner on the solid block (TWO_LEVEL_ON_SOLID): its rows are the owned
+            # nodes of is_v_s in this order, 3 per node
+            solid_prefix = (problem.solver.getOptionsPrefix() or "") + SOLID_BLOCK_PREFIX
+            solid_coarse.COORDINATES[solid_prefix] = node_coordinates[solid_split == "s"]
             PETSc.Sys.Print(
                 f"Velocity split: {is_v_s.getSize()} solid dofs within {mumps_sphere_margin * 1e3:g} mm of the "
                 f"{elastic_name} (MUMPS), {is_v_r.getSize()} other solid dofs, {is_v_f.getSize()} fluid dofs"
@@ -1396,6 +1422,17 @@ def solve(
                     return f"block Jacobi with {options[prefix + 'sub_pc_type'].upper()} on each rank"
                 if pc_type == "lu":
                     return f"{options[prefix + 'pc_factor_mat_solver_type'].upper()} LU"
+                if options.get(prefix + "pc_python_type") == "solid_coarse.TwoLevelSchwarz":
+                    return (
+                        f"two-level Schwarz ({options.get(prefix + 'coarse_space', 'aff')} modes on "
+                        f"{options.get(prefix + 'coarse_space_parts', 16)} parts per rank, MUMPS coarse solve) "
+                        f"around {local_pc_description(prefix + 'local_')}"
+                    )
+                if pc_type == "asm":
+                    return f"ASM (overlap {options.get(prefix + 'pc_asm_overlap', 1)}) with " + (
+                        f"{options.get(prefix + 'sub_pc_factor_mat_solver_type', 'PETSc').upper()} "
+                        f"{options.get(prefix + 'sub_pc_type', 'ilu').upper()}"
+                    )
                 return pc_type
 
             if options[f_prefix + "pc_type"] == "gamg":

@@ -25,6 +25,10 @@
 #   s_ovl4      ASM on the solid with overlap 4 instead of 2 (and s_ovl6, overlap 6): one-level Schwarz without a
 #               coarse space degrades as the overlap thins against the subdomains, and the sac refinement makes two
 #               cell layers physically thinner there (about 0.5 mm in the twin against 1.3 mm on vasp08_800k_ends)
+#   s_aff16     a coarse space for the solid Schwarz (SOLVER=two_level_on_solid): multiplicative two-level Schwarz
+#               with the 12 affine modes on each of 16 parts of every rank's solid nodes, MUMPS on the coarse
+#               matrix; the best of the frozen-block screen (jobs/experiments/vs_coarse_screen.py, aff16_asm2)
+#   s_rbm16     the same with the 6 rigid-body modes per part
 #
 # The other classical term, the number of subdomains, by a rank sweep of base and s_mumps (the gap between them is
 # what the Schwarz solid block costs at that rank count), each with its own PREFIX, e.g.
@@ -115,6 +119,8 @@ variant_vars() {  # variant, snapshot -> the words for jobs/fsi/aneurismFSI.sh t
         capture) echo "SOLID_BLOCK_SAVE_DIR=$RUNS/${PREFIX}_${2}_capture/solid_block" ;;
         s_ovl4) update="{\"${S}pc_asm_overlap\": 4}" ;;
         s_ovl6) update="{\"${S}pc_asm_overlap\": 6}" ;;
+        s_aff16) solver=two_level_on_solid ;;
+        s_rbm16) solver=two_level_on_solid update="{\"${S}coarse_space\": \"rbm\"}" ;;
         *) echo "Unknown variant $1" >&2; return 1 ;;
     esac
     echo "SOLVER=$solver"

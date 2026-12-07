@@ -39,6 +39,9 @@ import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from solid_coarse import coarse_basis  # noqa: E402
+
 COMM = MPI.COMM_WORLD
 MUMPS = {"pc_type": "lu", "pc_factor_mat_solver_type": "mumps"}
 
@@ -208,66 +211,6 @@ def load_neumann(source, matrix):
     local.setDiagonal(local_vec, addv=PETSc.InsertMode.ADD_VALUES)
     rest.destroy()
     return matis(local), local_dofs, local
-
-
-def bisect(coordinates, parts):
-    """Labels 0 to parts - 1 of the nodes by recursive coordinate bisection along the longest extent."""
-    labels = np.zeros(len(coordinates), dtype=int)
-    groups = [np.arange(len(coordinates))]
-    while len(groups) < parts:
-        groups.sort(key=len)
-        group = groups.pop()
-        if len(group) < 2:
-            groups.append(group)
-            break
-        x = coordinates[group]
-        axis = np.argmax(x.max(axis=0) - x.min(axis=0))
-        order = group[np.argsort(x[:, axis], kind="stable")]
-        groups += [order[: len(order) // 2], order[len(order) // 2 :]]
-    for label, group in enumerate(groups):
-        labels[group] = label
-    return labels, len(groups)
-
-
-def coarse_basis(matrix, coordinates, parts, space):
-    """W: per part of this rank's nodes, the translations (space "trans"), also the rotations about the part's
-    centroid (space "rbm"), or all affine displacements (space "aff": the translations and u_i = x_j for each i, j,
-    which hold the rotations and the uniform strains), in coordinates about the part's centroid scaled by its size,
-    restricted to the part. A part with fewer than 30 nodes gets the translations only."""
-    labels, num_parts = bisect(coordinates, parts) if len(coordinates) else (np.zeros(0, dtype=int), 0)
-    modes_of_part = []
-    for part in range(num_parts):
-        nodes = np.flatnonzero(labels == part)
-        modes_of_part.append({"trans": 3, "rbm": 6, "aff": 12}[space] if len(nodes) >= 30 else 3)
-    local_columns = int(sum(modes_of_part))
-    W = PETSc.Mat().createAIJ(((3 * len(coordinates), None), (local_columns, None)), nnz=(12, 0), comm=COMM)
-    W.setUp()
-    row_start, _ = W.getOwnershipRange()
-    column_start, _ = W.getOwnershipRangeColumn()
-    column = column_start
-    for part in range(num_parts):
-        nodes = np.flatnonzero(labels == part)
-        rows = (row_start + 3 * nodes).astype(PETSc.IntType)
-        for c in range(3):
-            W.setValues(rows + c, [column + c], np.ones(len(nodes)), addv=PETSc.InsertMode.INSERT_VALUES)
-        x = coordinates[nodes] - coordinates[nodes].mean(axis=0)
-        x /= max(np.abs(x).max(), 1e-300)
-        if modes_of_part[part] == 12:
-            for i in range(3):
-                for j in range(3):
-                    W.setValues(rows + i, [column + 3 + 3 * i + j], x[:, j], addv=PETSc.InsertMode.INSERT_VALUES)
-        elif modes_of_part[part] == 6:
-            # rotation about axis a: e_a x x; entries per component
-            for a, (i, j) in enumerate(((1, 2), (2, 0), (0, 1))):
-                col = column + 3 + a
-                # (e_a x x)_i = -x_j, (e_a x x)_j = x_i for the cyclic (a, i, j)
-                for row, value in zip(rows + i, -x[:, j], strict=True):
-                    W.setValue(row, col, value)
-                for row, value in zip(rows + j, x[:, i], strict=True):
-                    W.setValue(row, col, value)
-        column += modes_of_part[part]
-    W.assemble()
-    return W
 
 
 class TwoLevel:

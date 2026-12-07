@@ -74,6 +74,27 @@ for nev in (6, 12, 24, 48):
     PCS[f"geneo_harm{nev}"] = HPDDM | {"pc_hpddm_harmonic_overlap": 2, "pc_hpddm_levels_1_eps_nev": nev}
     PCS[f"geneo_svd{nev}"] = HPDDM | {"pc_hpddm_harmonic_overlap": 2, "pc_hpddm_levels_1_svd_nsv": nev}
     PCS[f"geneo_dir{nev}"] = HPDDM | {"pc_hpddm_levels_1_st_pc_type": "mat", "pc_hpddm_levels_1_eps_nev": nev}
+# The settings of DOLFINx's demo_dd-solvers (main, 0.12): harmonic overlap 1 with direct solves in the eigensolver,
+# an overlap-2 ASM smoother and the balanced (symmetric) coarse correction; the block is symmetric to 1e-9
+HPDDM_DEMO = {
+    "pc_type": "hpddm",
+    "pc_hpddm_harmonic_overlap": 1,
+    "pc_hpddm_levels_1_st_pc_type": "lu",
+    "pc_hpddm_levels_1_st_pc_factor_mat_solver_type": "mumps",
+    "pc_hpddm_define_subdomains": False,
+    "pc_hpddm_levels_1_pc_type": "asm",
+    "pc_hpddm_levels_1_pc_asm_overlap": 2,
+    "pc_hpddm_levels_1_pc_asm_type": "basic",
+    "pc_hpddm_levels_1_sub_pc_type": "lu",
+    "pc_hpddm_levels_1_sub_pc_factor_mat_solver_type": "mumps",
+    "pc_hpddm_coarse_pc_type": "lu",
+    "pc_hpddm_coarse_pc_factor_mat_solver_type": "mumps",
+    "pc_hpddm_coarse_correction": "balanced",
+}
+for nev in (6, 12, 24, 48):
+    PCS[f"geneo_demo{nev}"] = HPDDM_DEMO | {"pc_hpddm_levels_1_eps_nev": nev}
+for threshold in (10, 100):
+    PCS[f"geneo_demo_t{threshold}"] = HPDDM_DEMO | {"pc_hpddm_levels_1_eps_threshold_relative": threshold}
 DEFAULT_PCS = ["mumps", "asm2", "asm4", "asm6", "rbm1_asm2", "rbm16_asm2", "rbm64_asm2"]
 DEFAULT_PCS += ["aff4_asm2", "aff16_asm2", "aff64_asm2", "gamg_asm2"]
 

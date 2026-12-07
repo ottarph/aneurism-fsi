@@ -15,4 +15,4 @@ set -euo pipefail
 export OMP_NUM_THREADS=1
 REPO=${REPO:-$HOME/code/aneurism-fsi}
 echo "aneurism-fsi $(git -C "$REPO" rev-parse --short HEAD), job $SLURM_JOB_ID on $SLURMD_NODENAME, $SLURM_NTASKS ranks"
-srun --cpu-bind=cores python -u "$REPO/jobs/experiments/vs_coarse_screen.py" "$@"
+srun --mpi=pmix --cpu-bind=cores python -u "$REPO/jobs/experiments/vs_coarse_screen.py" "$@"

@@ -23,6 +23,11 @@ Preconditioners (``PCS``):
   affP_asm2      the same with the 12 affine displacements (translations, rotations and uniform strains)
   gamg_asm2      smoothed-aggregation GAMG with the rigid-body modes as near-nullspace and one Richardson step of
                  asm2 as smoother on every level
+  geneo_harmK    PCHPDDM, a spectral (GenEO-type) coarse space of K eigenvectors per subdomain from the assembled
+                 block: harmonic extensions of the overlap-2 subdomains (-pc_hpddm_harmonic_overlap 2); geneo_svdK
+                 by singular values instead, for nonsymmetric blocks; geneo_dirK from the overlapping Dirichlet
+                 matrices (-pc_hpddm_levels_1_st_pc_type mat), the weakest form. K = 6, 12, 24 or 48. MUMPS on the
+                 subdomains and the coarse level. Needs PETSc with HPDDM and SLEPc's libhpddm_petsc plugin
 """
 
 import argparse
@@ -52,6 +57,23 @@ PCS = {"mumps": MUMPS, "asm2": schwarz(2), "asm4": schwarz(4), "asm6": schwarz(6
 for parts in (1, 4, 16, 64):
     for space in ("rbm", "trans", "aff"):
         PCS[f"{space}{parts}_asm2"] = {"two_level": space, "parts": parts}
+# GenEO-type spectral coarse spaces by PCHPDDM, from the assembled block alone (the capture has no unassembled
+# Neumann matrices). Needs a PETSc with HPDDM and SLEPc's libhpddm_petsc plugin, and a petsc4py built against that
+# PETSc (the workstation's conda env fenicsx-hpddm; eX3's PETSc 3.24.1 has no SLEPc).
+HPDDM = {
+    "pc_type": "hpddm",
+    "pc_hpddm_define_subdomains": True,
+    "pc_hpddm_levels_1_sub_pc_type": "lu",
+    "pc_hpddm_levels_1_sub_pc_factor_mat_solver_type": "mumps",
+    "pc_hpddm_coarse_pc_type": "lu",
+    "pc_hpddm_coarse_pc_factor_mat_solver_type": "mumps",
+}
+for nev in (6, 12, 24, 48):
+    # harmonic: local eigenproblem of the harmonic extensions of an overlap-2 subdomain (Al Daas, Jolivet and Rees
+    # 2023); svd: the same by singular values, for nonsymmetric blocks; dir: the overlapping Dirichlet matrix
+    PCS[f"geneo_harm{nev}"] = HPDDM | {"pc_hpddm_harmonic_overlap": 2, "pc_hpddm_levels_1_eps_nev": nev}
+    PCS[f"geneo_svd{nev}"] = HPDDM | {"pc_hpddm_harmonic_overlap": 2, "pc_hpddm_levels_1_svd_nsv": nev}
+    PCS[f"geneo_dir{nev}"] = HPDDM | {"pc_hpddm_levels_1_st_pc_type": "mat", "pc_hpddm_levels_1_eps_nev": nev}
 DEFAULT_PCS = ["mumps", "asm2", "asm4", "asm6", "rbm1_asm2", "rbm16_asm2", "rbm64_asm2"]
 DEFAULT_PCS += ["aff4_asm2", "aff16_asm2", "aff64_asm2", "gamg_asm2"]
 
@@ -242,6 +264,10 @@ def run(name, matrix, rhs, coordinates):
     elif name == "gamg_asm2":
         pc = ksp.getPC()
         coarse = [pc.getMGLevels()]
+    elif name.startswith("geneo_"):
+        # grid complexity = (fine + coarse rows) / fine rows
+        grid, _ = ksp.getPC().getHPDDMComplexities()
+        coarse = round((grid - 1) * matrix.getSize()[0])
     result = {
         "pc": name,
         "ranks": COMM.size,

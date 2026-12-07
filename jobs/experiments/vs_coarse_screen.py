@@ -95,6 +95,35 @@ for nev in (6, 12, 24, 48):
     PCS[f"geneo_demo{nev}"] = HPDDM_DEMO | {"pc_hpddm_levels_1_eps_nev": nev}
 for threshold in (10, 100):
     PCS[f"geneo_demo_t{threshold}"] = HPDDM_DEMO | {"pc_hpddm_levels_1_eps_threshold_relative": threshold}
+
+
+def mumps_for(prefix):
+    return {f"{prefix}_pc_type": "lu", f"{prefix}_pc_factor_mat_solver_type": "mumps"}
+
+
+# From the unassembled (Neumann) matrices of the capture (neumann-<rank>.npz, aneurismFSI.save_solid_block_neumann):
+# BDDC on the MATIS, with the rigid-body modes as near-nullspace and MUMPS for its local and coarse solves, and
+# GenEO by PCHPDDM with each rank's Neumann matrix as the auxiliary matrix of its subdomain (the rank's cells,
+# whose dofs it holds; minimal overlap). The Krylov operator stays the assembled block.
+BDDC = (
+    {"matis": True, "pc_type": "bddc", "pc_bddc_use_change_of_basis": True}
+    | mumps_for("pc_bddc_dirichlet")
+    | mumps_for("pc_bddc_neumann")
+    | mumps_for("pc_bddc_coarse")
+)
+PCS["bddc"] = BDDC
+PCS["bddc_nocob"] = BDDC | {"pc_bddc_use_change_of_basis": False}
+PCS["bddc_faces"] = BDDC | {"pc_bddc_use_faces": True}
+PCS["bddc_deluxe"] = BDDC | {"pc_bddc_use_deluxe_scaling": True}
+for threshold in (2, 5, 20):
+    PCS[f"bddc_adapt{threshold}"] = BDDC | {"pc_bddc_use_deluxe_scaling": True, "pc_bddc_adaptive_threshold": threshold}
+for nev in (6, 12, 24, 48):
+    PCS[f"geneo_neu{nev}"] = (
+        {"neumann": True, "pc_type": "hpddm", "pc_hpddm_has_neumann": True, "pc_hpddm_levels_1_eps_nev": nev}
+        | mumps_for("pc_hpddm_levels_1_sub")
+        | mumps_for("pc_hpddm_levels_1_st")
+        | mumps_for("pc_hpddm_coarse")
+    )
 DEFAULT_PCS = ["mumps", "asm2", "asm4", "asm6", "rbm1_asm2", "rbm16_asm2", "rbm64_asm2"]
 DEFAULT_PCS += ["aff4_asm2", "aff16_asm2", "aff64_asm2", "gamg_asm2"]
 
@@ -117,6 +146,68 @@ def load_block(source):
     if 3 * len(coordinates) != rows[COMM.rank]:
         raise RuntimeError("The coordinates do not match the block's rows")
     return matrix, rhs, coordinates
+
+
+def load_neumann(source, matrix):
+    """The preconditioning matrix of the domain decomposition methods as MATIS, its local dofs in the block's
+    numbering (an IS) and its local matrices, or None if the capture has no Neumann matrices.
+
+    The capture splits the block into each rank's Neumann matrix from its solid cells (neumann-<rank>.npz) and an
+    assembled rest (rest.petsc): the fluid's contributions to the interface rows and the follower pressure load on
+    the interface, whose pieces are not positive semidefinite on their own (aneurismFSI.save_solid_block_neumann).
+    The local matrices here are the Neumann matrices plus the rest's diagonal, shared equally among the subdomains
+    that hold each dof; the rest's off-diagonal entries are left out of the preconditioner (the Krylov operator
+    stays the block). Checks that the Neumann matrices and the rest sum to the block."""
+    path = source / f"neumann-{COMM.rank}.npz"
+    if not COMM.allreduce(path.exists(), op=MPI.LAND):
+        return None
+    with np.load(path) as saved:
+        rows = saved["rows"].astype(PETSc.IntType)
+        local = PETSc.Mat().createAIJ(
+            (len(rows), len(rows)),
+            csr=(saved["indptr"].astype(PETSc.IntType), saved["indices"].astype(PETSc.IntType), saved["data"]),
+            comm=PETSc.COMM_SELF,
+        )
+    lgmap = PETSc.LGMap().create(rows, comm=COMM)
+    local_dofs = PETSc.IS().createGeneral(rows, comm=PETSc.COMM_SELF)
+
+    def matis(local_matrix):
+        unassembled = PETSc.Mat().createIS(matrix.getSizes(), lgmapr=lgmap, lgmapc=lgmap, comm=COMM)
+        unassembled.setISLocalMat(local_matrix)
+        unassembled.assemble()
+        return unassembled
+
+    rest = PETSc.Mat().create(COMM)
+    rest.setSizes(matrix.getSizes())
+    rest.setType("aij")
+    viewer = PETSc.Viewer().createBinary(str(source / "rest.petsc"), "r", comm=COMM)
+    rest.load(viewer)
+    viewer.destroy()
+    difference = matis(local).convert("aij", PETSc.Mat())
+    difference.axpy(1.0, rest, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+    difference.axpy(-1.0, matrix, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+    rest_diagonal = rest.getDiagonal()
+    off_diagonal = max(rest.norm() ** 2 - rest_diagonal.norm() ** 2, 0.0) ** 0.5
+    PETSc.Sys.Print(
+        f"Neumann matrices: {COMM.allreduce(len(rows))} local rows in all for {matrix.getSize()[0]} block rows; "
+        f"|sum + rest - block|_F / |block|_F = {difference.norm() / matrix.norm():.2e}; "
+        f"|rest|_F = {rest.norm() / matrix.norm():.2e} and its off-diagonal part "
+        f"{off_diagonal / matrix.norm():.2e} of |block|_F"
+    )
+    difference.destroy()
+    # The rest diagonal over the subdomains holding each dof: scatter to the local dofs, divided by multiplicity
+    local_vec = PETSc.Vec().createSeq(len(rows), comm=PETSc.COMM_SELF)
+    scatter = PETSc.Scatter().create(rest_diagonal, local_dofs, local_vec, None)
+    multiplicity = rest_diagonal.duplicate()
+    multiplicity.set(0.0)
+    local_vec.set(1.0)
+    scatter.scatter(local_vec, multiplicity, addv=PETSc.InsertMode.ADD_VALUES, mode=PETSc.ScatterMode.REVERSE)
+    rest_diagonal.pointwiseDivide(rest_diagonal, multiplicity)
+    scatter.scatter(rest_diagonal, local_vec, addv=PETSc.InsertMode.INSERT_VALUES, mode=PETSc.ScatterMode.FORWARD)
+    local.setOption(PETSc.Mat.Option.NEW_NONZERO_ALLOCATION_ERR, False)
+    local.setDiagonal(local_vec, addv=PETSc.InsertMode.ADD_VALUES)
+    rest.destroy()
+    return matis(local), local_dofs, local
 
 
 def bisect(coordinates, parts):
@@ -236,11 +327,27 @@ def timed(function):
     return COMM.allreduce(MPI.Wtime() - start, op=MPI.MAX)
 
 
-def run(name, matrix, rhs, coordinates):
-    spec = PCS[name]
+def run(name, matrix, rhs, coordinates, neumann=None):
+    spec = dict(PCS[name])
+    uses_matis, uses_neumann = spec.pop("matis", False), spec.pop("neumann", False)
+    if (uses_matis or uses_neumann) and neumann is None:
+        raise SystemExit(f"{name} needs the capture's Neumann matrices (neumann-<rank>.npz)")
     ksp = PETSc.KSP().create(COMM)
     ksp.setOptionsPrefix(f"{name}_")
-    ksp.setOperators(matrix)
+    ksp.setOperators(matrix, neumann[0] if uses_matis else matrix)
+    if uses_matis:
+        coordinate_vec = PETSc.Vec().createWithArray(coordinates.ravel(), bsize=3, comm=COMM)
+        neumann[0].setNearNullSpace(PETSc.NullSpace().createRigidBody(coordinate_vec))
+        # The Dirichlet rows: zero but for the diagonal (a share of the 1 that assemble_jacobian puts there),
+        # so each is a component of its own, which BDDC would otherwise take for interface dofs
+        indptr, indices, _ = neumann[2].getValuesCSR()
+        single = np.flatnonzero(np.diff(indptr) == 1)
+        dirichlet = single[indices[indptr[single]] == single].astype(PETSc.IntType)
+        ksp.getPC().setType("bddc")
+        ksp.getPC().setBDDCDirichletBoundariesLocal(PETSc.IS().createGeneral(dirichlet, comm=PETSc.COMM_SELF))
+    if uses_neumann:
+        ksp.getPC().setType("hpddm")
+        ksp.getPC().setHPDDMAuxiliaryMat(neumann[1], neumann[2])
     context = None
     options = PETSc.Options(f"{name}_")
     if "two_level" in spec:
@@ -317,10 +424,11 @@ def main():
     args = parser.parse_args()
     matrix, rhs, coordinates = load_block(args.source)
     PETSc.Sys.Print(f"Solid block {matrix.getSize()[0]} rows on {COMM.size} ranks from {args.source}")
+    neumann = load_neumann(args.source, matrix)
     results = []
     for name in args.pc:
         try:
-            result = run(name, matrix, rhs, coordinates)
+            result = run(name, matrix, rhs, coordinates, neumann)
         except PETSc.Error as error:
             result = {"pc": name, "ranks": COMM.size, "error": str(error).splitlines()[0]}
         results.append(result)

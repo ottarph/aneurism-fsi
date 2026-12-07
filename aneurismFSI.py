@@ -179,6 +179,105 @@ def save_solid_block(
     PETSc.Sys.Print(f"Solid velocity block saved to {directory}")
 
 
+def save_solid_block_neumann(
+    directory: Path,
+    form: ufl.Form,
+    bcs: list,
+    V: dolfinx.fem.FunctionSpace,
+    is_v_s: PETSc.IS,
+    entity_maps: list,
+    solid_facet_tags: tuple[int, ...],
+) -> None:
+    """Save each rank's unassembled (Neumann) matrix of the solid velocity block, for domain decomposition
+    methods that need them (BDDC, GenEO), and the rest of the block.
+
+    ``form`` is the UFL (v, v) form of the Jacobian, which without interface ALE terms gives the whole velocity
+    block. Its solid cell integrals and its exterior facet integrals with a subdomain id in ``solid_facet_tags``
+    (the free outer wall) are assembled as PETSc's MATIS, with ``bcs`` and 1 on the diagonal of their rows, as
+    dolfinx's assemble_jacobian does: each rank's matrix covers its own solid cells only. The rest is assembled as
+    usual, with 0 on the diagonal of the rows of ``bcs``:
+    - the fluid's integrals (the fluid cells and the outlets), which add to the rows of the interface nodes, solid
+      dofs, and on a rank without the solid cells there make small pieces that are unsymmetric and indefinite;
+    - the interface integrals on the solid side, the follower pressure load. Its stiffness is symmetric only
+      summed over the whole interface: on one rank's part it has a skew part along the cut, which made the
+      Neumann matrices of 13 of 16 ranks indefinite (2 to 18 negative pivots in MUMPS's LDL^T) on the 800k twin's
+      systole block, against none without it, while the block itself has none.
+    Both are restricted to the rows and columns ``is_v_s``. Writes ``neumann-<rank>.npz`` (the CSR arrays of the
+    local matrix, entries below 1e-14 of the largest dropped, and the index of each local row in the numbering of
+    ``matrix.petsc``, save_solid_block, without the rows that none of the rank's solid cells touch) and
+    ``rest.petsc``, so that their sum is the block."""
+    import scipy.sparse  # only for this diagnostic
+
+    comm = V.mesh.comm
+    if comm.rank == 0:
+        directory.mkdir(parents=True, exist_ok=True)
+    comm.Barrier()
+    index_map, bs = V.dofmap.index_map, V.dofmap.index_map_bs
+    # The solid block's numbering: the owned rows of is_v_s, rank after rank, as createSubMatrix numbers them
+    owned_solid = is_v_s.getIndices() - bs * index_map.local_range[0]
+    block_start = comm.exscan(len(owned_solid)) or 0
+    block_index = dolfinx.fem.Function(V)
+    block_index.x.array[:] = -1.0
+    block_index.x.array[owned_solid] = block_start + np.arange(len(owned_solid))
+    block_index.x.scatter_forward()
+
+    def on_solid(integral):
+        if integral.integral_type() == "cell":
+            return integral.subdomain_id() in (CellTag.SOLID, (CellTag.SOLID,))
+        ids = integral.subdomain_id()
+        ids = ids if isinstance(ids, tuple) else (ids,)
+        if integral.integral_type() == "exterior_facet" and all(i in solid_facet_tags for i in ids):
+            return True
+        return False
+
+    solid_integrals = [integral for integral in form.integrals() if on_solid(integral)]
+    rest_integrals = [integral for integral in form.integrals() if not on_solid(integral)]
+    PETSc.Sys.Print(
+        "Neumann split of the (v, v) form: unassembled "
+        + ", ".join(f"{i.integral_type()} {i.subdomain_id()}" for i in solid_integrals)
+        + "; assembled "
+        + ", ".join(f"{i.integral_type()} {i.subdomain_id()}" for i in rest_integrals)
+    )
+    v_bcs = [bc for bc in bcs if V._cpp_object.contains(bc.function_space)]
+
+    solid_form = dolfinx.fem.form(ufl.Form(solid_integrals), entity_maps=entity_maps)
+    matrix = dolfinx.fem.petsc.assemble_matrix(solid_form, bcs=v_bcs, diag=1.0, kind="is")
+    matrix.assemble()
+    local = matrix.getISLocalMat()
+    indptr, indices, values = local.getValuesCSR()
+    local_matrix = scipy.sparse.csr_matrix((values, indices, indptr), shape=local.getSize())
+    # Global velocity dof of each local row, and its position among the rank's owned and ghost dofs of V
+    global_dofs = matrix.getLGMap()[0].getIndices()
+    local_nodes = index_map.global_to_local(global_dofs // bs)
+    rows_block = np.rint(block_index.x.array[bs * local_nodes + global_dofs % bs]).astype(np.int64)
+    solid = np.flatnonzero(rows_block >= 0)
+    block = local_matrix[solid][:, solid].tocsr()
+    largest = comm.allreduce(float(np.abs(block.data).max()) if block.nnz else 0.0, op=MPI.MAX)
+    block.data[np.abs(block.data) < 1e-14 * largest] = 0.0
+    block.eliminate_zeros()
+    touched = (block.getnnz(axis=1) > 0) | (block.getnnz(axis=0) > 0)
+    block = block[touched][:, touched].tocsr()
+    np.savez(
+        directory / f"neumann-{comm.rank}.npz",
+        indptr=block.indptr,
+        indices=block.indices,
+        data=block.data,
+        rows=rows_block[solid][touched],
+    )
+    matrix.destroy()
+
+    rest_form = dolfinx.fem.form(ufl.Form(rest_integrals), entity_maps=entity_maps)
+    rest_matrix = dolfinx.fem.petsc.assemble_matrix(rest_form, bcs=v_bcs, diag=0.0)
+    rest_matrix.assemble()
+    rest_block = rest_matrix.createSubMatrix(is_v_s, is_v_s)
+    viewer = PETSc.Viewer().createBinary(str(directory / "rest.petsc"), "w", comm=comm)
+    rest_block.view(viewer)
+    viewer.destroy()
+    rest_block.destroy()
+    rest_matrix.destroy()
+    PETSc.Sys.Print(f"Unassembled (MATIS) solid velocity block and the assembled rest saved to {directory}")
+
+
 def abort_on_uncaught_exception() -> None:
     """Make an exception that nothing catches on one rank print its traceback and abort every rank at once.
 
@@ -506,8 +605,10 @@ def solve(
     With the velocity sub-split (``requires_v_sub_IS``), ``solid_block_save_dir`` saves the solid velocity
     block of the first assembled Jacobian, the matching rows of the residual at that iterate and the
     reference coordinates of the owned solid nodes, for testing preconditioners of that block on its own
-    (``jobs/experiments/vs_coarse_screen.py``). The block keeps the run's row distribution, so it must be
-    loaded on the same number of ranks. The run continues as usual.
+    (``jobs/experiments/vs_coarse_screen.py``). It also saves each rank's unassembled (Neumann) matrix of the
+    block, from a MATIS assembly of the (v, v) form, for BDDC and GenEO (not with ``interface_ale``). The block
+    keeps the run's row distribution, so it must be loaded on the same number of ranks. The run continues as
+    usual.
 
     Each QoI row ends with the smallest and largest J = det(F) in the solid and on the fluid mesh
     (``xfsi_solver.tools.qoi.DET_F_COLUMNS``), sampled at the points of a lattice of degree
@@ -575,6 +676,9 @@ def solve(
         requires_v_sub_IS = any(key.startswith("fieldsplit_v_0_fieldsplit_") for key in solver_options)
     if solid_block_save_dir is not None and not (requires_v_sub_IS and solver_options.get("pc_type") == "fieldsplit"):
         raise ValueError("solid_block_save_dir needs the velocity sub-split (requires_v_sub_IS) of a fieldsplit")
+    if solid_block_save_dir is not None and interface_ale:
+        # The unassembled copy (save_solid_block_neumann) is assembled from the (v, v) form alone
+        raise ValueError("solid_block_save_dir does not hold the interface ALE terms; set interface_ale=False")
     # The option set as given, which the summary at the end names
     given_solver_options = solver_options
     if scale_atol_by_dt:
@@ -1413,6 +1517,15 @@ def solve(
                     snes.getFunction()[0],
                     is_v_s,
                     node_coordinates[solid_split == "s"],
+                )
+                save_solid_block_neumann(
+                    Path(solid_block_save_dir),
+                    jacobian[0][0],
+                    bcs,
+                    V,
+                    is_v_s,
+                    entity_maps,
+                    (new_tag_outer,),
                 )
             # The sub-KSPs of the outer split exist only after its PCSetUp, which needs the assembled J.
             # PCSetUp, not KSPSetUp, which here leaves FGMRES with nest work vectors that are not set up.

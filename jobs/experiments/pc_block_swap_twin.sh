@@ -29,6 +29,8 @@
 #               with the 12 affine modes on each of 16 parts of every rank's solid nodes, MUMPS on the coarse
 #               matrix; the best of the frozen-block screen (jobs/experiments/vs_coarse_screen.py, aff16_asm2)
 #   s_rbm16     the same with the 6 rigid-body modes per part
+#   s_aff16_tel s_aff16 with the coarse MUMPS solve telescoped onto an eighth of the ranks (contiguous, so on the
+#               first node of a multi-node job): MUMPS triangular solves did not scale across nodes at 800k
 #
 # The other classical term, the number of subdomains, by a rank sweep of base and s_mumps (the gap between them is
 # what the Schwarz solid block costs at that rank count), each with its own PREFIX, e.g.
@@ -46,8 +48,8 @@
 #   LOCAL=1 NTASKS=28 STEPS=1 bash jobs/experiments/pc_block_swap_twin.sh   # run here with mpirun, one by one
 #
 # Variables: SNAPSHOTS (default t1.1412, systole at the peak plateau, and t0.8560, late diastole), VARIANTS (default
-# the first nine above), STEPS, PREFIX (default pcswap_twin), PARTITION, NTASKS, NTASKS_PER_SOCKET (default defq, 64,
-# 32), TIME_LIMIT, START_RUN (default aneurism_800k_twin_qg), MESH, MESH_MOTION (the MESH_MOTION_OPTIONS of all but
+# the first nine above), STEPS, PREFIX (default pcswap_twin), PARTITION, NODES, NTASKS, NTASKS_PER_SOCKET (default defq,
+# 1, 64, 32), TIME_LIMIT, START_RUN (default aneurism_800k_twin_qg), MESH, MESH_MOTION (the MESH_MOTION_OPTIONS of all but
 # mm_mumps; default the twin's CG + GAMG, None with LOCAL=1), RUNS, REPO, SUBMIT, LOCAL, PYTHON (LOCAL only),
 # EXCLUSIVE (default 1; 0 lets jobs share a node, one core per rank by jobs/fsi/aneurismFSI.sh's --hint=nomultithread:
 # the iteration counts stay comparable, the step times do not).
@@ -64,6 +66,7 @@ PREFIX=${PREFIX:-pcswap_twin}
 STEPS=${STEPS:-30}
 VARIANTS=${VARIANTS:-base f_lu s_mumps v_lu p_lu v_p_lu ks1e5 mm_mumps block_conv}
 PARTITION=${PARTITION:-defq}
+NODES=${NODES:-1}
 NTASKS=${NTASKS:-64}
 NTASKS_PER_SOCKET=${NTASKS_PER_SOCKET:-32}
 TIME_LIMIT=${TIME_LIMIT:-0-02:00:00}
@@ -121,6 +124,11 @@ variant_vars() {  # variant, snapshot -> the words for jobs/fsi/aneurismFSI.sh t
         s_ovl6) update="{\"${S}pc_asm_overlap\": 6}" ;;
         s_aff16) solver=two_level_on_solid ;;
         s_rbm16) solver=two_level_on_solid update="{\"${S}coarse_space\": \"rbm\"}" ;;
+        s_aff16_tel)
+            solver=two_level_on_solid
+            update="{\"${S}coarse_pc_type\": \"telescope\", \"${S}coarse_pc_telescope_reduction_factor\": 8, "
+            update+="\"${S}coarse_telescope_ksp_type\": \"preonly\", $(lu "${S}coarse_telescope_")}"
+            ;;
         *) echo "Unknown variant $1" >&2; return 1 ;;
     esac
     echo "SOLVER=$solver"
@@ -143,7 +151,7 @@ if [[ $SUBMIT == 1 || $LOCAL == 1 ]] && ((missing)); then
     exit 1
 fi
 
-NODE=(-p "$PARTITION" -N 1 --ntasks="$NTASKS" --ntasks-per-socket="$NTASKS_PER_SOCKET" -t "$TIME_LIMIT")
+NODE=(-p "$PARTITION" -N "$NODES" --ntasks="$NTASKS" --ntasks-per-socket="$NTASKS_PER_SOCKET" -t "$TIME_LIMIT")
 [[ $EXCLUSIVE == 1 ]] && NODE+=(--exclusive)
 for snapshot in $SNAPSHOTS; do
     t0=${snapshot#t}

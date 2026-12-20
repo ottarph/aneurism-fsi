@@ -1,0 +1,13 @@
+--- a/src/vasp/postprocessing/vtkhdf.py
++++ b/src/vasp/postprocessing/vtkhdf.py
+@@ -97,7 +97,9 @@
+             values = dataset[offset + unique][inverse]
+         else:
+             values = dataset[offset + lo:offset + hi][rows - lo]
+-    return values.reshape(len(values), -1)
++    # Local patch on e5e8be8: reshape(0, -1) fails on an empty read (a rank that owns none of the rows), so give the
++    # width explicitly.
++    return values.reshape(len(values), int(np.prod(dataset.shape[1:], dtype=int)))
+ 
+ 
+ @dataclass(frozen=True)

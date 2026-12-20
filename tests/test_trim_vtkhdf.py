@@ -98,3 +98,28 @@ def test_chunks_straddle_steps(tmp_path, rows):
         assert (u.chunks, u.compression) == (s["VTKHDF/mesh/PointData/u"].chunks, "gzip")
         # Only the chunks that hold the window are copied
         assert u.shape[0] <= 4 * 10 + 2 * rows
+
+
+def group_orders(f):
+    """{group path: whether it tracks link creation order} of every group of an open file, the root included."""
+    orders = {"/": trim_vtkhdf.tracks_order(f)}
+    f.visititems(
+        lambda name, item: (
+            orders.update({name: trim_vtkhdf.tracks_order(item)}) if isinstance(item, h5py.Group) else None
+        )
+    )
+    return orders
+
+
+def test_creation_order_kept(output, tmp_path):
+    """ParaView's VTKHDF reader reads no point data from groups that don't track creation order, as the writer's
+    groups do."""
+    dst = tmp_path / "trimmed.vtkhdf"
+    trim_vtkhdf.trim(output, dst, 0.25, 0.45)
+    with h5py.File(output, "r") as s, h5py.File(dst, "r") as d:
+        source, target = group_orders(s), group_orders(d)
+    assert any(source.values())
+    common = source.keys() & target.keys()
+    assert {k: source[k] for k in common} == {k: target[k] for k in common}
+    # The source's VTKHDF/mesh/Steps is a link to VTKHDF/Steps; the copy's is a group of its own, ordered too
+    assert all(target[k] for k in target.keys() - source.keys())

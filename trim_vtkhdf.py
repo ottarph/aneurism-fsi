@@ -58,6 +58,17 @@ def copy_chunks(source, parent, name, row0, row1):
     return first
 
 
+def tracks_order(group):
+    """Whether ``group`` (or a file) tracks the creation order of its links, as io4dolfinx's groups do."""
+    return bool(group.id.get_create_plist().get_link_creation_order())
+
+
+def new_group(parent, name, source):
+    """A group ``name`` of ``parent`` that tracks creation order if ``source`` does. ParaView's VTKHDF reader
+    iterates the groups by creation order and reads no point data from a group without that index."""
+    return parent.create_group(name, track_order=tracks_order(source))
+
+
 def _copy_steps(source, target, k0, k1, shifts):
     """Copy a Steps group with the steps k0..k1, shifting the point data offsets by ``shifts``."""
     for key, value in source.attrs.items():
@@ -65,7 +76,7 @@ def _copy_steps(source, target, k0, k1, shifts):
     target.attrs["NSteps"] = k1 - k0 + 1
     for key, item in source.items():
         if isinstance(item, h5py.Group):
-            group = target.create_group(key)
+            group = new_group(target, key, item)
             for name, offsets in item.items():
                 values = offsets[k0 : k1 + 1]
                 if key == "PointDataOffsets":
@@ -77,23 +88,23 @@ def _copy_steps(source, target, k0, k1, shifts):
 
 def trim(src, dst, t_min=-np.inf, t_max=np.inf):
     """Write the steps of ``src`` in [t_min, t_max] to ``dst``. Returns their times."""
-    with h5py.File(src, "r") as s, h5py.File(dst, "w") as d:
+    with h5py.File(src, "r") as s, h5py.File(dst, "w", track_order=tracks_order(s)) as d:
         steps = s[f"{MESH}/Steps"]
         times = steps["Values"][:]
         k0, k1 = window(times, t_min, t_max)
         for key, value in s.attrs.items():
             d.attrs[key] = value
-        root = d.create_group("VTKHDF")
+        root = new_group(d, "VTKHDF", s["VTKHDF"])
         for key, value in s["VTKHDF"].attrs.items():
             root.attrs[key] = value
-        mesh = root.create_group("mesh")
+        mesh = new_group(root, "mesh", s[MESH])
         source_mesh = s[MESH]
         for key, value in source_mesh.attrs.items():
             mesh.attrs[key] = value
         shifts = {}
         for key, item in source_mesh.items():
             if key == "PointData":
-                group = mesh.create_group(key)
+                group = new_group(mesh, key, item)
                 num_points = source_mesh["NumberOfPoints"]
                 for name, data in item.items():
                     offsets = steps["PointDataOffsets"][name]
@@ -103,9 +114,9 @@ def trim(src, dst, t_min=-np.inf, t_max=np.inf):
                 mesh.create_dataset(key, data=item[k0 : k1 + 1], maxshape=(None,), chunks=item.chunks)
             elif key != "Steps":
                 mesh.copy(item, key)
-        _copy_steps(steps, mesh.create_group("Steps"), k0, k1, shifts)
+        _copy_steps(steps, new_group(mesh, "Steps", steps), k0, k1, shifts)
         if "Steps" in s["VTKHDF"]:
-            _copy_steps(s["VTKHDF/Steps"], root.create_group("Steps"), k0, k1, shifts)
+            _copy_steps(s["VTKHDF/Steps"], new_group(root, "Steps", s["VTKHDF/Steps"]), k0, k1, shifts)
         for key, item in s["VTKHDF"].items():
             if key not in ("mesh", "Steps"):
                 root.copy(item, key)

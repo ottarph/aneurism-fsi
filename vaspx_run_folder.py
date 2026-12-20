@@ -25,6 +25,11 @@ folder does not. Usage, with h5py, numpy and scipy (VaSP's legacy ``vasp`` envir
     python vaspx_run_folder.py <run_dir> <out>
     python vaspx_run_folder.py <run_dir> <out> --tagged-mesh new_meshes/<mesh>.xdmf
     mpirun -n 16 vaspx-compute-hemo --folder <out> --input $(cat <out>/inputs.txt) -st 0.951 -et 1.902
+    vaspx-create-spectrograms-chromagrams --folder <out> --input $(cat <out>/inputs.txt) -q v --fsi-region x y z r
+
+Always pass ``--input``: without it the tools read ``<out>/fsi.vtkhdf`` alone, which is only the first output file
+of a restarted run. The tools don't take the sampling sphere from ``parameters.json``: give its ``fsi_region``
+(x y z r) as ``--fsi-region``.
 
 ``<run_dir>`` is a run directory of jobs/fsi/aneurismFSI.sh (``pv/``, ``run_info.txt``, ``vasp_logs/``). The fluid
 and wall parameters come from the parameter dict at the top of the run's VaSP log, which aneurismFSI.solve writes
@@ -370,6 +375,8 @@ def make_run_folder(run_dir, out, tagged_mesh=None, vasp_log=None):
     (out / "inputs.txt").write_text("".join(f"{w.resolve()}\n" for w in wrappers))
     print(f"{out / 'parameters.json'}: facet tags {parameters['facet_tags']}")
     print(f"material {parameters['solid_materials'][0]}")
+    region = " ".join(map(str, parameters.get("fsi_region", []))) or "x y z r"
+    print(f"Run the vaspx tools with --folder {out} --input $(cat {out / 'inputs.txt'}) (and --fsi-region {region})")
     return wrappers
 
 

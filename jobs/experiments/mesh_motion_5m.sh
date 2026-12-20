@@ -36,7 +36,10 @@
 # Variables: MESH (default the optimized and retagged 5M mesh of the subdivided surface, new_meshes/
 # aneurysm_5M_opt_ends_tagged.xdmf, with its .h5 and _tags.json), MESH_INFO (its _info.json from
 # vasp-generate-mesh, for the generator's flow), RUN_NAME (default mmotion_5M), STEPS, RTOLS (default 1e-3,1e-5),
-# VARIANTS (default cg_gamg_block,cg_gamg), PARTITION, NTASKS, NTASKS_PER_SOCKET, SUBMIT, REPO, RUNS. Run it on an eX3 login node, in the checkout, with
+# VARIANTS (default cg_gamg_block,cg_gamg), PARTITION, NTASKS, NTASKS_PER_SOCKET, SUBMIT, REPO, RUNS. The default MESH
+# and MESH_INFO (meshes/5M/aneurysm_5M/) are in the eX3 checkout only: they were deleted from the workstation on
+# 2026-12-20. The mesh of the large run since 2026-12-04 is MESH=new_meshes/aneurysm_5M_sac_c063_predeformed_opt_tagged.xdmf
+# with MESH_INFO=meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_info.json. Run it on an eX3 login node, in the checkout, with
 # the mesh files copied there and the solver at the pinned commit (jobs/fsi/aneurismFSI.sh checks it).
 set -euo pipefail
 

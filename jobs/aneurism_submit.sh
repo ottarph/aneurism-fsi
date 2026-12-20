@@ -36,7 +36,9 @@
 #                aneurysm_5M_sac_c063_predeformed_opt_tagged, 5,182,866 cells, smallest dihedral angle 7.7 degrees in
 #                the fluid and 14.1 in the solid.
 #              The rigid-slab mesh this case ran on until 2026-12-04, aneurysm_5M_predeformed_opt_ends_tagged
-#              (5,183,719 cells, rigid ends of one diameter, pin_v_r), is kept in new_meshes/.
+#              (5,183,719 cells, rigid ends of one diameter, pin_v_r), was deleted from the workstation's new_meshes/ on
+#              2026-12-20 and was never copied to eX3; rebuilding it means redoing the 800k -> 5M transfer
+#              (~/fsi-library/aneurysm/predeformation.md, "The 5M mesh: moving an 800k inflation onto it (2026-12-01)").
 #   fsi        two cycles at dt = 1e-4 on that mesh, as five chained jobs of about 20% (FSI_STAGES).
 #   post       skipped: the gmsh optimization changes the cells, so no legacy mesh.h5 matches the mesh of the run
 #              (LEGACY_MESH). The unoptimized X_1 (meshes/5M/aneurysm_5M_sac_c063/aneurysm_5M_sac_c063_predeformed.h5) does not.

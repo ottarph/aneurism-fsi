@@ -26,7 +26,7 @@ PARTITION=${PARTITION:-milanq}
 TIME_LIMIT=${TIME_LIMIT:-0-02:00:00}
 SUBMIT=${SUBMIT:-0}
 NODELIST=${NODELIST:-}
-MESH_NAME=${MESH_NAME:?the 5M sac mesh, e.g. aneurysm_5M_sac_c059}
+MESH_NAME=${MESH_NAME:?the 5M sac mesh, e.g. aneurysm_5M_sac_c063 (the only one with a _predeformed_opt_tagged mesh)}
 ONLY=${ONLY:-n128 n128_tight n256_tight}
 # 30 steps of 1e-4
 T=${T:-0.003}

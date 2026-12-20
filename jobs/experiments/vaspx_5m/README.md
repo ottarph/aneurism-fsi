@@ -2,6 +2,8 @@
 
 - `pilot_5m.sh`: each tool on 50 steps (t = 1.2 to 1.2245), on xeonmaxq, timing and memory per tool.
 - `pilot_5m_iso.sh`: `iso_animation.py` on the same run folder, 4 frames.
+- `full_5m_a.sh`, `full_5m_b.sh`, `full_5m_c.sh`: cycle 2 with the twin's settings, in three jobs (C after A and B), sharing
+  `env_5m.sh`; submit them from a folder that holds all four.
 
 The environment (`~/miniforge3/envs/vasp-fx` plus the venv `~/aneurismFSI_vasp/tools/vasp-fx-venv` on eX3):
 

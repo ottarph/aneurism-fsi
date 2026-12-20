@@ -15,7 +15,10 @@ mkdir -p $P $MPLCONFIGDIR
 R="--folder $F --input $(cat $F/inputs.txt | tr '\n' ' ') -st 0.951 -et 1.902"
 FEM="python -m vasp.postprocessing.postprocessing_fenicsx"
 PV="$HOME/opt/ParaView-6.2.0-MPI-Linux-Python3.12-x86_64/bin/pvbatch --force-offscreen-rendering"
-# MPICH's mpirun doesn't bind ranks to cores, so tools started side by side share the node's cores.
+# MPICH's mpirun doesn't bind ranks to cores, so tools started side by side share the node's cores. It must fork its
+# ranks here rather than start them through an srun step: the first step takes the whole allocation, and a second
+# mpirun then waits ("step creation still disabled") until it ends.
+export HYDRA_LAUNCHER=fork
 echo "$SLURM_JOB_NAME on $(hostname): $(free -g | awk '/Mem/{print $2}') GB, python $(which python)"
 ( while sleep 60; do echo "$(date +%T) $(free -g | awk '/Mem/{print $3}') GB used"; done ) \
     > $V/mem_$SLURM_JOB_NAME.txt &

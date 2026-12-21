@@ -22,6 +22,10 @@ export HYDRA_LAUNCHER=fork
 echo "$SLURM_JOB_NAME on $(hostname): $(free -g | awk '/Mem/{print $2}') GB, python $(which python)"
 ( while sleep 60; do echo "$(date +%T) $(free -g | awk '/Mem/{print $3}') GB used"; done ) \
     > $V/mem_$SLURM_JOB_NAME.txt &
+# Out of the job table, so that the jobs' "wait" doesn't wait for this endless loop too (it did, until the time limit).
+SAMPLER=$!
+disown
+trap "kill $SAMPLER" EXIT
 
 # run <name> <command...>: log to $P/log_<name>.txt, report the exit status and wall time.
 run() {

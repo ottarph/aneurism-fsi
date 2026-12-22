@@ -2,6 +2,7 @@
 
 - `pilot_5m.sh`: each tool on 50 steps (t = 1.2 to 1.2245), on xeonmaxq, timing and memory per tool.
 - `pilot_5m_iso.sh`: `iso_animation.py` on the same run folder, 4 frames.
+- `spectrograms_500hz_5m.sh`: the spectrograms of A and B again, up to 500 Hz.
 - `full_5m_a.sh`, `full_5m_b.sh`, `full_5m_c.sh`, `full_5m_d.sh`: cycle 2 with the twin's settings, sharing `env_5m.sh`;
   submit them from a folder that holds all of them. D is the hi-pass of d, which hung twice while writing to D1 from
   defq (in B, and alone), so it runs on genoaxq, with a watchdog that stops it when the output stalls. C renders:

@@ -27,13 +27,15 @@ SAMPLER=$!
 disown
 trap "kill $SAMPLER" EXIT
 
-# run <name> <command...>: log to $P/log_<name>.txt, report the exit status and wall time.
+# run <name> <command...>: log to $P/log_<name>.txt, report the exit status and wall time, and return the status.
 run() {
     local name=$1; shift
     local t0=$(date +%s)
     echo "$(date +%T) $name: start"
     "$@" > $P/log_$name.txt 2>&1
-    echo "$(date +%T) $name: exit $?, $(( $(date +%s) - t0 )) s"
+    local status=$?
+    echo "$(date +%T) $name: exit $status, $(( $(date +%s) - t0 )) s"
+    return $status
 }
 
 # spectra <q> [options]: spectrograms and spectrum of q in the twin's sphere, with 9 windows over the cycle (256

@@ -2,9 +2,10 @@
 
 - `pilot_5m.sh`: each tool on 50 steps (t = 1.2 to 1.2245), on xeonmaxq, timing and memory per tool.
 - `pilot_5m_iso.sh`: `iso_animation.py` on the same run folder, 4 frames.
-- `full_5m_a.sh`, `full_5m_b.sh`, `full_5m_c.sh`: cycle 2 with the twin's settings, in three jobs (C after A and B), sharing
-- `full_5m_d.sh`: the hi-pass of d alone, after it hung in `full_5m_b.sh`.
-  `env_5m.sh`; submit them from a folder that holds all four.
+- `full_5m_a.sh`, `full_5m_b.sh`, `full_5m_c.sh`, `full_5m_d.sh`: cycle 2 with the twin's settings, sharing `env_5m.sh`;
+  submit them from a folder that holds all of them. D is the hi-pass of d, which hung twice while writing to D1 from
+  defq (in B, and alone), so it runs on genoaxq, with a watchdog that stops it when the output stalls. C renders:
+  `sbatch full_5m_c.sh maps strain` after A, `sbatch full_5m_c.sh d` after D.
 
 The environment (`~/miniforge3/envs/vasp-fx` plus the venv `~/aneurismFSI_vasp/tools/vasp-fx-venv` on eX3):
 

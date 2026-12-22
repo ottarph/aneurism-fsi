@@ -6,7 +6,7 @@
 #SBATCH -J vaspx5m-pilot
 #SBATCH -o /home/hellanottar/aneurismFSI_vasp/logs/%x-%j.out
 # Pilot of VaSP's vaspx tools (fenicsx-refactor e5e8be8) on 50 steps of the 5M run, t = 1.2 to 1.2245 at 2 kHz:
-# does each tool run on eX3, and what does it cost in time and memory. Ranks: 64 of n022's 224 cores.
+# does each tool run on eX3, and what does it cost in time and memory. Ranks: 64 on n022's 112 cores (224 threads).
 # VaSP carries a local one-line patch for empty reads on ranks that own no rows (vasp-e5e8be8-empty-read.patch here; local-empty-read.patch on eX3).
 set -u
 E=$HOME/miniforge3/envs/vasp-fx
@@ -23,7 +23,7 @@ I=$(cat $F/inputs.txt | tr '\n' ' ')
 W="-st 1.2 -et 1.2245"
 N=64
 M="mpirun -n $N python -m vasp.postprocessing.postprocessing_fenicsx"
-echo "node $(hostname), $(nproc) cores, $(free -g | awk '/Mem/{print $2}') GB; python $(which python)"
+echo "node $(hostname), $(nproc) hardware threads, $(free -g | awk '/Mem/{print $2}') GB; python $(which python)"
 
 # Memory: sample the node's used memory every 2 s; report the peak above the baseline per tool.
 mem() { free -m | awk '/Mem/{print $3}'; }
